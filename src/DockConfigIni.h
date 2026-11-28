@@ -310,4 +310,24 @@ inline std::wstring FormatRevealDurationLabel(int ms) {
     return std::to_wstring(c) + L" ms";
 }
 
+// Enabling macOS Liquid Glass defaults the separate Hoverdock glass effect
+// toggles to off (they can still be turned back on individually). Disabling
+// macOS Liquid Glass restores all of them to on.
+inline bool ApplyMacosLiquidGlassToggle(bool& macosLiquidGlass, bool enabled,
+    bool& rimLight, bool& lensing, bool& dispersion,
+    bool& specular, bool& dropShadow, bool& depthShade) noexcept {
+    if (macosLiquidGlass == enabled) {
+        return false;
+    }
+    macosLiquidGlass = enabled;
+    const bool effectState = !enabled;
+    rimLight = effectState;
+    lensing = effectState;
+    dispersion = effectState;
+    specular = effectState;
+    dropShadow = effectState;
+    depthShade = effectState;
+    return true;
+}
+
 }  // namespace dockconfig

@@ -2707,10 +2707,10 @@ bool Renderer::Render(const DockRenderState& state) {
     m_commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
     // macOS 26 Liquid Glass dock runs a fixed 4-pair Gaussian stack (extraFrostPairs = 3)
-    // in the half-resolution quadrant (sigma = 15.5 pt is well below half-res Nyquist).
-    // Both dock modes finish the final vertical pass into m_blurTemp2 so GlassPS /
-    // MacosLiquidGlassDockPS sample m_blurTemp2 directly with a single fetch on every
-    // frame (eliminating 17-51 taps/pixel on cached-blur hover, glint, and icon frames).
+    // in the half-resolution quadrant (height-scaled sigma >= 11.75 pt is well below
+    // half-res Nyquist). Both dock modes finish the final vertical pass into m_blurTemp2
+    // so GlassPS / MacosLiquidGlassDockPS sample m_blurTemp2 directly with a single fetch
+    // on every frame (eliminating 17-51 taps/pixel on cached-blur hover, glint, and icon frames).
     const float frostAmt = state.macosLiquidGlass
         ? 0.875F
         : static_cast<float>((state.fxFlags >> 16) & 0xFFu) / 255.0F;

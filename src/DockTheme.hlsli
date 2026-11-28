@@ -132,11 +132,16 @@
 
 // macOS 26 (Tahoe) Liquid Glass dock material, measured from
 // DesignLibrary.GlassMaterialProvider.Configuration.dock (NSGlassEffectView
-// variant 10 + CASDFKeyFillHighlightEffect) on macOS 26.7.3.
-#define DOCK_MACOS_GLASS_BLUR_SIGMA_PT 15.5f
-#define DOCK_MACOS_GLASS_REFRACT_H_PT 17.0f
-#define DOCK_MACOS_GLASS_REFRACT_AMT_PT 50.7f
+// variant 10 + CASDFKeyFillHighlightEffect + vibrantColorMatrix) on macOS 26.7.3.
+#define DOCK_MACOS_GLASS_BLUR_MIN_PT 5.0f
+#define DOCK_MACOS_GLASS_BLUR_MAX_PT 10.0f
+#define DOCK_MACOS_GLASS_BLUR_SIGMA_SCALE 2.35f
+#define DOCK_MACOS_GLASS_REFRACT_H_RATIO 0.25f
+#define DOCK_MACOS_GLASS_REFRACT_H_MAX_PT 20.0f
+#define DOCK_MACOS_GLASS_REFRACT_AMT_RATIO 0.80f
+#define DOCK_MACOS_GLASS_REFRACT_AMT_MAX_PT 60.0f
 #define DOCK_MACOS_GLASS_REFRACT_OPACITY 0.30f
+#define DOCK_MACOS_GLASS_VIBRANCY (4.0f / 3.0f)
 #define DOCK_MACOS_GLASS_LIGHT_BLACK 0.20f
 #define DOCK_MACOS_GLASS_LIGHT_WHITE 0.95f
 #define DOCK_MACOS_GLASS_LIGHT_FILL_A 0.10f

@@ -873,17 +873,35 @@ void ComputeBevelRefraction(float2 uv, float2 texel, float2 outward, float insid
 // ---------------------------------------------------------------------------
 // macOS 26 (Tahoe) Liquid Glass dock material, measured from
 // DesignLibrary.GlassMaterialProvider.Configuration.dock (NSGlassEffectView
-// variant 10 + CASDFKeyFillHighlightEffect) on macOS 26.7.3:
-//   * Undisplaced 2D Gaussian backdrop blur (sigma = 15.5 pt across 4 H/V pairs).
-//   * Pure neutral quarter-circle bevel refraction (H = 17.0 pt, A = 50.7 pt,
-//     zero chromatic dispersion) + 30% crisp refracted rim blend.
-//   * Adaptive light/dark glassBackground color matrix + fill driven by live
-//     backdrop luminance (scene3.x):
+// variant 10 + CASDFKeyFillHighlightEffect + vibrantColorMatrix) on macOS 26.7.3:
+//   * Undisplaced 2D Gaussian backdrop blur scaled with dock height H:
+//       inputBlurRadius = clamp(5 + (H - 48) * 5/72, 5, 10) pt,
+//       effective 2D Gaussian sigma = 2.35 * inputBlurRadius (4 H/V pairs).
+//   * Pure neutral quarter-circle bevel refraction scaled with dock height H:
+//       H_bevel = clamp(0.25 * H, 1, 20) pt, A = min(0.80 * H, 60) pt,
+//       outermost 0.5..1.0 pt rim softened 30% against undisplaced blur
+//       (inputRefractionDistance0 = -1, Distance1 = -0.5, Opacity = 0.30).
+//   * Chroma-preserving 4/3 vibrancy (vibrantColorMatrix) + adaptive light/dark
+//     glassBackground color matrix + white fill driven by backdrop luma (scene3.x):
 //       Light: black=0.20, white=0.95, fill=(1,1,1,0.10) -> #474747..#f4f4f4
 //       Dark:  black=0.05, white=0.80, fill=(1,1,1,0.05) -> #191919..#cfcfcf
 //   * Diagonal Top-Left (-45 deg) + Bottom-Right (+135 deg) specular rim
-//     (CASDFKeyFillHighlightEffect) + 1 px outer dark hairline + soft drop shadow.
+//     (CASDFKeyFillHighlightEffect, keyHeight=1 pt, curvature=0.7) + 1 px outer
+//     dark hairline + soft drop shadow.
+//   * All macOS effects render unconditionally in macOS Liquid Glass mode; the
+//     6 Hoverdock FX toggles default to OFF and, if manually toggled ON, layer
+//     their extra Hoverdock effects on top.
 // ---------------------------------------------------------------------------
+float MacosLiquidGlassBlurPx(float2 outputSize, float dpi)
+{
+    const float halfH = max(outputSize.y * 0.5 - Dock27MarginPx(dpi), 1.0);
+    const float dockHeightPt = (2.0 * halfH) / dpi;
+    const float blurRadiusPt = clamp(
+        DOCK_MACOS_GLASS_BLUR_MIN_PT + (dockHeightPt - 48.0) * (5.0 / 72.0),
+        DOCK_MACOS_GLASS_BLUR_MIN_PT, DOCK_MACOS_GLASS_BLUR_MAX_PT);
+    return blurRadiusPt * DOCK_MACOS_GLASS_BLUR_SIGMA_SCALE * dpi;
+}
+
 float4 MacosLiquidGlassDockPS(float2 pixel, float2 outputSize, float dpi)
 {
     float2 halfSize;
@@ -895,24 +913,35 @@ float4 MacosLiquidGlassDockPS(float2 pixel, float2 outputSize, float dpi)
 
     const float mask = saturate(0.5 - distance);
     const float fxBits = scene1.x;
-    const float rimGain = FxEnabled(fxBits, 1.0);
-    const float lensOn = FxEnabled(fxBits, 2.0);
-    const float specOn = FxEnabled(fxBits, 32.0);
-    const float shadowOn = FxEnabled(fxBits, 64.0);
-    const float outerLine = saturate(1.0 - abs(distance - 0.85 * dpi) / max(0.85 * dpi, 0.5)) * 0.14 * rimGain;
+    const float extraRimOn = FxEnabled(fxBits, 1.0);
+    const float extraLensOn = FxEnabled(fxBits, 2.0);
+    const float extraDispOn = FxEnabled(fxBits, 4.0);
+    const float extraSpecOn = FxEnabled(fxBits, 32.0);
+    const float extraShadowOn = FxEnabled(fxBits, 64.0);
+    const float extraDepthOn = FxEnabled(fxBits, 128.0);
+
+    const float macOuterLine = saturate(1.0 - abs(distance - 0.85 * dpi) / max(0.85 * dpi, 0.5)) * 0.14;
+    const float outerLine = max(macOuterLine, Dock27OuterLine(distance, dockS) * extraRimOn);
 
     if (mask <= 0.0)
     {
-        float shadowAlpha = 0.0;
-        if (shadowOn > 0.5)
+        const float2 shadowCenter = outputSize * 0.5 + float2(0.0, DOCK_MACOS_GLASS_SHADOW_OFFSET_Y_PT) * dpi;
+        float2 shadowNrm;
+        const float shadowSdf = SdSquircleRectN(pixel - shadowCenter, halfSize,
+            cornerRadius, kDock27CornerN, shadowNrm);
+        const float penumbra = 10.0 * dpi;
+        const float s = 1.0 - saturate(max(shadowSdf, 0.0) / penumbra);
+        float shadowAlpha = s * s * (3.0 - 2.0 * s) * DOCK_MACOS_GLASS_SHADOW_ALPHA;
+        if (extraShadowOn > 0.5)
         {
-            const float2 shadowCenter = outputSize * 0.5 + float2(0.0, DOCK_MACOS_GLASS_SHADOW_OFFSET_Y_PT) * dpi;
-            float2 shadowNrm;
-            const float shadowSdf = SdSquircleRectN(pixel - shadowCenter, halfSize,
-                cornerRadius, kDock27CornerN, shadowNrm);
-            const float penumbra = 10.0 * dpi;
-            const float s = 1.0 - saturate(max(shadowSdf, 0.0) / penumbra);
-            shadowAlpha = s * s * (3.0 - 2.0 * s) * DOCK_MACOS_GLASS_SHADOW_ALPHA;
+            const float2 dockShadowCenter = outputSize * 0.5 + float2(0.0, 3.5) * dpi;
+            float2 extraShadowNrm;
+            const float dockShadowSdf = SdSquircleRectN(pixel - dockShadowCenter, halfSize,
+                cornerRadius, kDock27CornerN, extraShadowNrm);
+            const float facingDown = smoothstep(0.55, 0.98, dockNrm.y);
+            const float es = 1.0 - saturate(max(dockShadowSdf, 0.0) / (4.0 * dpi));
+            const float extraAlpha = es * es * (3.0 - 2.0 * es) * 0.14 * facingDown;
+            shadowAlpha = 1.0 - (1.0 - shadowAlpha) * (1.0 - extraAlpha);
         }
         return float4(0.0, 0.0, 0.0, 1.0 - (1.0 - shadowAlpha) * (1.0 - outerLine));
     }
@@ -921,16 +950,49 @@ float4 MacosLiquidGlassDockPS(float2 pixel, float2 outputSize, float dpi)
     const float2 lo = texel * 0.5;
     const float2 hi = 1.0 - texel * 0.5;
     const float insideDistance = max(-distance, 0.0);
-    const float k = dockS / kDock27RefS;
+    const float dockHeightPt = (2.0 * halfSize.y) / dpi;
 
-    // Quarter-circle bevel refraction (pure neutral, zero chromatic dispersion).
-    const float bevelH = max(DOCK_MACOS_GLASS_REFRACT_H_PT * k, 1.0);
+    const float bevelH = clamp(DOCK_MACOS_GLASS_REFRACT_H_RATIO * dockHeightPt, 1.0,
+        DOCK_MACOS_GLASS_REFRACT_H_MAX_PT) * dpi;
+    const float refractAmt = min(DOCK_MACOS_GLASS_REFRACT_AMT_RATIO * dockHeightPt,
+        DOCK_MACOS_GLASS_REFRACT_AMT_MAX_PT) * dpi;
     const float t = saturate(1.0 - insideDistance / bevelH);
-    const float disp = (lensOn > 0.5)
-        ? (DOCK_MACOS_GLASS_REFRACT_AMT_PT * k * (1.0 - sqrt(max(1.0 - t * t, 0.0))) *
-            smoothstep(0.0, 1.0 * dpi, insideDistance))
-        : 0.0;
-    const float2 uvDisp = clamp((pixel - dockNrm * disp) * texel, lo, hi);
+    const float baseDisp = refractAmt * (1.0 - sqrt(max(1.0 - t * t, 0.0)));
+
+    float extraDispG = 0.0;
+    float extraDispR = 0.0;
+    float extraDispB = 0.0;
+    if (extraLensOn > 0.5 || extraDispOn > 0.5)
+    {
+        float h01;
+        float slopeMag;
+        float2 uvR;
+        float2 uvG;
+        float2 uvB;
+        const float hoverBevel = GlassBevelWidth(halfSize, cornerRadius, dpi, false);
+        ComputeBevelRefraction(pixel * texel, texel, dockNrm, insideDistance, hoverBevel, dpi,
+            false, true, true, extraDispOn > 0.5, h01, slopeMag, uvR, uvG, uvB);
+        const float2 baseUv = clamp(pixel * texel, lo, hi);
+        if (extraLensOn > 0.5)
+        {
+            extraDispG = max(dot(baseUv - uvG, dockNrm * outputSize), 0.0);
+        }
+        if (extraDispOn > 0.5)
+        {
+            extraDispR = dot(uvG - uvR, dockNrm * outputSize);
+            extraDispB = dot(uvG - uvB, dockNrm * outputSize);
+        }
+    }
+
+    const float dispG = baseDisp + extraDispG;
+    const float2 uv0 = clamp(pixel * texel, lo, hi);
+    const float2 uvDispG = clamp((pixel - dockNrm * dispG) * texel, lo, hi);
+    const float2 uvDispR = (extraDispOn > 0.5)
+        ? clamp((pixel - dockNrm * (dispG + extraDispR)) * texel, lo, hi)
+        : uvDispG;
+    const float2 uvDispB = (extraDispOn > 0.5)
+        ? clamp((pixel - dockNrm * (dispG + extraDispB)) * texel, lo, hi)
+        : uvDispG;
 
     const bool hasBackdrop = scene1.w > 0.5;
     const float lightT = saturate(scene3.x);
@@ -943,25 +1005,42 @@ float4 MacosLiquidGlassDockPS(float2 pixel, float2 outputSize, float dpi)
     float insideAlpha;
     if (hasBackdrop)
     {
+        const float rimSoften = DOCK_MACOS_GLASS_REFRACT_OPACITY *
+            (1.0 - smoothstep(0.5 * dpi, 1.0 * dpi, insideDistance));
         float3 backdrop;
         if (scene3.w > 0.5)
         {
             float2 halfLo;
             float2 halfHi;
             CcHalfBounds(outputSize, texel, halfLo, halfHi);
-            backdrop = blurTemp2.SampleLevel(linearClamp, clamp(uvDisp * 0.5, halfLo, halfHi), 0).rgb;
+            if (extraDispOn > 0.5)
+            {
+                backdrop = float3(
+                    blurTemp2.SampleLevel(linearClamp, clamp(uvDispR * 0.5, halfLo, halfHi), 0).r,
+                    blurTemp2.SampleLevel(linearClamp, clamp(uvDispG * 0.5, halfLo, halfHi), 0).g,
+                    blurTemp2.SampleLevel(linearClamp, clamp(uvDispB * 0.5, halfLo, halfHi), 0).b);
+            }
+            else
+            {
+                backdrop = blurTemp2.SampleLevel(linearClamp, clamp(uvDispG * 0.5, halfLo, halfHi), 0).rgb;
+            }
+            if (rimSoften > 0.0)
+            {
+                const float3 backdrop0 = blurTemp2.SampleLevel(linearClamp, clamp(uv0 * 0.5, halfLo, halfHi), 0).rgb;
+                backdrop = lerp(backdrop, backdrop0, rimSoften);
+            }
         }
         else
         {
-            const float blurPx = DOCK_MACOS_GLASS_BLUR_SIGMA_PT * dpi;
-            backdrop = SampleGlassAxis(blurTemp, uvDisp, uvDisp, uvDisp, texel, blurPx, float2(0.0, 1.0));
+            const float blurPx = MacosLiquidGlassBlurPx(outputSize, dpi);
+            backdrop = SampleGlassAxis(blurTemp, uvDispR, uvDispG, uvDispB, texel, blurPx, float2(0.0, 1.0));
+            const float3 backdrop0 = SampleGlassAxis(blurTemp, uv0, uv0, uv0, texel, blurPx, float2(0.0, 1.0));
+            backdrop = lerp(backdrop, backdrop0, rimSoften);
         }
-        if (lensOn > 0.5 && t > 0.0)
-        {
-            const float3 crisp = backdropTexture.SampleLevel(linearClamp, uvDisp, 0).rgb;
-            backdrop = lerp(backdrop, crisp, DOCK_MACOS_GLASS_REFRACT_OPACITY * t * t);
-        }
-        const float3 mapped = saturate(cBlack + (cWhite - cBlack) * backdrop);
+
+        const float luma = dot(backdrop, float3(0.2126, 0.7152, 0.0722));
+        const float3 vibrant = lerp(float3(luma, luma, luma), backdrop, DOCK_MACOS_GLASS_VIBRANCY);
+        const float3 mapped = saturate(cBlack + (cWhite - cBlack) * vibrant);
         inside = lerp(mapped, float3(1.0, 1.0, 1.0), fillA);
         insideAlpha = 1.0;
     }
@@ -971,24 +1050,37 @@ float4 MacosLiquidGlassDockPS(float2 pixel, float2 outputSize, float dpi)
         inside = lerp(float3(0.14, 0.14, 0.16), float3(0.92, 0.93, 0.95), lightMode);
     }
 
-    // Diagonal Top-Left (-45 deg) + Bottom-Right (+135 deg) specular rim
-    // (CASDFKeyFillHighlightEffect).
-    // |cos(atan2(-dockNrm.y, dockNrm.x) - 3*pi/4)| == |dockNrm.x + dockNrm.y| / sqrt(2).
-    const float rimAng = 0.18 + 0.545 * pow(0.70710678 * abs(dockNrm.x + dockNrm.y), 1.08);
-    const float rimBand = saturate(1.0 - insideDistance / max(1.15 * dpi, 1.0));
-    const float rimGlow = 0.08 * exp(-insideDistance / max(2.5 * k, 1.0));
-    const float rimStrength = saturate(rimAng * (rimBand + rimGlow)) * rimGain;
-    inside = lerp(inside, float3(1.0, 1.0, 1.0), rimStrength);
+    if (extraDepthOn > 0.5)
+    {
+        const float edgeDepth = saturate(insideDistance / max(bevelH, 1.0));
+        inside *= lerp(0.90, 1.0, edgeDepth);
+    }
 
-    // Subtle pointer-reactive rim glint.
-    const float glint = saturate(scene2.z) * specOn;
+    // Diagonal Top-Left (-45 deg) + Bottom-Right (+135 deg) specular rim
+    // (CASDFKeyFillHighlightEffect: keyHeight = 1 pt, curvature = 0.7).
+    const float diag = pow(max(0.70710678 * abs(dockNrm.x + dockNrm.y), 1e-5), 0.7);
+    const float rimAng = 0.06 + 0.685 * diag;
+    const float rimBand = saturate(1.0 - insideDistance / max(1.0 * dpi, 1.0));
+    const float rimGlow = 0.05 * exp(-insideDistance / max(2.5 * dpi, 1.0));
+    const float rimScale = lerp(0.75, 0.95, lightMode);
+    const float rimStrength = saturate(rimAng * (rimBand + rimGlow) * rimScale);
+    const float3 rimColor = lerp(saturate(0.65 + 0.35 * inside), float3(1.0, 1.0, 1.0), lightMode);
+    inside = lerp(inside, rimColor, rimStrength);
+
+    if (extraRimOn > 0.5)
+    {
+        const float extraRimR = Dock27Rim(insideDistance, dockNrm, dockS);
+        inside = inside + extraRimR * (1.0 - inside);
+    }
+
+    const float glint = saturate(scene2.z) * extraSpecOn;
     if (glint > 0.0)
     {
         const float2 toGlint = pixel - scene2.xy;
         const float rimSigma = 48.0 * dpi;
         const float nearRim = exp(-dot(toGlint, toGlint) / (2.0 * rimSigma * rimSigma));
         inside = lerp(inside, float3(1.0, 1.0, 1.0),
-            saturate((rimBand + rimGlow * 2.0) * 0.45 * nearRim * glint * rimGain));
+            saturate((rimBand + rimGlow * 2.0) * 0.45 * nearRim * glint));
     }
 
     if (scene1.z > 0.5)
@@ -1395,7 +1487,7 @@ void ComputeFrostUVs(float2 pixel, float2 outputSize, float dpi, bool allowDispe
         uvR = macUv;
         uvG = macUv;
         uvB = macUv;
-        blurPx = DOCK_MACOS_GLASS_BLUR_SIGMA_PT * dpi;
+        blurPx = MacosLiquidGlassBlurPx(outputSize, dpi);
         return;
     }
     const float panelOn = FxEnabled(scene1.x, (float)DOCK_FX_PANEL);
@@ -1463,7 +1555,7 @@ float4 BlurHPS(VertexOutput input) : SV_Target
     {
         const float2 fullPixel = input.position.xy * 2.0;
         const float2 macUv = clamp(fullPixel * texel, texel * 0.5, 1.0 - texel * 0.5);
-        const float blurPx = DOCK_MACOS_GLASS_BLUR_SIGMA_PT * max(scene1.y, 1.0);
+        const float blurPx = MacosLiquidGlassBlurPx(outputSize, max(scene1.y, 1.0));
         return float4(CcSampleAxis(backdropTexture, macUv, texel, blurPx, float2(1.0, 0.0)), 1.0);
     }
     float2 uvR;
@@ -1489,7 +1581,7 @@ float4 BlurVPS(VertexOutput input) : SV_Target
     if (MacosLiquidGlassDock())
     {
         const float2 halfUv = input.position.xy * texel;
-        const float blurPx = DOCK_MACOS_GLASS_BLUR_SIGMA_PT * max(scene1.y, 1.0);
+        const float blurPx = MacosLiquidGlassBlurPx(outputSize, max(scene1.y, 1.0));
         return float4(CcSampleAxisHalf(blurTemp, halfUv, outputSize, texel, blurPx, float2(0.0, 1.0)), 1.0);
     }
     float2 uvR;
@@ -1517,7 +1609,7 @@ float4 BlurHPS2(VertexOutput input) : SV_Target
     if (MacosLiquidGlassDock())
     {
         const float2 halfUv = input.position.xy * texel;
-        const float blurPx = DOCK_MACOS_GLASS_BLUR_SIGMA_PT * max(scene1.y, 1.0);
+        const float blurPx = MacosLiquidGlassBlurPx(outputSize, max(scene1.y, 1.0));
         return float4(CcSampleAxisHalf(blurTemp2, halfUv, outputSize, texel, blurPx, float2(1.0, 0.0)), 1.0);
     }
     float2 uvR;

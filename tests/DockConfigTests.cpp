@@ -208,6 +208,43 @@ void TestRevealDurationSliderAndOverrideParsing() {
     EXPECT(dockconfig::FormatRevealDurationLabel(2000) == L"2.0 s");
 }
 
+void TestMacosLiquidGlassToggleBehavior() {
+    bool macosLiquidGlass = false;
+    bool rimLight = true;
+    bool lensing = true;
+    bool dispersion = true;
+    bool specular = true;
+    bool dropShadow = true;
+    bool depthShade = true;
+
+    // Enabling macOS Liquid Glass defaults all 6 extra effect toggles to off.
+    EXPECT(dockconfig::ApplyMacosLiquidGlassToggle(
+        macosLiquidGlass, true, rimLight, lensing, dispersion, specular, dropShadow, depthShade));
+    EXPECT(macosLiquidGlass);
+    EXPECT(!rimLight && !lensing && !dispersion && !specular && !dropShadow && !depthShade);
+
+    // Individual toggles can still be enabled while macOS Liquid Glass is on;
+    // redundant enable calls do not overwrite those manual overrides.
+    lensing = true;
+    dispersion = true;
+    EXPECT(!dockconfig::ApplyMacosLiquidGlassToggle(
+        macosLiquidGlass, true, rimLight, lensing, dispersion, specular, dropShadow, depthShade));
+    EXPECT(macosLiquidGlass && lensing && dispersion);
+    EXPECT(!rimLight && !specular && !dropShadow && !depthShade);
+
+    // Disabling macOS Liquid Glass turns all 6 effect toggles back on.
+    EXPECT(dockconfig::ApplyMacosLiquidGlassToggle(
+        macosLiquidGlass, false, rimLight, lensing, dispersion, specular, dropShadow, depthShade));
+    EXPECT(!macosLiquidGlass);
+    EXPECT(rimLight && lensing && dispersion && specular && dropShadow && depthShade);
+
+    // Redundant disable call is a no-op and preserves custom toggle states.
+    rimLight = false;
+    EXPECT(!dockconfig::ApplyMacosLiquidGlassToggle(
+        macosLiquidGlass, false, rimLight, lensing, dispersion, specular, dropShadow, depthShade));
+    EXPECT(!rimLight);
+}
+
 #ifdef _WIN32
 std::wstring EnvSnapshot(const wchar_t* name, bool& defined) {
     const DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
@@ -249,9 +286,16 @@ void TestWindowsDockConfigDpapiAndUpdatePersistence() {
         EXPECT(cfg.LoadOrCreate());
         EXPECT(!cfg.MacosLiquidGlass());
         EXPECT(!cfg.MacosControlCentreGlass());
+        EXPECT(cfg.RimLight() && cfg.Lensing() && cfg.Dispersion());
+        EXPECT(cfg.Specular() && cfg.DropShadow() && cfg.DepthShade());
         EXPECT(cfg.RevealDurationMs() == 50);
         cfg.StopFollowingTaskbarPins();
         cfg.SetMacosLiquidGlass(true);
+        EXPECT(cfg.MacosLiquidGlass());
+        EXPECT(!cfg.RimLight() && !cfg.Lensing() && !cfg.Dispersion());
+        EXPECT(!cfg.Specular() && !cfg.DropShadow() && !cfg.DepthShade());
+        // User can opt back into individual toggles while macOS Liquid Glass stays enabled.
+        cfg.SetDispersion(true);
         cfg.SetMacosControlCentreGlass(true);
         cfg.SetRevealDurationMs(1750);
         cfg.SetGroqApiKey(L"gsk_unit_test_secret_key_987654");
@@ -267,11 +311,16 @@ void TestWindowsDockConfigDpapiAndUpdatePersistence() {
         DockConfig restarted;
         EXPECT(restarted.LoadOrCreate());
         EXPECT(restarted.MacosLiquidGlass());
+        EXPECT(!restarted.RimLight() && !restarted.Lensing() && restarted.Dispersion());
+        EXPECT(!restarted.Specular() && !restarted.DropShadow() && !restarted.DepthShade());
         EXPECT(restarted.MacosControlCentreGlass());
         EXPECT(restarted.RevealDurationMs() == 1750);
         EXPECT(restarted.GroqApiKey() == L"gsk_unit_test_secret_key_987654");
         EXPECT(restarted.LastInstalledVersion() == L"9.9.9");
         restarted.SetMacosLiquidGlass(false);
+        EXPECT(!restarted.MacosLiquidGlass());
+        EXPECT(restarted.RimLight() && restarted.Lensing() && restarted.Dispersion());
+        EXPECT(restarted.Specular() && restarted.DropShadow() && restarted.DepthShade());
         restarted.SetMacosControlCentreGlass(false);
         restarted.SetRevealDurationMs(0);
         restarted.SetLastInstalledVersion(L"", 0);
@@ -284,6 +333,8 @@ void TestWindowsDockConfigDpapiAndUpdatePersistence() {
         DockConfig afterUpdate;
         EXPECT(afterUpdate.LoadOrCreate());
         EXPECT(!afterUpdate.MacosLiquidGlass());
+        EXPECT(afterUpdate.RimLight() && afterUpdate.Lensing() && afterUpdate.Dispersion());
+        EXPECT(afterUpdate.Specular() && afterUpdate.DropShadow() && afterUpdate.DepthShade());
         EXPECT(!afterUpdate.MacosControlCentreGlass());
         EXPECT(afterUpdate.RevealDurationMs() == 0);
         EXPECT(afterUpdate.GroqApiKey() == L"gsk_unit_test_secret_key_987654");
@@ -336,6 +387,7 @@ int main() {
     TestRecoversLegacyEscapedNewlineCorruption();
     TestBomAndInvalidUtf8DoNotDropGroqApiKey();
     TestRevealDurationSliderAndOverrideParsing();
+    TestMacosLiquidGlassToggleBehavior();
 #ifdef _WIN32
     TestWindowsDockConfigDpapiAndUpdatePersistence();
 #endif

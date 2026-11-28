@@ -1528,7 +1528,9 @@ bool DockConfig::MacosLiquidGlass() const noexcept {
 }
 
 void DockConfig::SetMacosLiquidGlass(bool enabled) noexcept {
-    m_macosLiquidGlass = enabled;
+    dockconfig::ApplyMacosLiquidGlassToggle(
+        m_macosLiquidGlass, enabled, m_rimLight, m_lensing, m_dispersion,
+        m_specular, m_dropShadow, m_depthShade);
 }
 
 bool DockConfig::MacosControlCentreGlass() const noexcept {
