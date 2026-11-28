@@ -59,6 +59,11 @@ inline constexpr int kWorkAreaStormMaxEvents = 6;
     return currentExtent > 0 && (loadedExtent == 0 || currentExtent != loadedExtent);
 }
 
+[[nodiscard]] constexpr bool ShouldSuspendBackgroundWork(bool sessionLocked,
+    bool displayOff) noexcept {
+    return sessionLocked || displayOff;
+}
+
 [[nodiscard]] constexpr bool ShouldUsePostWakeCursorWatch(bool hidden, bool sessionLocked,
     double nowSeconds, double postWakeUntilSeconds) noexcept {
     return hidden && !sessionLocked && postWakeUntilSeconds > 0.0 &&

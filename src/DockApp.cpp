@@ -3414,12 +3414,13 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
             CaptureWakeLayout();
             if (wParam == WTS_SESSION_LOCK) {
                 m_sessionLocked = true;
-                SyncCursorWatchInterval();
+                SuspendBackgroundWork();
             }
         } else if (wParam == WTS_SESSION_UNLOCK || wParam == WTS_CONSOLE_CONNECT) {
             const bool unlocked = (wParam == WTS_SESSION_UNLOCK);
             if (unlocked) {
                 m_sessionLocked = false;
+                m_displayOff = false;
             }
             OnSystemWake(unlocked);
         }
@@ -3459,6 +3460,9 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
         // the cadence sync so Task Manager / fullscreen transitions take effect now.
         m_elevatedForegroundValid = false;
         m_fgBorderlessValid = false;
+        if (m_visibility == VisibilityState::Visible && !m_overlayHiddenForFlyout) {
+            PromoteBackdropTimer();
+        }
         if (m_startMenuRetryStage != 0U && m_startMenuExpectedVisible) {
             HWND foreground = GetForegroundWindow();
             if (foreground != nullptr &&
@@ -4803,6 +4807,19 @@ void DockApp::SyncWorkAreaWindows(bool notifyAll) {
     }
 }
 
+void DockApp::SuspendBackgroundWork() noexcept {
+    StopRefreshTimer();
+    StopBackdropTimer();
+    StopTaskbarMonitor();
+    StopTrayTimer();
+    StopGlint();
+    StopChromeInk();
+    SyncCursorWatchInterval();
+    if (m_rendererInitialized && !IsSearchOpen()) {
+        m_renderer.ReleaseHiddenResources();
+    }
+}
+
 void DockApp::OnSystemWake(bool sessionJustUnlocked) {
     m_renderer.ResetAfterWake();
     m_elevatedForegroundValid = false;
@@ -4815,9 +4832,15 @@ void DockApp::OnSystemWake(bool sessionJustUnlocked) {
     HideTaskbar();
     ScheduleWakeLayoutSettle();
     ScheduleResumeZOrderReassert();
-    if (!m_sessionLocked) {
+    if (!wake_policy::ShouldSuspendBackgroundWork(m_sessionLocked, m_displayOff)) {
+        StartTaskbarMonitor();
+        StartRefreshTimer();
         RefreshTray(false);
         StartTrayTimer();
+        if (m_visibility == VisibilityState::Visible && !m_overlayHiddenForFlyout) {
+            StartBackdropTimer();
+            QueueRenderFrame();
+        }
         m_lastWindowRefresh = 0.0;
         RefreshRunningWindows(true);
         if (!IsDragActive()) {
@@ -10818,7 +10841,8 @@ UINT DockApp::DesiredTrayIntervalMs() const noexcept {
 }
 
 void DockApp::StartTrayTimer() noexcept {
-    if (m_window != nullptr) {
+    if (m_window != nullptr &&
+        !wake_policy::ShouldSuspendBackgroundWork(m_sessionLocked, m_displayOff)) {
         SetTimer(m_window, kTrayTimerId, DesiredTrayIntervalMs(), nullptr);
     }
 }
@@ -11322,7 +11346,8 @@ bool DockApp::RenderFrame(bool allowBlockingGpuWait) {
 
 void DockApp::OnBackdropTick() {
     if (m_visibility == VisibilityState::Hidden ||
-        m_visibility == VisibilityState::Hiding) {
+        m_visibility == VisibilityState::Hiding ||
+        wake_policy::ShouldSuspendBackgroundWork(m_sessionLocked, m_displayOff)) {
         StopBackdropTimer();
         return;
     }
@@ -11346,25 +11371,33 @@ void DockApp::OnBackdropTick() {
         }
         m_renderer.FinishDesktopChangePoll();
     }
-    if (active) {
-        m_backdropIdleStreak = 0;
-        SyncBackdropTimerInterval(true);
-    } else if (m_backdropIdleStreak < kBackdropRestingHysteresisTicks) {
-        ++m_backdropIdleStreak;
-        SyncBackdropTimerInterval(true);
-    } else {
-        SyncBackdropTimerInterval(false, true);
-    }
+    const active_dock_policy::BackdropCadence nextCadence =
+        active_dock_policy::NextBackdropCadence(active, m_backdropIdleStreak);
+    SyncBackdropTimerInterval(nextCadence);
 }
 
 void DockApp::StartBackdropTimer() noexcept {
+    if (wake_policy::ShouldSuspendBackgroundWork(m_sessionLocked, m_displayOff)) {
+        StopBackdropTimer();
+        return;
+    }
     m_backdropIdleStreak = 0;
     m_backdropTimerAppliedMs = 0;
     NoteHostRefreshHz();
     if (m_backdropFastArmed) {
         DisarmBackdropFastTimer();
     }
-    SyncBackdropTimerInterval(true);
+    SyncBackdropTimerInterval(active_dock_policy::BackdropCadence::Fast);
+}
+
+void DockApp::PromoteBackdropTimer() noexcept {
+    if (wake_policy::ShouldSuspendBackgroundWork(m_sessionLocked, m_displayOff) ||
+        m_visibility == VisibilityState::Hidden ||
+        m_visibility == VisibilityState::Hiding) {
+        return;
+    }
+    m_backdropIdleStreak = 0;
+    SyncBackdropTimerInterval(active_dock_policy::BackdropCadence::Fast);
 }
 
 void DockApp::StopBackdropTimer() noexcept {
@@ -11408,11 +11441,11 @@ void DockApp::DisarmBackdropFastTimer() noexcept {
     m_backdropFastArmed = false;
 }
 
-void DockApp::SyncBackdropTimerInterval(bool wantFast, bool wantResting) noexcept {
+void DockApp::SyncBackdropTimerInterval(active_dock_policy::BackdropCadence cadence) noexcept {
     if (m_window == nullptr) {
         return;
     }
-    if (wantFast) {
+    if (cadence == active_dock_policy::BackdropCadence::Fast) {
         const UINT period = BackdropFrameIntervalMs();
         if (m_backdropFastArmed && m_backdropFastPeriodMs == period) {
             return;
@@ -11430,7 +11463,9 @@ void DockApp::SyncBackdropTimerInterval(bool wantFast, bool wantResting) noexcep
         DisarmBackdropFastTimer();
         m_backdropTimerAppliedMs = 0;
     }
-    const UINT desired = wantResting ? kBackdropRestingIntervalMs : kBackdropIdleIntervalMs;
+    const UINT desired = cadence == active_dock_policy::BackdropCadence::Resting
+        ? kBackdropRestingIntervalMs
+        : kBackdropIdleIntervalMs;
     if (desired == m_backdropTimerAppliedMs) {
         return;
     }
@@ -11442,6 +11477,10 @@ void DockApp::HandlePointer(POINT cursor) {
     const double now = QpcSeconds();
     if (cursor.x != m_lastCursor.x || cursor.y != m_lastCursor.y) {
         m_lastPointerMotionAt = now;
+        if (m_visibility == VisibilityState::Visible && !m_overlayHiddenForFlyout &&
+            m_backdropTimerAppliedMs == kBackdropIdleIntervalMs) {
+            PromoteBackdropTimer();
+        }
     }
     m_lastCursor = cursor;
     m_lastHookEventCount = m_mouseHookEventCount.load(std::memory_order_relaxed);
@@ -11690,6 +11729,13 @@ void DockApp::TickChromeInk() {
         m_chromeInkTimerRunning = false;
     }
     QueueRenderFrame(false);
+}
+
+void DockApp::StopChromeInk() noexcept {
+    if (m_chromeInkTimerRunning && m_window != nullptr) {
+        KillTimer(m_window, kChromeInkTimerId);
+    }
+    m_chromeInkTimerRunning = false;
 }
 
 void DockApp::StopGlint() noexcept {
@@ -13225,7 +13271,8 @@ void DockApp::ClearPressState() noexcept {
 }
 
 void DockApp::StartRefreshTimer() noexcept {
-    if (m_window == nullptr) {
+    if (m_window == nullptr ||
+        wake_policy::ShouldSuspendBackgroundWork(m_sessionLocked, m_displayOff)) {
         return;
     }
     const UINT interval = m_visibility == VisibilityState::Hidden
@@ -13531,9 +13578,9 @@ void DockApp::RefreshRunningWindows(bool force) {
 void DockApp::BeginBackgroundRefresh(bool force) {
     // Still refresh while Hidden so an app that opens off-screen updates
     // m_displayApps / layout before the next reveal (no width flash). Skip
-    // only while Hiding - BeginHide bumps the generation and the slide owns
-    // the frame.
-    if (m_visibility == VisibilityState::Hiding) {
+    // while Hiding (BeginHide owns the slide) or while locked / display off.
+    if (m_visibility == VisibilityState::Hiding ||
+        (!force && wake_policy::ShouldSuspendBackgroundWork(m_sessionLocked, m_displayOff))) {
         return;
     }
 
@@ -13572,23 +13619,60 @@ void DockApp::BeginBackgroundRefresh(bool force) {
     }
 
     const UINT generation = m_refreshGeneration.load();
-    std::vector<PinnedApp> pins = m_config.Pins();
-    std::vector<DisplayApp> currentApps = m_displayApps;
-    const UINT iconPixelExtent = m_loadedIconExtent != 0 ? m_loadedIconExtent : IconPixelExtent();
-    std::vector<std::wstring> cachedIconTargets = m_renderer.IconTargetKeys();
-    std::erase_if(cachedIconTargets, [this](const std::wstring& target) {
-        return !m_renderer.HasCachedIconPixels(target);
-    });
+    const auto& currentPins = m_config.Pins();
+    const bool pinsChanged = m_cachedPinsSnapshot == nullptr ||
+        m_cachedPinsSnapshot->size() != currentPins.size() ||
+        !std::equal(currentPins.begin(), currentPins.end(), m_cachedPinsSnapshot->begin(),
+            [](const PinnedApp& a, const PinnedApp& b) {
+                return a.name == b.name && a.target == b.target &&
+                    a.arguments == b.arguments && a.workingDirectory == b.workingDirectory;
+            });
+    if (pinsChanged) {
+        m_cachedPinsSnapshot = std::make_shared<std::vector<PinnedApp>>(currentPins);
+    }
 
-    m_catalogWorker.Post([this, force, retryIcons, generation, pins = std::move(pins),
-                             currentApps = std::move(currentApps), iconPixelExtent,
-                             cachedIconTargets = std::move(cachedIconTargets)]() {
+    const bool appsChanged = m_cachedAppsSnapshot == nullptr ||
+        m_cachedAppsSnapshot->size() != m_displayApps.size() ||
+        !std::equal(m_displayApps.begin(), m_displayApps.end(), m_cachedAppsSnapshot->begin(),
+            [](const DisplayApp& a, const DisplayApp& b) {
+                return a.persistentPinIndex == b.persistentPinIndex &&
+                    a.runningWindow == b.runningWindow &&
+                    a.runningInBackground == b.runningInBackground &&
+                    a.app.target == b.app.target &&
+                    a.app.name == b.app.name &&
+                    a.app.arguments == b.app.arguments &&
+                    a.app.workingDirectory == b.app.workingDirectory;
+            });
+    if (appsChanged) {
+        m_cachedAppsSnapshot = std::make_shared<std::vector<DisplayApp>>(m_displayApps);
+    }
+
+    const uint64_t iconSerial = m_renderer.IconCacheSerial();
+    if (m_cachedIconKeysSnapshot == nullptr || m_cachedIconKeysSerial != iconSerial) {
+        m_cachedIconKeysSnapshot =
+            std::make_shared<std::vector<std::wstring>>(m_renderer.CachedIconTargetKeys());
+        m_cachedIconKeysSerial = iconSerial;
+    }
+
+    const UINT iconPixelExtent = m_loadedIconExtent != 0 ? m_loadedIconExtent : IconPixelExtent();
+    std::shared_ptr<const std::vector<PinnedApp>> pinsSnapshot = m_cachedPinsSnapshot;
+    std::shared_ptr<const std::vector<DisplayApp>> appsSnapshot = m_cachedAppsSnapshot;
+    std::shared_ptr<const std::vector<std::wstring>> iconKeysSnapshot = m_cachedIconKeysSnapshot;
+
+    m_catalogWorker.Post([this, force, retryIcons, generation,
+                             pinsSnapshot = std::move(pinsSnapshot),
+                             appsSnapshot = std::move(appsSnapshot), iconPixelExtent,
+                             iconKeysSnapshot = std::move(iconKeysSnapshot)]() {
         struct RefreshScope {
             DockApp* app;
             ~RefreshScope() {
                 app->m_refreshInFlight = false;
             }
         } refreshScope{this};
+
+        const std::vector<PinnedApp>& pins = *pinsSnapshot;
+        const std::vector<DisplayApp>& currentApps = *appsSnapshot;
+        const std::vector<std::wstring>& cachedIconTargets = *iconKeysSnapshot;
 
         // Persistent worker catalog: RebuildPinProfiles only re-reads COM
         // shortcuts when pins or .lnk/Squirrel mtimes changed, and Refresh
@@ -14354,6 +14438,10 @@ bool DockApp::MaintainNativeTaskbarSuppression() {
 }
 
 void DockApp::StartTaskbarMonitor() noexcept {
+    if (wake_policy::ShouldSuspendBackgroundWork(m_sessionLocked, m_displayOff)) {
+        StopTaskbarMonitor();
+        return;
+    }
     // HideTaskbar() already applied suppression synchronously; start calm and
     // promote to 100 ms only while MaintainNativeTaskbarSuppression fights Explorer.
     m_taskbarMonitorQuietPasses = kTaskbarMonitorCalmPasses;
@@ -14405,15 +14493,15 @@ void DockApp::ReinstallMouseHook() noexcept {
 }
 
 UINT DockApp::DesiredCursorWatchIntervalMs() const noexcept {
+    if (wake_policy::ShouldSuspendBackgroundWork(m_sessionLocked, m_displayOff)) {
+        return kCursorWatchHiddenIntervalMs;
+    }
     // Fast poll while interacting, when the LL hook is missing, during the
     // post-wake recovery window, or when an elevated foreground window may
     // UIPI-block WH_MOUSE_LL. When Hidden with a healthy hook outside wake,
     // return 0: no timer — hot-zone entry arrives via the hook; FG changes
     // arrive via WinEvent.
     if (m_visibility == VisibilityState::Hidden) {
-        if (m_sessionLocked) {
-            return kCursorWatchHiddenIntervalMs;
-        }
         if (m_mouseHook == nullptr || IsElevatedForeground() ||
             wake_policy::ShouldUsePostWakeCursorWatch(
                 true, m_sessionLocked, QpcSeconds(), m_postWakeUntil)) {
@@ -14632,10 +14720,12 @@ void DockApp::UnregisterSystemResumeNotifications() noexcept {
 LRESULT DockApp::HandlePowerBroadcast(WPARAM wParam, LPARAM lParam) {
     if (wParam == PBT_APMSUSPEND) {
         CaptureWakeLayout();
+        SuspendBackgroundWork();
         return TRUE;
     }
     if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND ||
         wParam == PBT_APMRESUMECRITICAL) {
+        m_displayOff = false;
         OnSystemWake(false);
         return TRUE;
     }
@@ -14644,9 +14734,12 @@ LRESULT DockApp::HandlePowerBroadcast(WPARAM wParam, LPARAM lParam) {
         if (setting != nullptr && setting->DataLength >= sizeof(DWORD) &&
             IsEqualGUID(setting->PowerSetting, kMonitorPowerOnGuid)) {
             if (*reinterpret_cast<const DWORD*>(setting->Data) != 0) {
+                m_displayOff = false;
                 OnSystemWake(false);
             } else {
                 CaptureWakeLayout();
+                m_displayOff = true;
+                SuspendBackgroundWork();
             }
         }
         return TRUE;

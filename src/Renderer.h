@@ -101,6 +101,8 @@ public:
         return batch.empty() ? std::vector<uint8_t>{} : std::move(batch[0]);
     }
     [[nodiscard]] std::vector<std::wstring> IconTargetKeys() const;
+    [[nodiscard]] std::vector<std::wstring> CachedIconTargetKeys() const;
+    [[nodiscard]] uint64_t IconCacheSerial() const noexcept { return m_iconCacheSerial; }
     void AppendMissingIcons(const std::vector<std::wstring>& targets,
         const std::vector<std::vector<uint8_t>>& pixelBuffers);
     void UpdateCachedIcons(const std::vector<std::wstring>& targets,
@@ -299,6 +301,7 @@ private:
     float m_dpiScale = 1.0F;
     std::unordered_map<std::wstring, UINT> m_iconTextureByTarget;
     std::unordered_set<std::wstring> m_validIconTargets;
+    uint64_t m_iconCacheSerial = 0;
     std::unordered_map<std::wstring, std::vector<uint8_t>> m_stagedBatchIcons;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> m_pendingUploads;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT m_backdropFootprint{};

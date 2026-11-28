@@ -1109,6 +1109,7 @@ void Renderer::UploadIcons(const std::vector<std::wstring>& targets,
             m_stagedBatchIcons[targets[index]] = pixelBuffers[index];
         }
     }
+    ++m_iconCacheSerial;
     // Publish the high-water mark before a deferred rebuild. Tray and trash
     // icons are appended while the batch is open, and they must not reuse
     // slices 0..N-1 that the app icons already own.
@@ -1384,6 +1385,7 @@ void Renderer::AppendMissingIcons(const std::vector<std::wstring>& targets,
     if (uploads.empty()) {
         return;
     }
+    ++m_iconCacheSerial;
     const UINT newIconCount = std::max(m_iconCount, slot);
     if (m_iconBatchActive) {
         m_iconCount = newIconCount;
@@ -1432,6 +1434,7 @@ void Renderer::UpdateCachedIcons(const std::vector<std::wstring>& targets,
     if (uploads.empty()) {
         return;
     }
+    ++m_iconCacheSerial;
     const UINT newIconCount = std::max(m_iconCount, slot);
     if (m_iconBatchActive) {
         m_iconCount = newIconCount;
@@ -1450,6 +1453,15 @@ std::vector<std::wstring> Renderer::IconTargetKeys() const {
     keys.reserve(m_iconTextureByTarget.size());
     for (const auto& entry : m_iconTextureByTarget) {
         keys.push_back(entry.first);
+    }
+    return keys;
+}
+
+std::vector<std::wstring> Renderer::CachedIconTargetKeys() const {
+    std::vector<std::wstring> keys;
+    keys.reserve(m_validIconTargets.size());
+    for (const std::wstring& target : m_validIconTargets) {
+        keys.push_back(target);
     }
     return keys;
 }
@@ -2695,39 +2707,66 @@ bool Renderer::Render(const DockRenderState& state) {
     m_commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
     // macOS 26 Liquid Glass dock runs a fixed 4-pair Gaussian stack (extraFrostPairs = 3)
-    // to match the measured 15.5 pt blur sigma regardless of the custom Frost slider.
+    // in the half-resolution quadrant (sigma = 15.5 pt is well below half-res Nyquist).
+    // Both dock modes finish the final vertical pass into m_blurTemp2 so GlassPS /
+    // MacosLiquidGlassDockPS sample m_blurTemp2 directly with a single fetch on every
+    // frame (eliminating 17-51 taps/pixel on cached-blur hover, glint, and icon frames).
     const float frostAmt = state.macosLiquidGlass
         ? 0.875F
         : static_cast<float>((state.fxFlags >> 16) & 0xFFu) / 255.0F;
     const int extraFrostPairs = static_cast<int>(std::lround(
         std::clamp((frostAmt - 0.5F) * 2.0F, 0.0F, 1.0F) * 4.0F));
     const bool wantsBlur = state.macosLiquidGlass || (state.fxFlags & DOCK_FX_BLUR) != 0;
-    if (wantsBlur && m_backdropValid && extraFrostPairs > 0 &&
-        m_blurTemp2 == nullptr) {
+    if (wantsBlur && m_backdropValid && m_blurTemp2 == nullptr) {
         EnsureDockBlurTemp2();
     }
     const bool frostPass = wantsBlur && m_backdropValid &&
         m_blurTemp != nullptr && (extraFrostPairs == 0 || m_blurTemp2 != nullptr);
+    const bool precomputedFinalV = frostPass && m_blurTemp2 != nullptr;
+    frame.mappedConstants->scene3[3] = precomputedFinalV ? 1.0F : 0.0F;
     if (frostPass) {
         const BlurCacheKey blurKey{m_backdropGpuSerial, state.width, state.height,
             state.macosLiquidGlass ? 0u : (state.fxFlags & ~(0x3Fu << 8)),
             state.macosLiquidGlass};
-        if (m_blurTempIsShaderResource && blurKey == m_blurCache) {
+        const bool cachedReady = precomputedFinalV
+            ? m_blurTemp2IsShaderResource
+            : m_blurTempIsShaderResource;
+        if (cachedReady && blurKey == m_blurCache) {
             ProfileScope::Mark("Renderer::ReuseCachedBlur");
         } else {
             D3D12_CPU_DESCRIPTOR_HANDLE blurRtvBase =
                 m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
             blurRtvBase.ptr += static_cast<SIZE_T>(kBufferCount) * m_rtvDescriptorSize;
-            RecordFrostBlur(m_commandList.Get(), frostAmt, blurRtvBase, m_rtvDescriptorSize,
-                srvTable0, m_srvDescriptorSize, m_blurTemp.Get(), m_blurTempIsShaderResource,
-                m_blurTemp2.Get(), m_blurTemp2IsShaderResource, m_blurPipeline.Get(),
-                m_blurVPipeline.Get(), m_blurH2Pipeline.Get());
+            if (state.macosLiquidGlass) {
+                const UINT halfW = (state.width + 1U) / 2U;
+                const UINT halfH = (state.height + 1U) / 2U;
+                D3D12_VIEWPORT halfViewport{0.0F, 0.0F, static_cast<float>(halfW),
+                    static_cast<float>(halfH), 0.0F, 1.0F};
+                D3D12_RECT halfScissor{0, 0, static_cast<LONG>(halfW), static_cast<LONG>(halfH)};
+                m_commandList->RSSetViewports(1, &halfViewport);
+                m_commandList->RSSetScissorRects(1, &halfScissor);
+                RecordFrostBlur(m_commandList.Get(), frostAmt, blurRtvBase, m_rtvDescriptorSize,
+                    srvTable0, m_srvDescriptorSize, m_blurTemp.Get(), m_blurTempIsShaderResource,
+                    m_blurTemp2.Get(), m_blurTemp2IsShaderResource, m_blurPipeline.Get(),
+                    m_blurVPipeline.Get(), m_blurH2Pipeline.Get(), true);
+                m_commandList->RSSetViewports(1, &viewport);
+                m_commandList->RSSetScissorRects(1, &scissor);
+            } else {
+                RecordFrostBlur(m_commandList.Get(), frostAmt, blurRtvBase, m_rtvDescriptorSize,
+                    srvTable0, m_srvDescriptorSize, m_blurTemp.Get(), m_blurTempIsShaderResource,
+                    m_blurTemp2.Get(), m_blurTemp2IsShaderResource, m_blurPipeline.Get(),
+                    m_blurVPipeline.Get(), m_blurH2Pipeline.Get(), precomputedFinalV);
+            }
             m_blurCache = blurKey;
         }
         m_commandList->OMSetRenderTargets(1, &renderTarget, FALSE, nullptr);
     }
 
-    m_commandList->SetGraphicsRootDescriptorTable(2, srvTable0);
+    D3D12_GPU_DESCRIPTOR_HANDLE glassSrvTable = srvTable0;
+    if (precomputedFinalV) {
+        glassSrvTable.ptr += 4ULL * m_srvDescriptorSize;
+    }
+    m_commandList->SetGraphicsRootDescriptorTable(2, glassSrvTable);
     m_commandList->SetPipelineState(m_glassPipeline.Get());
     m_commandList->DrawInstanced(3, 1, 0, 0);
 

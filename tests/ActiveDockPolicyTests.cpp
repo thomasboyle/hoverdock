@@ -252,6 +252,36 @@ void TestHoverLabelSelfDirtSuppression() {
         hoverRect, 1010ULL));
 }
 
+void TestBackdropCadenceBackoff() {
+    using active_dock_policy::BackdropCadence;
+    using active_dock_policy::kBackdropDeepIdleHysteresisTicks;
+    using active_dock_policy::kBackdropRestingHysteresisTicks;
+    using active_dock_policy::NextBackdropCadence;
+
+    uint32_t streak = 0;
+    // Active ticks always reset streak and hold fast monitor-refresh cadence.
+    EXPECT(NextBackdropCadence(true, streak) == BackdropCadence::Fast);
+    EXPECT(streak == 0U);
+
+    // Stay fast during the initial hysteresis window so brief pauses don't stutter.
+    for (uint32_t i = 0; i < kBackdropRestingHysteresisTicks; ++i) {
+        EXPECT(NextBackdropCadence(false, streak) == BackdropCadence::Fast);
+    }
+    // Then step down to resting (33 ms) for the deep-idle hysteresis window (~3 s).
+    for (uint32_t i = 0; i < kBackdropDeepIdleHysteresisTicks; ++i) {
+        EXPECT(NextBackdropCadence(false, streak) == BackdropCadence::Resting);
+    }
+    // Sustained static desktop settles at Idle (125 ms) without unbounded counter growth.
+    const uint32_t settledStreak = streak;
+    EXPECT(NextBackdropCadence(false, streak) == BackdropCadence::Idle);
+    EXPECT(NextBackdropCadence(false, streak) == BackdropCadence::Idle);
+    EXPECT(streak == settledStreak);
+
+    // Any desktop activity immediately promotes back to Fast and resets streak.
+    EXPECT(NextBackdropCadence(true, streak) == BackdropCadence::Fast);
+    EXPECT(streak == 0U);
+}
+
 }  // namespace
 
 int main() {
@@ -260,6 +290,7 @@ int main() {
     TestGameAndFullscreenSuppression();
     TestStartMenuFallbackPolicy();
     TestHoverLabelSelfDirtSuppression();
+    TestBackdropCadenceBackoff();
     if (g_failures != 0) {
         std::fprintf(stderr, "ActiveDockPolicyTests: %d failure(s).\n", g_failures);
         return 1;

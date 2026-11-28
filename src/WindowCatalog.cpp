@@ -1079,43 +1079,46 @@ std::wstring WindowCatalog::CachedAppUserModelId(HWND window) {
 
 bool WindowCatalog::Refresh() {
     ProfileScope scope("WindowCatalog::Refresh");
-    std::vector<RunningWindow> previous = std::move(m_windows);
+    m_previousWindowsScratch.swap(m_windows);
     m_windows.clear();
     // Hidden windows only matter for pins (tray-resident apps), so skip the
     // candidate gathering entirely when nothing is pinned.
-    std::vector<HiddenWindowCandidate> hiddenCandidates;
-    m_hiddenCandidates = m_pinProfiles.empty() ? nullptr : &hiddenCandidates;
+    m_hiddenCandidatesScratch.clear();
+    m_hiddenCandidates = m_pinProfiles.empty() ? nullptr : &m_hiddenCandidatesScratch;
     EnumWindows(&WindowCatalog::EnumerateWindows, reinterpret_cast<LPARAM>(this));
     m_hiddenCandidates = nullptr;
     std::ranges::sort(m_windows, {}, &RunningWindow::handle);
 
     bool windowsChanged = true;
-    if (!previous.empty()) {
-        std::ranges::sort(previous, {}, &RunningWindow::handle);
+    if (!m_previousWindowsScratch.empty()) {
+        std::ranges::sort(m_previousWindowsScratch, {}, &RunningWindow::handle);
         // The snapshot comparison ignores enrichment, so a stable window set must
         // still be re-enriched when the AppUserModelId coverage changed (e.g. an
         // apps-folder pin appeared after the windows were first seen); otherwise
         // AUMID matching would never engage for them.
-        if (WindowsSnapshotEqual(previous, m_windows) &&
+        if (WindowsSnapshotEqual(m_previousWindowsScratch, m_windows) &&
             m_enrichedAumid == m_pinMatchingNeedsAumid) {
-            m_windows = std::move(previous);
+            m_windows.swap(m_previousWindowsScratch);
             windowsChanged = false;
         }
     }
+    m_previousWindowsScratch.clear();
     if (windowsChanged) {
         EnrichWindows();
     }
 
-    const std::vector<RunningWindow> previousBackground = std::move(m_backgroundProcesses);
+    m_previousBackgroundScratch.swap(m_backgroundProcesses);
     m_backgroundProcesses.clear();
-    CollectBackgroundProcesses(hiddenCandidates);
-    const bool backgroundEqual = previousBackground.size() == m_backgroundProcesses.size() &&
-        std::equal(previousBackground.begin(), previousBackground.end(),
+    CollectBackgroundProcesses(m_hiddenCandidatesScratch);
+    m_hiddenCandidatesScratch.clear();
+    const bool backgroundEqual = m_previousBackgroundScratch.size() == m_backgroundProcesses.size() &&
+        std::equal(m_previousBackgroundScratch.begin(), m_previousBackgroundScratch.end(),
             m_backgroundProcesses.begin(),
             [](const RunningWindow& left, const RunningWindow& right) {
                 return left.processId == right.processId &&
                     left.executablePath == right.executablePath;
             });
+    m_previousBackgroundScratch.clear();
     return windowsChanged || !backgroundEqual;
 }
 
@@ -1304,36 +1307,45 @@ bool IsHelperExecutableAlias(const std::wstring& windowName, const std::wstring&
         (windowPath[pinDirectory.size()] == L'\\' || windowPath[pinDirectory.size()] == L'/');
 }
 
-bool WindowCatalog::MatchWindowAgainstProfile(const PinMatchProfile& profile,
-    const RunningWindow& window) const noexcept {
-    if (!profile.packageFamily.empty()) {
-        if (PathMatchesPackageFamily(window.normalizedPath, profile.packageFamily)) {
-            return true;
-        }
-        if (AumidMatchesPackageFamily(window.appUserModelId, profile.packageFamily)) {
-            return true;
-        }
+bool WindowCatalog::MatchProcessAgainstProfile(const PinMatchProfile& profile,
+    const std::wstring& normalizedPath, const std::wstring& executableName) const noexcept {
+    if (!profile.packageFamily.empty() &&
+        PathMatchesPackageFamily(normalizedPath, profile.packageFamily)) {
+        return true;
     }
 
     for (const std::wstring& path : profile.normalizedPaths) {
-        if (EqualInsensitive(path, window.normalizedPath)) {
+        if (EqualInsensitive(path, normalizedPath)) {
             return true;
         }
     }
 
     for (const std::wstring& name : profile.executableNames) {
-        if (EqualInsensitive(name, window.executableName)) {
+        if (EqualInsensitive(name, executableName)) {
             return true;
         }
     }
 
     for (const std::wstring& path : profile.normalizedPaths) {
-        if (IsHelperExecutableAlias(window.executableName, window.normalizedPath, path)) {
+        if (IsHelperExecutableAlias(executableName, normalizedPath, path)) {
             return true;
         }
     }
 
+    return false;
+}
+
+bool WindowCatalog::MatchWindowAgainstProfile(const PinMatchProfile& profile,
+    const RunningWindow& window) const noexcept {
+    if (MatchProcessAgainstProfile(profile, window.normalizedPath, window.executableName)) {
+        return true;
+    }
+
     if (!window.appUserModelId.empty()) {
+        if (!profile.packageFamily.empty() &&
+            AumidMatchesPackageFamily(window.appUserModelId, profile.packageFamily)) {
+            return true;
+        }
         if (!profile.appsFolderAumid.empty() &&
             EqualInsensitive(profile.appsFolderAumid, window.appUserModelId)) {
             return true;
@@ -1945,18 +1957,18 @@ void WindowCatalog::CollectBackgroundProcesses(std::vector<HiddenWindowCandidate
 
     // Pins already lit by a visible window need no background lookup; when
     // every pin is visible the per-process queries below are skipped.
-    std::vector<const PinMatchProfile*> unmatchedProfiles;
-    unmatchedProfiles.reserve(m_pinProfiles.size());
+    m_unmatchedProfilesScratch.clear();
+    m_unmatchedProfilesScratch.reserve(m_pinProfiles.size());
     for (const PinMatchProfile& profile : m_pinProfiles) {
         const bool visible = std::ranges::any_of(m_windows,
             [this, &profile](const RunningWindow& window) {
                 return MatchWindowAgainstProfile(profile, window);
             });
         if (!visible) {
-            unmatchedProfiles.push_back(&profile);
+            m_unmatchedProfilesScratch.push_back(&profile);
         }
     }
-    if (unmatchedProfiles.empty()) {
+    if (m_unmatchedProfilesScratch.empty()) {
         return;
     }
 
@@ -1972,31 +1984,89 @@ void WindowCatalog::CollectBackgroundProcesses(std::vector<HiddenWindowCandidate
         if (hasVisibleWindow) {
             continue;
         }
-        const std::wstring path = CachedExecutablePath(candidate.processId);
-        if (path.empty()) {
+
+        HANDLE processHandle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+            candidate.processId);
+        if (processHandle == nullptr) {
             continue;
         }
-        RunningWindow process{};
-        process.handle = candidate.handle;
-        process.executablePath = path;
-        process.normalizedPath = CachedNormalizedPath(path);
-        process.executableName = FileNameWithoutExtension(path);
-        process.processId = candidate.processId;
-        // The shell and the UWP frame host always own hidden windows; a File
-        // Explorer pin would otherwise read as permanently running.
-        if (EqualInsensitive(process.executableName, L"explorer") ||
-            IsApplicationFrameHostPath(process.normalizedPath)) {
-            continue;
+        FILETIME createdFileTime{};
+        FILETIME ignored{};
+        ULONGLONG creationTime = 0;
+        if (GetProcessTimes(processHandle, &createdFileTime, &ignored, &ignored, &ignored) != FALSE) {
+            creationTime = (static_cast<ULONGLONG>(createdFileTime.dwHighDateTime) << 32) |
+                createdFileTime.dwLowDateTime;
         }
-        const bool matchesPin = std::ranges::any_of(unmatchedProfiles,
-            [this, &process](const PinMatchProfile* profile) {
-                return MatchWindowAgainstProfile(*profile, process);
-            });
-        if (!matchesPin || IsBackgroundPreloadProcess(candidate.processId)) {
-            continue;
+
+        RunningWindow matched{};
+        bool cacheHit = false;
+        bool isMatch = false;
+        {
+            const std::lock_guard lock(s_processPathMutex);
+            const auto cached = s_processPathCache.find(candidate.processId);
+            if (cached != s_processPathCache.end() && cached->second.creationTime == creationTime &&
+                creationTime != 0) {
+                cacheHit = true;
+                const ProcessPathEntry& entry = cached->second;
+                if (!entry.ignoredBackground) {
+                    isMatch = std::ranges::any_of(m_unmatchedProfilesScratch,
+                        [this, &entry](const PinMatchProfile* profile) {
+                            return MatchProcessAgainstProfile(
+                                *profile, entry.normalizedPath, entry.executableName);
+                        });
+                    if (isMatch) {
+                        matched.handle = candidate.handle;
+                        matched.executablePath = entry.path;
+                        matched.normalizedPath = entry.normalizedPath;
+                        matched.executableName = entry.executableName;
+                        matched.processId = candidate.processId;
+                    }
+                }
+            }
         }
-        m_backgroundProcesses.push_back(std::move(process));
+
+        if (!cacheHit) {
+            wchar_t pathBuf[kMaximumPathLength];
+            DWORD length = static_cast<DWORD>(std::size(pathBuf));
+            const BOOL success = QueryFullProcessImageNameW(processHandle, 0, pathBuf, &length);
+            if (success != FALSE && length > 0 && length < std::size(pathBuf)) {
+                ProcessPathEntry entry;
+                entry.path.assign(pathBuf, length);
+                entry.normalizedPath = CachedNormalizedPath(entry.path);
+                entry.executableName = FileNameWithoutExtension(entry.path);
+                entry.creationTime = creationTime;
+                // The shell and the UWP frame host always own hidden windows; a File
+                // Explorer pin would otherwise read as permanently running.
+                entry.ignoredBackground = EqualInsensitive(entry.executableName, L"explorer") ||
+                    IsApplicationFrameHostPath(entry.normalizedPath);
+                if (!entry.ignoredBackground) {
+                    isMatch = std::ranges::any_of(m_unmatchedProfilesScratch,
+                        [this, &entry](const PinMatchProfile* profile) {
+                            return MatchProcessAgainstProfile(
+                                *profile, entry.normalizedPath, entry.executableName);
+                        });
+                    if (isMatch) {
+                        matched.handle = candidate.handle;
+                        matched.executablePath = entry.path;
+                        matched.normalizedPath = entry.normalizedPath;
+                        matched.executableName = entry.executableName;
+                        matched.processId = candidate.processId;
+                    }
+                }
+                const std::lock_guard lock(s_processPathMutex);
+                if (s_processPathCache.size() >= 512) {
+                    s_processPathCache.clear();
+                }
+                s_processPathCache[candidate.processId] = std::move(entry);
+            }
+        }
+
+        if (isMatch && !IsBackgroundPreloadProcess(processHandle)) {
+            m_backgroundProcesses.push_back(std::move(matched));
+        }
+        CloseHandle(processHandle);
     }
+    m_unmatchedProfilesScratch.clear();
 }
 
 const RunningWindow* WindowCatalog::FindBackgroundProcessFor(const PinnedApp& app) const {
@@ -2019,15 +2089,11 @@ bool WindowCatalog::IsRunningInBackground(const PinnedApp& app) const {
     return FindBackgroundProcessFor(app) != nullptr;
 }
 
-bool WindowCatalog::IsBackgroundPreloadProcess(DWORD processId) {
+bool WindowCatalog::IsBackgroundPreloadProcess(HANDLE process) {
     using NtQueryInformationProcessFn = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
     static const auto query = reinterpret_cast<NtQueryInformationProcessFn>(
         GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"));
-    if (query == nullptr) {
-        return false;
-    }
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
-    if (process == nullptr) {
+    if (query == nullptr || process == nullptr) {
         return false;
     }
     // ProcessCommandLineInformation (60) yields a UNICODE_STRING header
@@ -2038,7 +2104,10 @@ bool WindowCatalog::IsBackgroundPreloadProcess(DWORD processId) {
         USHORT maximumLength;
         PWSTR buffer;
     };
-    std::vector<BYTE> storage(4096);
+    thread_local std::vector<BYTE> storage(4096);
+    if (storage.size() < 4096) {
+        storage.resize(4096);
+    }
     ULONG needed = 0;
     LONG status = query(process, kProcessCommandLineInformation, storage.data(),
         static_cast<ULONG>(storage.size()), &needed);
@@ -2047,7 +2116,6 @@ bool WindowCatalog::IsBackgroundPreloadProcess(DWORD processId) {
         status = query(process, kProcessCommandLineInformation, storage.data(),
             static_cast<ULONG>(storage.size()), &needed);
     }
-    CloseHandle(process);
     if (status < 0) {
         return false;
     }
@@ -2129,13 +2197,20 @@ std::wstring WindowCatalog::CachedExecutablePath(DWORD processId) {
         return {};
     }
     std::wstring path(pathBuf, length);
+    ProcessPathEntry entry;
+    entry.path = path;
+    entry.normalizedPath = CachedNormalizedPathStatic(path);
+    entry.executableName = FileNameWithoutExtension(path);
+    entry.creationTime = creationTime;
+    entry.ignoredBackground = EqualInsensitive(entry.executableName, L"explorer") ||
+        IsApplicationFrameHostPath(entry.normalizedPath);
     {
         const std::lock_guard lock(s_processPathMutex);
         // Bounded: process tables turn over; drop the cache rather than grow it.
         if (s_processPathCache.size() >= 512) {
             s_processPathCache.clear();
         }
-        s_processPathCache[processId] = {path, creationTime};
+        s_processPathCache[processId] = std::move(entry);
     }
     return path;
 }

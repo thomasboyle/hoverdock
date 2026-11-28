@@ -99,15 +99,19 @@ private:
     [[nodiscard]] const RunningWindow* FindBackgroundProcessFor(const PinnedApp& app) const;
     // Chromium-family background preloads (Edge Startup Boost, child
     // --type= processes) keep hidden windows without the app being open.
-    static bool IsBackgroundPreloadProcess(DWORD processId);
-    // PID-validated executable path: OpenProcess + QueryFullProcessImageName
-    // costs ~30-100us per window, dominating Refresh. Cache by PID, validated
-    // against process creation time so recycled PIDs never serve stale paths.
-    // Shared across catalog instances (background refreshes use throwaway
-    // catalogs); mutex-guarded, uncontended in practice.
+    static bool IsBackgroundPreloadProcess(HANDLE process);
+    // PID-validated executable path + pre-normalized metadata: OpenProcess +
+    // QueryFullProcessImageName costs ~30-100us per window, dominating Refresh.
+    // Cache by PID validated against process creation time so recycled PIDs
+    // never serve stale paths. Storing normalizedPath/executableName alongside
+    // path lets CollectBackgroundProcesses match non-matching OS processes with
+    // one mutex lock and zero wstring allocations.
     struct ProcessPathEntry {
         std::wstring path;
+        std::wstring normalizedPath;
+        std::wstring executableName;
         ULONGLONG creationTime = 0;
+        bool ignoredBackground = false;
     };
     static std::wstring CachedExecutablePath(DWORD processId);
     // Normalized-path cache: GetLongPathName hits FS metadata (~10-50us) per
@@ -132,6 +136,8 @@ private:
     static bool IsShellTarget(const std::wstring& target);
 
     [[nodiscard]] const PinMatchProfile* ProfileForPin(const PinnedApp& pin) const noexcept;
+    [[nodiscard]] bool MatchProcessAgainstProfile(const PinMatchProfile& profile,
+        const std::wstring& normalizedPath, const std::wstring& executableName) const noexcept;
     [[nodiscard]] bool MatchWindowAgainstProfile(const PinMatchProfile& profile,
         const RunningWindow& window) const noexcept;
     void EnrichWindows();
@@ -142,6 +148,10 @@ private:
     std::vector<RunningWindow> m_windows;
     std::vector<RunningWindow> m_backgroundProcesses;
     std::vector<HiddenWindowCandidate>* m_hiddenCandidates = nullptr;
+    std::vector<RunningWindow> m_previousWindowsScratch;
+    std::vector<RunningWindow> m_previousBackgroundScratch;
+    std::vector<HiddenWindowCandidate> m_hiddenCandidatesScratch;
+    std::vector<const PinMatchProfile*> m_unmatchedProfilesScratch;
     std::vector<PinMatchProfile> m_pinProfiles;
     std::vector<PinnedApp> m_cachedPinProfileSources;
     std::vector<std::pair<std::wstring, uint64_t>> m_cachedPinFileStamps;

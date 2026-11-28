@@ -232,9 +232,8 @@ private:
     // 0 = no timer while Hidden with a healthy LL hook (event-driven via hook + FG WinEvent).
     static constexpr UINT kCursorWatchHiddenIntervalMs = 0;
     static constexpr UINT kDeferredRefreshDelayMs = 400;
-    static constexpr UINT kBackdropIdleIntervalMs = 250;
+    static constexpr UINT kBackdropIdleIntervalMs = 125;
     static constexpr UINT kBackdropRestingIntervalMs = 33;
-    static constexpr UINT kBackdropRestingHysteresisTicks = 15;
     static constexpr UINT kTaskbarMonitorIntervalMs = 100;
     static constexpr UINT kTaskbarMonitorSlowIntervalMs = 5000;
     static constexpr int kTaskbarMonitorCalmPasses = 5;
@@ -410,6 +409,7 @@ private:
     void ReassertOverlayZOrder();
     void ScheduleResumeZOrderReassert();
     void OnSystemWake(bool sessionJustUnlocked = false);
+    void SuspendBackgroundWork() noexcept;
     void SyncWorkAreaWindows(bool notifyAll);
     void CaptureWakeLayout();
     void ScheduleWakeLayoutSettle();
@@ -633,9 +633,10 @@ private:
     void OnBackdropTick();
     void StartBackdropTimer() noexcept;
     void StopBackdropTimer() noexcept;
+    void PromoteBackdropTimer() noexcept;
     [[nodiscard]] bool ArmBackdropFastTimer() noexcept;
     void DisarmBackdropFastTimer() noexcept;
-    void SyncBackdropTimerInterval(bool wantFast, bool wantResting = false) noexcept;
+    void SyncBackdropTimerInterval(active_dock_policy::BackdropCadence cadence) noexcept;
     void HandlePointer(POINT cursor);
     void UpdateGlintTarget(POINT cursor);
     void TickGlint();
@@ -646,6 +647,7 @@ private:
     // black/white ink crossfade when it crosses the hysteresis band.
     void UpdateChromeInkTarget();
     void TickChromeInk();
+    void StopChromeInk() noexcept;
     void StopGlint() noexcept;
     void HandleContextMenu(POINT screenPoint);
     [[nodiscard]] std::vector<ContextItem> BuildContextItems(int icon, DisplayApp& outApp,
@@ -1108,6 +1110,7 @@ private:
     int m_wakeLayoutFollowUps = 0;
     bool m_wakeLayoutCaptured = false;
     bool m_sessionLocked = false;
+    bool m_displayOff = false;
     wake_policy::WorkAreaStormState m_workAreaStorm{};
     LONG m_overlayX = 0;
     LONG m_overlayY = 0;
@@ -1135,6 +1138,12 @@ private:
     UINT m_backdropIdleStreak = 0;
     bool m_dropPresentPending = false;
     std::atomic<bool> m_refreshInFlight{false};
+    // Immutable UI-thread snapshot caches shared with m_catalogWorker so idle
+    // 400 ms hidden ticks perform zero UI-thread heap allocations.
+    std::shared_ptr<const std::vector<PinnedApp>> m_cachedPinsSnapshot;
+    std::shared_ptr<const std::vector<DisplayApp>> m_cachedAppsSnapshot;
+    std::shared_ptr<const std::vector<std::wstring>> m_cachedIconKeysSnapshot;
+    uint64_t m_cachedIconKeysSerial = ~0ULL;
     // Retry of pinned apps whose icon extraction failed (see BeginBackgroundRefresh).
     double m_lastIconRetry = 0.0;
     double m_iconRetryDelay = 4.0;

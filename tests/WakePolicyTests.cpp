@@ -19,7 +19,14 @@ int g_failures = 0;
 void TestIconReloadAndWakeActivationPolicy() {
     using wake_policy::CatalogCatchUpBudgetSeconds;
     using wake_policy::ShouldReloadIconsForExtent;
+    using wake_policy::ShouldSuspendBackgroundWork;
     using wake_policy::ShouldUsePostWakeCursorWatch;
+
+    // Background polling suspends completely while session is locked or display is off.
+    EXPECT(!ShouldSuspendBackgroundWork(false, false));
+    EXPECT(ShouldSuspendBackgroundWork(true, false));
+    EXPECT(ShouldSuspendBackgroundWork(false, true));
+    EXPECT(ShouldSuspendBackgroundWork(true, true));
 
     // WM_DISPLAYCHANGE on wake with unchanged DPI/scale must NOT reload icons.
     EXPECT(!ShouldReloadIconsForExtent(84U, 84U));

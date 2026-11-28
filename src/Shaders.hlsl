@@ -9,7 +9,7 @@ cbuffer FrameData : register(b0)
     float4 scene0; // output width, output height, glass alpha, dock scale
     float4 scene1; // fx bitmask | icon count, DPI scale, dev bounds, backdrop valid
     float4 scene2; // pointer glint x, y (output px), strength 0..1, unused
-    float4 scene3; // dock: x = chrome ink darkness 0 (white) .. 1 (black), z = 1 for macOS 26 Liquid Glass; panels: y = corner radius px (0 = default)
+    float4 scene3; // dock: x = chrome ink darkness 0 (white) .. 1 (black), z = 1 for macOS 26 Liquid Glass, w = 1 when blurTemp2 holds the precomputed final vertical blur; panels: y = corner radius px (0 = default)
 };
 
 struct IconInstance
@@ -943,8 +943,19 @@ float4 MacosLiquidGlassDockPS(float2 pixel, float2 outputSize, float dpi)
     float insideAlpha;
     if (hasBackdrop)
     {
-        const float blurPx = DOCK_MACOS_GLASS_BLUR_SIGMA_PT * dpi;
-        float3 backdrop = SampleGlassAxis(blurTemp, uvDisp, uvDisp, uvDisp, texel, blurPx, float2(0.0, 1.0));
+        float3 backdrop;
+        if (scene3.w > 0.5)
+        {
+            float2 halfLo;
+            float2 halfHi;
+            CcHalfBounds(outputSize, texel, halfLo, halfHi);
+            backdrop = blurTemp2.SampleLevel(linearClamp, clamp(uvDisp * 0.5, halfLo, halfHi), 0).rgb;
+        }
+        else
+        {
+            const float blurPx = DOCK_MACOS_GLASS_BLUR_SIGMA_PT * dpi;
+            backdrop = SampleGlassAxis(blurTemp, uvDisp, uvDisp, uvDisp, texel, blurPx, float2(0.0, 1.0));
+        }
         if (lensOn > 0.5 && t > 0.0)
         {
             const float3 crisp = backdropTexture.SampleLevel(linearClamp, uvDisp, 0).rgb;
@@ -962,8 +973,8 @@ float4 MacosLiquidGlassDockPS(float2 pixel, float2 outputSize, float dpi)
 
     // Diagonal Top-Left (-45 deg) + Bottom-Right (+135 deg) specular rim
     // (CASDFKeyFillHighlightEffect).
-    const float ang = atan2(-dockNrm.y, dockNrm.x);
-    const float rimAng = 0.18 + 0.545 * pow(abs(cos(ang - 2.356194)), 1.08);
+    // |cos(atan2(-dockNrm.y, dockNrm.x) - 3*pi/4)| == |dockNrm.x + dockNrm.y| / sqrt(2).
+    const float rimAng = 0.18 + 0.545 * pow(0.70710678 * abs(dockNrm.x + dockNrm.y), 1.08);
     const float rimBand = saturate(1.0 - insideDistance / max(1.15 * dpi, 1.0));
     const float rimGlow = 0.08 * exp(-insideDistance / max(2.5 * k, 1.0));
     const float rimStrength = saturate(rimAng * (rimBand + rimGlow)) * rimGain;
@@ -1047,9 +1058,9 @@ float4 GlassPS(VertexOutput input) : SV_Target
     // Dock: crisp 1 px coverage (the spec edge is a 0.5-coverage crossing).
     const float mask = !dockStyle ? 1.0 - smoothstep(-aa, aa, distance) : saturate(0.5 - distance);
     // SDF gradient = 2D surface direction (CASDFLayer-style). ddx/ddy gives
-    // screen-space analytic derivatives of the SDF field.
-    const float2 screenGradient = float2(ddx(distance), ddy(distance));
-    const float2 gradient = !dockStyle ? screenGradient : dockNrm;
+    // screen-space analytic derivatives of the SDF field (uniform !dockStyle
+    // branch skips quad derivatives on dock / dock-face draws).
+    const float2 gradient = !dockStyle ? float2(ddx(distance), ddy(distance)) : dockNrm;
     // Per-effect master switches (dock settings, default all on). Decoded
     // from the scene1.x bitmask; each gates exactly one pipeline stage.
     // Declared before the shadow early-out so every branch can use them.
@@ -1135,62 +1146,76 @@ float4 GlassPS(VertexOutput input) : SV_Target
     // Rim/specular accents still reference this as the glass body color.
     const float3 glassTint = DOCK_FROST_OVER_WHITE;
 
-    // ---- Bevel geometry ---------------------------------------------------
-    // Panels: the bevel spans the short half-axis so the whole face refracts
-    // as one convex lens. Dock: an edge band (see GlassBevelWidth) - steep
-    // warp at the rim, flat undistorted center. halfSize already carries dpi
-    // and dock scale via the layout, so the lens stays proportional at every
-    // size. x = saturate(depth/bevel) reaches 1 inside the band because the
-    // SDF returns true interior depth.
-    float bevelWidth = GlassBevelWidth(halfSize, cornerRadius, dpi, isPanel);
-    float height01;
-    float slopeMag;
-    float2 uvR;
-    float2 uvG;
-    float2 uvB;
-    ComputeBevelRefraction(uv, texel, outward, insideDistance, bevelWidth, dpi, isPanel,
-        dockStyle, lensOn > 0.5, dispOn > 0.5, height01, slopeMag, uvR, uvG, uvB);
-    const float rimLightDamp = 1.0;
-
-    float frostRim;
-    float frostCore;
-    const float panelFrost = max(frostAmount,
-        max(charcoalOn * DOCK_PANEL_FROST_BLUR_FLOOR,
-            (dockStyle ? 0.0 : textPanel * DOCK_TEXT_PANEL_FROST_FLOOR)));
-    FrostMicaRadii(panelFrost, frostRim, frostCore);
-
+    const bool precomputedBlur = scene3.w > 0.5 && hasBackdrop && frostOn > 0.5;
+    float bevelWidth = 0.0;
+    float height01 = 1.0;
+    float slopeMag = 0.0;
     float3 frostedBackground;
-    if (!hasBackdrop)
+    if (precomputedBlur && dockStyle)
     {
-        frostedBackground = glassTint;
+        // Dock blur cache already holds the exact final vertical pass (BlurVPS)
+        // in blurTemp2; skip bevel refraction math and all vertical blur taps.
+        frostedBackground = blurTemp2.Load(int3(int2(pixel), 0)).rgb;
     }
     else
     {
-#if LIQUID_DEBUG_REFRACTION_ONLY
+        // ---- Bevel geometry ---------------------------------------------------
+        // Panels: the bevel spans the short half-axis so the whole face refracts
+        // as one convex lens. Dock: an edge band (see GlassBevelWidth) - steep
+        // warp at the rim, flat undistorted center. halfSize already carries dpi
+        // and dock scale via the layout, so the lens stays proportional at every
+        // size. x = saturate(depth/bevel) reaches 1 inside the band because the
+        // SDF returns true interior depth.
+        bevelWidth = GlassBevelWidth(halfSize, cornerRadius, dpi, isPanel);
+        float2 uvR;
+        float2 uvG;
+        float2 uvB;
+        ComputeBevelRefraction(uv, texel, outward, insideDistance, bevelWidth, dpi, isPanel,
+            dockStyle, lensOn > 0.5, dispOn > 0.5, height01, slopeMag, uvR, uvG, uvB);
+
+        if (!hasBackdrop)
         {
-            float3 dbg = backdropTexture.Sample(linearClamp, uvG).rgb;
-            return float4(dbg * mask, mask);
+            frostedBackground = glassTint;
         }
-#endif
-        const float blurPx = SpotlightPanel() ? DOCK_SPOTLIGHT_BLUR_PX * dpi : lerp(frostRim, frostCore, height01) * dpi;
-        if (frostOn < 0.5)
+        else if (precomputedBlur)
         {
-            if (all(uvR == uvG) && all(uvB == uvG))
-            {
-                frostedBackground = backdropTexture.Sample(linearClamp, uvG).rgb;
-            }
-            else
-            {
-                frostedBackground = float3(backdropTexture.Sample(linearClamp, uvR).r,
-                    backdropTexture.Sample(linearClamp, uvG).g,
-                    backdropTexture.Sample(linearClamp, uvB).b);
-            }
+            frostedBackground = blurTemp2.Load(int3(int2(pixel), 0)).rgb;
         }
         else
         {
-            frostedBackground = SampleGlassAxis(blurTemp, uvR, uvG, uvB, texel, blurPx, float2(0.0, 1.0));
+#if LIQUID_DEBUG_REFRACTION_ONLY
+            {
+                float3 dbg = backdropTexture.Sample(linearClamp, uvG).rgb;
+                return float4(dbg * mask, mask);
+            }
+#endif
+            float frostRim;
+            float frostCore;
+            const float panelFrost = max(frostAmount,
+                max(charcoalOn * DOCK_PANEL_FROST_BLUR_FLOOR,
+                    (dockStyle ? 0.0 : textPanel * DOCK_TEXT_PANEL_FROST_FLOOR)));
+            FrostMicaRadii(panelFrost, frostRim, frostCore);
+            const float blurPx = SpotlightPanel() ? DOCK_SPOTLIGHT_BLUR_PX * dpi : lerp(frostRim, frostCore, height01) * dpi;
+            if (frostOn < 0.5)
+            {
+                if (all(uvR == uvG) && all(uvB == uvG))
+                {
+                    frostedBackground = backdropTexture.Sample(linearClamp, uvG).rgb;
+                }
+                else
+                {
+                    frostedBackground = float3(backdropTexture.Sample(linearClamp, uvR).r,
+                        backdropTexture.Sample(linearClamp, uvG).g,
+                        backdropTexture.Sample(linearClamp, uvB).b);
+                }
+            }
+            else
+            {
+                frostedBackground = SampleGlassAxis(blurTemp, uvR, uvG, uvB, texel, blurPx, float2(0.0, 1.0));
+            }
         }
     }
+    const float rimLightDamp = 1.0;
 
     // ---- macOS 27 dock material (dock + dock-face panels) -----------------
     // fill = cool white tint (165,162,193) at ~29% over the backdrop; rim is a
@@ -1401,8 +1426,7 @@ void ComputeFrostUVs(float2 pixel, float2 outputSize, float dpi, bool allowDispe
     {
         distance = SdSquircleBox(pixel - outputSize * 0.5, halfSize, cornerRadius);
     }
-    const float2 screenGradient = float2(ddx(distance), ddy(distance));
-    const float2 gradient = !dockStyle ? screenGradient : dockNrm;
+    const float2 gradient = !dockStyle ? float2(ddx(distance), ddy(distance)) : dockNrm;
     const float2 texel = 1.0 / outputSize;
     const float2 outward = gradient / max(length(gradient), 0.0001);
     const float insideDistance = max(-distance, 0.0);
@@ -1435,6 +1459,13 @@ float4 BlurHPS(VertexOutput input) : SV_Target
         const float blurPx = CcBlurPxAt(fullPixel, max(scene1.y, 1.0));
         return float4(CcSampleAxis(backdropTexture, ccUv, texel, blurPx, float2(1.0, 0.0)), 1.0);
     }
+    if (MacosLiquidGlassDock())
+    {
+        const float2 fullPixel = input.position.xy * 2.0;
+        const float2 macUv = clamp(fullPixel * texel, texel * 0.5, 1.0 - texel * 0.5);
+        const float blurPx = DOCK_MACOS_GLASS_BLUR_SIGMA_PT * max(scene1.y, 1.0);
+        return float4(CcSampleAxis(backdropTexture, macUv, texel, blurPx, float2(1.0, 0.0)), 1.0);
+    }
     float2 uvR;
     float2 uvG;
     float2 uvB;
@@ -1455,6 +1486,12 @@ float4 BlurVPS(VertexOutput input) : SV_Target
         const float blurPx = CcBlurPxAt(input.position.xy * 2.0, max(scene1.y, 1.0));
         return float4(CcSampleAxisHalf(blurTemp, halfUv, outputSize, texel, blurPx, float2(0.0, 1.0)), 1.0);
     }
+    if (MacosLiquidGlassDock())
+    {
+        const float2 halfUv = input.position.xy * texel;
+        const float blurPx = DOCK_MACOS_GLASS_BLUR_SIGMA_PT * max(scene1.y, 1.0);
+        return float4(CcSampleAxisHalf(blurTemp, halfUv, outputSize, texel, blurPx, float2(0.0, 1.0)), 1.0);
+    }
     float2 uvR;
     float2 uvG;
     float2 uvB;
@@ -1464,9 +1501,9 @@ float4 BlurVPS(VertexOutput input) : SV_Target
     return float4(v, 1.0);
 }
 
-// Pass 3: horizontal Gaussian axis from temp2 back into temp; GlassPS
-// finishes the final vertical axis from temp (except CC, which finishes with
-// BlurVPS into temp2 and samples temp2 directly in CcGlass).
+// Pass 3: horizontal Gaussian axis from temp2 back into temp; dock draws and
+// CC finish with BlurVPS into temp2 so GlassPS/MacosLiquidGlassDockPS read
+// temp2 directly without re-running vertical blur on cached-blur frames.
 float4 BlurHPS2(VertexOutput input) : SV_Target
 {
     const float2 outputSize = scene0.xy;
@@ -1475,6 +1512,12 @@ float4 BlurHPS2(VertexOutput input) : SV_Target
     {
         const float2 halfUv = input.position.xy * texel;
         const float blurPx = CcBlurPxAt(input.position.xy * 2.0, max(scene1.y, 1.0));
+        return float4(CcSampleAxisHalf(blurTemp2, halfUv, outputSize, texel, blurPx, float2(1.0, 0.0)), 1.0);
+    }
+    if (MacosLiquidGlassDock())
+    {
+        const float2 halfUv = input.position.xy * texel;
+        const float blurPx = DOCK_MACOS_GLASS_BLUR_SIGMA_PT * max(scene1.y, 1.0);
         return float4(CcSampleAxisHalf(blurTemp2, halfUv, outputSize, texel, blurPx, float2(1.0, 0.0)), 1.0);
     }
     float2 uvR;

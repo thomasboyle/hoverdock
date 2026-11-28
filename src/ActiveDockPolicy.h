@@ -32,6 +32,31 @@ namespace active_dock_policy {
 inline constexpr uint64_t kSelfPresentSuppressWindowMs = 45ULL;
 inline constexpr uint64_t kSelfPresentCatchUpDelayMs = 65ULL;
 inline constexpr uint32_t kCalmHealthyHookWatchMs = 1000U;
+inline constexpr uint32_t kBackdropRestingHysteresisTicks = 15U;
+inline constexpr uint32_t kBackdropDeepIdleHysteresisTicks = 90U;
+
+enum class BackdropCadence : uint8_t {
+    Fast = 0,
+    Resting = 1,
+    Idle = 2,
+};
+
+[[nodiscard]] constexpr BackdropCadence NextBackdropCadence(bool active,
+    uint32_t& quietStreak) noexcept {
+    if (active) {
+        quietStreak = 0U;
+        return BackdropCadence::Fast;
+    }
+    if (quietStreak < kBackdropRestingHysteresisTicks) {
+        ++quietStreak;
+        return BackdropCadence::Fast;
+    }
+    if (quietStreak < kBackdropRestingHysteresisTicks + kBackdropDeepIdleHysteresisTicks) {
+        ++quietStreak;
+        return BackdropCadence::Resting;
+    }
+    return BackdropCadence::Idle;
+}
 
 [[nodiscard]] constexpr bool PointInRect(POINT pt, const RECT& r) noexcept {
     return pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
