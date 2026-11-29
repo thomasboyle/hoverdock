@@ -234,11 +234,6 @@ void RemoveLegacyAutomaticPowerPlan();
 // Shared macOS 26 Control Centre controls + accent, used by Quick Settings and
 // Dock Settings (defined in QuickSettingsPanel.cpp).
 namespace dock_detail {
-// Quick Settings accent / icon colour (BGR order in draw calls). Default #98A869,
-// overridden by dock.ini QuickSettingsIconColor.
-extern uint8_t g_qsAccentR;
-extern uint8_t g_qsAccentG;
-extern uint8_t g_qsAccentB;
 struct CcAccents {
     uint8_t accentR;
     uint8_t accentG;
@@ -247,7 +242,6 @@ struct CcAccents {
     uint8_t fillG;
     uint8_t fillB;
 };
-void SetQsAccent(unsigned rgb) noexcept;
 [[nodiscard]] CcAccents ResolveCcAccents(bool macosCc) noexcept;
 // Dark or light glyph ink that stays legible on top of the given accent fill.
 void CcOnAccentInk(uint8_t accentR, uint8_t accentG, uint8_t accentB, uint8_t& r, uint8_t& g,

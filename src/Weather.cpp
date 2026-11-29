@@ -161,7 +161,6 @@ void WeatherService::Start(HWND notifyWindow, UINT notifyMessage) {
     Stop();
     m_notifyWindow = notifyWindow;
     m_notifyMessage = notifyMessage;
-    LoadCachedLocation();
     m_wakeEvent = CreateEventW(nullptr, FALSE, TRUE, nullptr);
     if (m_wakeEvent == nullptr) {
         return;
@@ -220,6 +219,8 @@ std::vector<uint8_t> WeatherService::RasterizeIcon(UINT extent) const {
 }
 
 void WeatherService::WorkerLoop() {
+    // Load cached coordinates on the worker thread to keep disk I/O off startup.
+    LoadCachedLocation();
     // COM not required for WinHTTP/WIC factory (WIC used on UI thread for raster).
     while (m_running) {
         (void)m_refreshRequested.exchange(false);

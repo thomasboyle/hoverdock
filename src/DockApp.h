@@ -190,6 +190,12 @@ private:
     static constexpr UINT kAiAttachmentMessage = WM_APP + 43;
     // Cursor crossed monitors while a fullscreen app is focused: re-sync Ctrl+Space.
     static constexpr UINT kSearchHotkeySyncMessage = WM_APP + 44;
+    // Background D3D12 device + PSO pipeline creation finished.
+    static constexpr UINT kRendererReadyMessage = WM_APP + 45;
+    // Deferred taskbar suppression on the first message-loop turn.
+    static constexpr UINT kStartupTaskbarMessage = WM_APP + 46;
+    // Asynchronous taskbar pin reconciliation finished: lParam owns std::vector<PinnedApp>.
+    static constexpr UINT kTaskbarPinsSyncMessage = WM_APP + 47;
     static constexpr UINT_PTR kWeatherTimerId = 10;
     static constexpr UINT_PTR kRefreshTimerId = 1;
     static constexpr UINT_PTR kDeferredRefreshTimerId = 2;
@@ -223,6 +229,9 @@ private:
     static constexpr UINT_PTR kWakeLayoutTimerId = 24;
     // Fallback timer for macOS dock icon reorder animation (when high-res waitable unavailable).
     static constexpr UINT_PTR kDragAnimTimerId = 25;
+    // One-shot timer staggering non-critical boot services off the t=0 startup path.
+    static constexpr UINT_PTR kDeferredBootTimerId = 26;
+    static constexpr UINT kDeferredBootDelayMs = 1500;
     static constexpr UINT kQsChevronFadeIntervalMs = 16;
     static constexpr float kQsChevronFadeMs = 140.0F;
     // Home tiles with a hover arrow: Wi-Fi, Bluetooth, Boost, Power, Sound,
@@ -356,11 +365,6 @@ private:
         LightPanels,
         CheckNow,
         Close,
-        QsColorSwatch,
-        QsColorHue,
-        QsColorSat,
-        QsColorVal,
-        QsColorReset,
         AiApiKey,
         AiModel,
     };
@@ -439,7 +443,10 @@ private:
     void LoadIconTextures();
     [[nodiscard]] IconLoadRequest PrepareIconLoad();
     void ApplyIconLoad(const IconLoadRequest& request,
-        const std::vector<std::vector<uint8_t>>& pixels);
+        const std::vector<std::vector<uint8_t>>& pixels, bool deferTrashIcons = false);
+    void FinishRendererInitialization();
+    void EnsureDeferredBootServicesStarted();
+    void ApplyTaskbarPinsSync(std::vector<PinnedApp> imported);
     void AssignIconTextureIndices();
     void EnsureTrayIcons();
     void RefreshTray(bool forceLayout);
@@ -526,10 +533,6 @@ private:
     void HandleSettingsClick(const SettingsHit& hit, UINT message);
     void ApplyFrostSliderAt(LONG clientX);
     void ApplyRevealSliderAt(LONG clientX);
-    // Quick Settings icon colour picker (Dock Settings). Drag maps x on the
-    // active hue / saturation / value track; Set applies live to Quick Settings.
-    void ApplyQsColorDragAt(LONG clientX);
-    void SetQsIconColorLive(unsigned rgb);
     [[nodiscard]] int SettingsHitIndex(POINT point) const noexcept;
     [[nodiscard]] bool SettingsScreenOrigin(POINT& origin) const noexcept;
     void InvalidateSettingsGlass() noexcept;
@@ -700,6 +703,7 @@ private:
     [[nodiscard]] bool SearchScreenOrigin(POINT& origin, SIZE& size, float& scale) const;
     void EnsureSearchFonts(float scale);
     void DestroySearchFonts() noexcept;
+    void StartSearchHotkey();
     void StartSearchServices();
     void StopSearchServices() noexcept;
     // Search panel glass: the dock's own material and corner (live-refreshed
@@ -1170,6 +1174,12 @@ private:
     std::atomic<UINT> m_pinIconGeneration{0};
     std::mutex m_pinIconMutex;
     std::optional<PinIconResult> m_pinIconPending;
+    bool m_rendererInitFailed = false;
+    bool m_showPendingRenderer = false;
+    bool m_deferredBootStarted = false;
+    bool m_trashIconsLoading = false;
+    int m_taskbarStartupSearchPasses = 0;
+    std::string m_fatalError;
     // ---- Spotlight Search ----
     FileSearchService m_fileSearch;
     SearchHotkey m_searchHotkey;
@@ -1315,6 +1325,7 @@ private:
     bool m_settingsHoverDirtyValid = false;
     SIZE m_settingsPresentSize{};
     bool m_frostSliderDragging = false;
+    bool m_revealSliderDragging = false;
     ULONGLONG m_frostSliderLastRenderMs = 0;
     RECT m_revealSliderTrack{};
     int m_livePopupGlassPending = -1;
@@ -1323,15 +1334,9 @@ private:
     // Live glass targets: 0 Dock Settings, 1 Quick Settings, 2 context menu, 3 Search.
     bool m_popupGlassDirty[4] = {};
     RECT m_frostSliderTrack{};
-    // Dock Settings Control Centre glass shapes (window px) and picker state.
+    // Dock Settings and Quick Settings Control Centre glass shapes (window px).
     std::vector<Renderer::CcShapeDesc> m_dsCcDescs;
     std::vector<Renderer::CcShapeDesc> m_qsCcDescs;
-    float m_dsHue = 0.0F;
-    float m_dsSat = 0.0F;
-    float m_dsVal = 1.0F;
-    bool m_dsHsvValid = false;
-    SettingsHitKind m_dsDragKind = SettingsHitKind::None;
-    RECT m_dsColorTracks[3]{};
     SIZE m_settingsSize{};
     std::vector<uint8_t> m_settingsGlass;
     uint64_t m_settingsGlassCcHash = 0;

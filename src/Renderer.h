@@ -82,8 +82,10 @@ class Renderer {
 public:
     ~Renderer();
 
-    // Starts D3D12 device creation on a worker; Initialize joins it.
-    void BeginDeviceCreation();
+    // Starts D3D12 device, frame resources, and PSO pipeline creation on a
+    // worker thread; posts notifyMessage to notifyWindow when ready.
+    void BeginDeviceCreation(HWND notifyWindow = nullptr, UINT notifyMessage = 0);
+    [[nodiscard]] bool IsDeviceCreationReady() const noexcept;
     void Initialize(HWND window, UINT width, UINT height);
     void Resize(UINT width, UINT height);
     void LoadIcons(const std::vector<std::wstring>& cacheKeys,

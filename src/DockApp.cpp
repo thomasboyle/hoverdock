@@ -1658,8 +1658,10 @@ void HideTaskbarWindow(HWND taskbar) noexcept {
     if (taskbar == nullptr || IsWindow(taskbar) == FALSE) {
         return;
     }
+    // SWP_ASYNCWINDOWPOS avoids stalling the dock UI thread if Explorer's
+    // taskbar window is still busy initializing during Windows logon.
     SetWindowPos(taskbar, HWND_BOTTOM, 0, 0, 0, 0,
-        SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
 }
 
 constexpr wchar_t kExplorerAdvancedKey[] =
@@ -2451,20 +2453,15 @@ int DockApp::Run() {
     }
 
     s_instance = this;
-    m_config.LoadOrCreate();
+    // Fast startup load: read dock.ini immediately and defer CloudStore /
+    // IShellLink taskbar pin reconciliation off the startup critical path.
+    m_config.LoadOrCreate(true);
     m_dockScale = m_config.DockScale();
     // A registered install newer than this binary means this copy is stale
     // (Setup updated the install dir while an older copy kept launching).
     // Hand off before touching taskbar/startup state; the new copy owns it.
     if (const std::optional<int> handOff = HandOffToNewerInstalledCopy()) {
         return *handOff;
-    }
-    m_renderer.BeginDeviceCreation();
-    // Sync startup entries (Run key + Task Scheduler RPC) off the UI thread so
-    // a contended Schedule service at logon never stalls dock initialization.
-    {
-        const bool launchAtStartup = m_config.LaunchAtStartup();
-        std::thread([launchAtStartup] { Startup::SyncWithConfig(launchAtStartup); }).detach();
     }
     {
         std::string current = Updater::CurrentVersion();
@@ -2476,69 +2473,40 @@ int DockApp::Run() {
     // Clear a fulfilled install record, or reclaim one retry when the last
     // launched install never took effect on this copy.
     ReconcileLastUpdate();
-    RestoreTaskbar();
     CreateOverlayWindow();
     UpdatePrimaryMonitor();
-    // Hide the native taskbar BEFORE any heavy startup work (window
-    // enumeration, D3D12 device creation, shell icon extraction). Those steps
-    // can take a second or more on a busy logon, and every millisecond before
-    // HideTaskbar is time the old taskbar stays visible. The taskbar monitor
-    // keeps it suppressed while the rest of init proceeds below.
     m_taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
     m_openPerfMenusMessage = RegisterWindowMessageW(L"Hoverdock.OpenPerfMenus");
     m_closePerfMenusMessage = RegisterWindowMessageW(L"Hoverdock.ClosePerfMenus");
     m_openQsPageMessage = RegisterWindowMessageW(L"Hoverdock.OpenQsPage");
     m_bluetoothTestMessage = RegisterWindowMessageW(L"Hoverdock.BluetoothTest");
     RegisterSystemResumeNotifications();
-    HideTaskbar();
+
+    // Start D3D12 device, frame resources, and cached/parallel PSO pipelines
+    // on a worker thread; kRendererReadyMessage finishes swap-chain setup on
+    // the UI thread without blocking mouse-hook or Ctrl+Space readiness.
+    m_renderer.BeginDeviceCreation(m_window, kRendererReadyMessage);
+
     // The dock face only renders clock + battery; skip synchronous WLAN/audio/
     // network COM RPC at boot (Quick Settings refreshes those when opened).
     static_cast<void>(m_tray.RefreshForDock());
-    m_weather.Start(m_window, kWeatherMessage);
-    m_badges.Start(m_window, kBadgeMessage);
-    m_bluetooth.Start(m_window, kBluetoothMessage);
-    m_bluetooth.SetHandsFree(m_config.HandsFree(), false);
-    SetTimer(m_window, kWeatherTimerId, WeatherService::kRefreshIntervalMs, nullptr);
     RebuildDisplayApps();
     RebuildLayout(false);
 
-    // Seed procedural glyphs (Start, Search) in memory immediately so the dock
-    // comes up without blocking on cold-disk shell icon extraction (which can
-    // take several seconds on first boot while Defender scans executables).
-    // EnsureMissingPinIconsAsync + RefreshWindowCatalog populate the app icons
-    // and running windows in the background right after the message loop starts.
-    const IconLoadRequest iconLoad = PrepareIconLoad();
-    std::vector<std::vector<uint8_t>> initialIcons(iconLoad.candidates.size());
-    for (size_t i = 0; i < iconLoad.candidates.size(); ++i) {
-        if (!iconLoad.candidates[i].empty() && IsSpecialDockTarget(iconLoad.candidates[i][0])) {
-            initialIcons[i] = Renderer::ExtractIconPixels(iconLoad.candidates[i], iconLoad.extent);
-        }
-    }
-    try {
-        m_renderer.Initialize(m_window, m_dockWidth, m_dockHeight);
-        m_rendererInitialized = true;
-        m_renderer.SetHoverLabelWindow(m_hoverLabelWindow);
-        ApplyIconLoad(iconLoad, initialIcons);
-        AssignIconTextureIndices();
-    } catch (...) {
-        DestroyWindow(m_window);
-        throw;
-    }
-    EnsureMissingPinIconsAsync();
-    RefreshRunningWindows(true);
+    // Register Ctrl+Space before entering the loop so Spotlight Search is
+    // triggerable immediately (Search falls back to CPU glass until D3D12 is
+    // ready and upgrades seamlessly once kRendererReadyMessage arrives).
+    StartSearchHotkey();
 
+    // Install WH_MOUSE_LL right before entering the message loop so hook
+    // callbacks are pumped immediately with zero risk of LowLevelHooksTimeout
+    // silent eviction during cold-boot initialization.
     m_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, &DockApp::MouseHook, m_instance, 0);
     if (m_mouseHook == nullptr) {
         Log(L"Low-level mouse hook unavailable; the dock can still be shown by moving over its window.");
     }
-    RegisterTrashNotify();
-    RegisterTrashDropTarget();
-    EnsureTrashIcons();
-    RefreshTrash(true);
     RegisterForegroundWatch();
     StartCursorWatch();
-    // Earlier versions ran Automatic on a custom "Hoverdock Automatic" plan.
-    std::thread(RemoveLegacyAutomaticPowerPlan).detach();
 
     GetCursorPos(&m_lastCursor);
     m_lastPointerSampleAt = QpcSeconds();
@@ -2546,16 +2514,19 @@ int DockApp::Run() {
     if (m_visibility == VisibilityState::Hidden) {
         StartRefreshTimer();
     }
-    Log(L"Dock initialized.");
-    // MFT file index (background, low priority) + Ctrl+Space.
-    // RefreshSearchApps already loads m_installedApps on its worker thread.
-    StartSearchServices();
-    // Startup transient allocations (icon extraction temps, shell queries) stay
-    // committed in the CRT heap; hand fully-free pages back to the OS once.
-    static_cast<void>(_heapmin());
-    // Prime the DDC brightness level off-thread (monitor round-trips stall far
-    // too long for the UI thread); the tile updates on arrival when it moved.
-    RefreshBrightnessAsync();
+
+    // Suppress the native taskbar on the very first message-loop turn so
+    // WH_MOUSE_LL and Ctrl+Space are already pumping even if Explorer is busy.
+    PostMessageW(m_window, kStartupTaskbarMessage, 0, 0);
+    if (m_renderer.IsDeviceCreationReady()) {
+        PostMessageW(m_window, kRendererReadyMessage, 0, 0);
+    }
+
+    // Stagger non-critical background services (Task Scheduler sync, taskbar
+    // pin sync, Weather, Badges, Bluetooth, DDC brightness) so they do not
+    // contend with D3D12 and dock icon extraction at t=0. Opening Quick
+    // Settings or Dock Settings early starts them immediately.
+    SetTimer(m_window, kDeferredBootTimerId, kDeferredBootDelayMs, nullptr);
     // Delayed first update check (lets the dock settle), then every 6 h while
     // running. The worker skips itself when auto-checks are disabled.
     StartUpdateTimer(kUpdateInitialDelayMs);
@@ -2629,6 +2600,13 @@ int DockApp::Run() {
             MSG message{};
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE) != FALSE) {
                 if (message.message == WM_QUIT) {
+                    if (!m_fatalError.empty()) {
+                        if (m_window != nullptr) {
+                            DestroyWindow(m_window);
+                            m_window = nullptr;
+                        }
+                        throw std::runtime_error(m_fatalError);
+                    }
                     return static_cast<int>(message.wParam);
                 }
                 TranslateMessage(&message);
@@ -2653,7 +2631,8 @@ LRESULT CALLBACK DockApp::WindowProcedure(HWND window, UINT message, WPARAM wPar
         if (message == DockApp::kSearchResultMessage || message == DockApp::kSearchAppsMessage ||
             message == DockApp::kSearchIconMessage || message == DockApp::kAiImageMessage ||
             message == DockApp::kAiAttachmentMessage || message == DockApp::kTrayIconsMessage ||
-            message == DockApp::kBoostResultMessage || message == DockApp::kUpdateResultMessage) {
+            message == DockApp::kBoostResultMessage || message == DockApp::kUpdateResultMessage ||
+            message == DockApp::kTaskbarPinsSyncMessage) {
             return 0;
         }
     }
@@ -3395,7 +3374,9 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
 
     case WM_DISPLAYCHANGE:
         UpdatePrimaryMonitor();
-        m_renderer.ResetAfterWake();
+        if (m_rendererInitialized) {
+            m_renderer.ResetAfterWake();
+        }
         RebuildLayout(true);
         HideTaskbar();
         SyncSearchHotkeyForFullscreen();
@@ -3619,6 +3600,23 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
     case kPinIconMessage:
         ApplyPinIcons(static_cast<UINT>(wParam));
         return 0;
+
+    case kRendererReadyMessage:
+        FinishRendererInitialization();
+        return 0;
+
+    case kStartupTaskbarMessage:
+        HideTaskbar();
+        return 0;
+
+    case kTaskbarPinsSyncMessage: {
+        std::unique_ptr<std::vector<PinnedApp>> imported(
+            reinterpret_cast<std::vector<PinnedApp>*>(lParam));
+        if (imported != nullptr) {
+            ApplyTaskbarPinsSync(std::move(*imported));
+        }
+        return 0;
+    }
 
         case kOverflowPaintMessage:
         m_overflowPaintQueued = false;
@@ -3944,12 +3942,29 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
             if (--m_resumeZOrderPasses <= 0) {
                 KillTimer(window, kResumeZOrderTimerId);
             }
+        } else if (wParam == kDeferredBootTimerId) {
+            EnsureDeferredBootServicesStarted();
         } else if (wParam == kTaskbarMonitorTimerId) {
             // Adaptive cadence: poll fast while suppression is actively fighting
-            // Explorer, then back off 10x when steady. Suppression latency in the
-            // worst steady case is one slow tick; TaskbarCreated/display-change
-            // events still re-hide immediately via HideTaskbar().
-            if (MaintainNativeTaskbarSuppression()) {
+            // Explorer (or waiting for Shell_TrayWnd to appear on early boot),
+            // then back off 10x when steady. Suppression latency in the worst
+            // steady case is one slow tick; TaskbarCreated/display-change events
+            // still re-hide immediately via HideTaskbar().
+            if (!m_taskbarHidden) {
+                CollectTaskbarWindows(m_taskbarEnumScratch);
+                if (!m_taskbarEnumScratch.empty()) {
+                    SuppressNativeTaskbar();
+                    m_taskbarMonitorQuietPasses = 0;
+                    m_taskbarStartupSearchPasses = 0;
+                    if (!m_taskbarMonitorFast) {
+                        m_taskbarMonitorFast = true;
+                        SetTimer(window, kTaskbarMonitorTimerId, kTaskbarMonitorIntervalMs, nullptr);
+                    }
+                } else if (m_taskbarMonitorFast && ++m_taskbarStartupSearchPasses >= 150) {
+                    m_taskbarMonitorFast = false;
+                    SetTimer(window, kTaskbarMonitorTimerId, kTaskbarMonitorSlowIntervalMs, nullptr);
+                }
+            } else if (MaintainNativeTaskbarSuppression()) {
                 m_taskbarMonitorQuietPasses = 0;
                 if (!m_taskbarMonitorFast) {
                     m_taskbarMonitorFast = true;
@@ -4851,7 +4866,9 @@ void DockApp::SuspendBackgroundWork() noexcept {
 }
 
 void DockApp::OnSystemWake(bool sessionJustUnlocked) {
-    m_renderer.ResetAfterWake();
+    if (m_rendererInitialized) {
+        m_renderer.ResetAfterWake();
+    }
     m_elevatedForegroundValid = false;
     m_postWakeUntil = QpcSeconds() + wake_policy::kPostWakeFastWatchSeconds;
     m_cursorWatchCalm = false;
@@ -5315,6 +5332,7 @@ DockApp::IconLoadRequest DockApp::PrepareIconLoad() {
     // A full reload supersedes any in-flight incremental pin-icon work, which
     // was extracted for a possibly different extent.
     ++m_pinIconGeneration;
+    m_trashIconsLoading = false;
     {
         const std::lock_guard lock(m_pinIconMutex);
         m_pinIconPending.reset();
@@ -5336,13 +5354,15 @@ DockApp::IconLoadRequest DockApp::PrepareIconLoad() {
 }
 
 void DockApp::ApplyIconLoad(const IconLoadRequest& request,
-    const std::vector<std::vector<uint8_t>>& pixels) {
+    const std::vector<std::vector<uint8_t>>& pixels, bool deferTrashIcons) {
     m_renderer.BeginIconBatch();
     try {
         m_renderer.LoadIcons(request.cacheKeys, pixels, request.extent);
         m_trayVisualKey.clear();
         EnsureTrayIcons();
-        EnsureTrashIcons();
+        if (!deferTrashIcons) {
+            EnsureTrashIcons();
+        }
         // LoadIcons dropped every atlas key, badge slots included.
         m_badgeVisualKey.clear();
         EnsureBadgeIcons();
@@ -5351,7 +5371,130 @@ void DockApp::ApplyIconLoad(const IconLoadRequest& request,
         throw;
     }
     m_renderer.EndIconBatch();
+    if (!deferTrashIcons) {
+        RefreshTrash(true);
+    }
+}
+
+void DockApp::FinishRendererInitialization() {
+    if (m_rendererInitialized || m_rendererInitFailed || m_window == nullptr) {
+        return;
+    }
+
+    // Seed procedural glyphs (Start, Search) in memory immediately so the dock
+    // comes up without blocking on cold-disk shell icon extraction.
+    const IconLoadRequest iconLoad = PrepareIconLoad();
+    std::vector<std::vector<uint8_t>> initialIcons(iconLoad.candidates.size());
+    for (size_t i = 0; i < iconLoad.candidates.size(); ++i) {
+        if (!iconLoad.candidates[i].empty() && IsSpecialDockTarget(iconLoad.candidates[i][0])) {
+            initialIcons[i] = Renderer::ExtractIconPixels(iconLoad.candidates[i], iconLoad.extent);
+        }
+    }
+
+    try {
+        m_renderer.Initialize(m_window, m_dockWidth, m_dockHeight);
+        m_rendererInitialized = true;
+        m_renderer.SetHoverLabelWindow(m_hoverLabelWindow);
+        ApplyIconLoad(iconLoad, initialIcons, true);
+        AssignIconTextureIndices();
+    } catch (const std::exception& exception) {
+        m_rendererInitFailed = true;
+        m_fatalError = exception.what();
+        PostQuitMessage(1);
+        return;
+    } catch (...) {
+        m_rendererInitFailed = true;
+        m_fatalError = "Renderer initialization failed.";
+        PostQuitMessage(1);
+        return;
+    }
+
+    EnsureMissingPinIconsAsync();
+    RefreshRunningWindows(true);
+    RegisterTrashNotify();
+    RegisterTrashDropTarget();
     RefreshTrash(true);
+    // Start the low-priority MFT/cached file index loader now that D3D12 is up.
+    m_fileSearch.Start(m_window, kSearchStatusMessage);
+    Log(L"Dock initialized.");
+
+    // If Search was opened via Ctrl+Space before D3D12 finished, upgrade its
+    // plate from CPU fallback to live GPU glass seamlessly.
+    if (IsSearchOpen()) {
+        m_searchGlass.clear();
+        PaintSearch();
+    }
+
+    // Honour an edge-show (or Search open) requested while D3D12 was coming up.
+    const bool pendingShow = m_showPendingRenderer;
+    m_showPendingRenderer = false;
+    POINT cursor{};
+    const bool haveCursor = GetCursorPos(&cursor) != FALSE;
+    if (pendingShow) {
+        if (IsSearchOpen()) {
+            BeginShow();
+        } else if (haveCursor && IsCursorInBottomHotZone(cursor) &&
+            !IsForegroundBorderlessFullscreenAt(cursor)) {
+            static_cast<void>(AdoptMonitorForCursor(cursor));
+            BeginShow();
+        }
+    } else if (haveCursor) {
+        HandlePointer(cursor);
+    }
+}
+
+void DockApp::EnsureDeferredBootServicesStarted() {
+    if (m_deferredBootStarted || m_window == nullptr) {
+        return;
+    }
+    m_deferredBootStarted = true;
+    KillTimer(m_window, kDeferredBootTimerId);
+
+    // Sync startup entries (Run key + Task Scheduler RPC) off the UI thread so
+    // a contended Schedule service at logon never stalls dock initialization.
+    {
+        const bool launchAtStartup = m_config.LaunchAtStartup();
+        std::thread([launchAtStartup] { Startup::SyncWithConfig(launchAtStartup); }).detach();
+    }
+
+    // Reconcile taskbar pins asynchronously when FollowTaskbarPins is enabled.
+    if (m_config.FollowsTaskbarPins()) {
+        const HWND replyWindow = m_window;
+        std::thread([replyWindow] {
+            auto imported = std::make_unique<std::vector<PinnedApp>>(DockConfig::QueryTaskbarPins());
+            if (!imported->empty() && IsWindow(replyWindow) != FALSE) {
+                auto* raw = imported.release();
+                if (PostMessageW(replyWindow, kTaskbarPinsSyncMessage, 0,
+                        reinterpret_cast<LPARAM>(raw)) == FALSE) {
+                    delete raw;
+                }
+            }
+        }).detach();
+    }
+
+    m_weather.Start(m_window, kWeatherMessage);
+    SetTimer(m_window, kWeatherTimerId, WeatherService::kRefreshIntervalMs, nullptr);
+    m_badges.Start(m_window, kBadgeMessage);
+    m_bluetooth.Start(m_window, kBluetoothMessage);
+    m_bluetooth.SetHandsFree(m_config.HandsFree(), false);
+    RefreshBrightnessAsync();
+    // Earlier versions ran Automatic on a custom "Hoverdock Automatic" plan.
+    std::thread(RemoveLegacyAutomaticPowerPlan).detach();
+    // Startup transient allocations stay committed in the CRT heap; hand
+    // fully-free pages back to the OS once.
+    static_cast<void>(_heapmin());
+}
+
+void DockApp::ApplyTaskbarPinsSync(std::vector<PinnedApp> imported) {
+    if (!m_config.ApplyImportedTaskbarPins(std::move(imported))) {
+        return;
+    }
+    ScheduleConfigSave();
+    RebuildDisplayApps();
+    RebuildLayout(false);
+    EnsureMissingPinIconsAsync();
+    RefreshRunningWindows(true);
+    QueueRenderFrame(false);
 }
 
 namespace {
@@ -5961,14 +6104,17 @@ void DockApp::RefreshTrash(bool forceLayout) {
     m_trashState.isEmpty = !full;
     if (!changed) {
         // Still ensure icons exist after a full texture reload (extent change).
-        if (!m_renderer.HasIconForTarget(RecycleBin::kEmptyTarget) ||
-            !m_renderer.HasIconForTarget(RecycleBin::kFullTarget)) {
+        if (!m_trashIconsLoading && m_rendererInitialized &&
+            (!m_renderer.HasIconForTarget(RecycleBin::kEmptyTarget) ||
+             !m_renderer.HasIconForTarget(RecycleBin::kFullTarget))) {
             EnsureTrashIcons();
             QueueRenderFrame();
         }
         return;
     }
-    EnsureTrashIcons();
+    if (!m_trashIconsLoading) {
+        EnsureTrashIcons();
+    }
     if (full != m_trashFull) {
         m_trashFull = full;
         AssignIconTextureIndices();
@@ -6994,6 +7140,7 @@ void DockApp::BeginOverflowShow() {
     if (IsOverflowOpen()) {
         return;
     }
+    EnsureDeferredBootServicesStarted();
 
     LARGE_INTEGER freq{};
     LARGE_INTEGER t0{};
@@ -7516,7 +7663,7 @@ LRESULT CALLBACK DockApp::DockSettingsProcedure(HWND window, UINT message, WPARA
             app->m_settingsPaintQueued = false;
             app->m_settingsHoverPaintOnly = false;
             app->m_frostSliderDragging = false;
-            app->m_dsDragKind = SettingsHitKind::None;
+            app->m_revealSliderDragging = false;
             std::vector<uint8_t>().swap(app->m_settingsBaseBits);
             std::vector<uint8_t>().swap(app->m_settingsPresentBits);
             std::vector<uint8_t>().swap(app->m_settingsContentScratch);
@@ -7543,13 +7690,10 @@ LRESULT CALLBACK DockApp::DockSettingsProcedure(HWND window, UINT message, WPARA
                 app->ApplyFrostSliderAt(point.x);
                 return 0;
             }
-            if (downKind == SettingsHitKind::RevealSpeed ||
-                downKind == SettingsHitKind::QsColorHue || downKind == SettingsHitKind::QsColorSat ||
-                downKind == SettingsHitKind::QsColorVal) {
+            if (downKind == SettingsHitKind::RevealSpeed) {
                 SetCapture(window);
-                app->m_dsDragKind = downKind;
-                downKind == SettingsHitKind::RevealSpeed ? app->ApplyRevealSliderAt(point.x)
-                                                         : app->ApplyQsColorDragAt(point.x);
+                app->m_revealSliderDragging = true;
+                app->ApplyRevealSliderAt(point.x);
                 return 0;
             }
         }
@@ -7565,9 +7709,8 @@ LRESULT CALLBACK DockApp::DockSettingsProcedure(HWND window, UINT message, WPARA
             app->ApplyFrostSliderAt(point.x);
             return 0;
         }
-        if (app->m_dsDragKind != SettingsHitKind::None) {
-            app->m_dsDragKind == SettingsHitKind::RevealSpeed ? app->ApplyRevealSliderAt(point.x)
-                                                              : app->ApplyQsColorDragAt(point.x);
+        if (app->m_revealSliderDragging) {
+            app->ApplyRevealSliderAt(point.x);
             return 0;
         }
         const int hover = app->SettingsHitIndex(point);
@@ -7593,16 +7736,11 @@ LRESULT CALLBACK DockApp::DockSettingsProcedure(HWND window, UINT message, WPARA
             app->ScheduleConfigSave();
             return 0;
         }
-        if (app->m_dsDragKind != SettingsHitKind::None) {
-            const SettingsHitKind dragKind = app->m_dsDragKind;
-            app->m_dsDragKind = SettingsHitKind::None;
+        if (app->m_revealSliderDragging) {
+            app->m_revealSliderDragging = false;
             ReleaseCapture();
-            dragKind == SettingsHitKind::RevealSpeed ? app->ApplyRevealSliderAt(point.x)
-                                                     : app->ApplyQsColorDragAt(point.x);
+            app->ApplyRevealSliderAt(point.x);
             app->ScheduleConfigSave();
-            if (dragKind != SettingsHitKind::RevealSpeed) {
-                app->QueueSettingsPaint();
-            }
             return 0;
         }
         const int hit = app->SettingsHitIndex(point);
@@ -7619,9 +7757,9 @@ LRESULT CALLBACK DockApp::DockSettingsProcedure(HWND window, UINT message, WPARA
 
     case WM_CAPTURECHANGED:
         if (app != nullptr &&
-            (app->m_frostSliderDragging || app->m_dsDragKind != SettingsHitKind::None)) {
+            (app->m_frostSliderDragging || app->m_revealSliderDragging)) {
             app->m_frostSliderDragging = false;
-            app->m_dsDragKind = SettingsHitKind::None;
+            app->m_revealSliderDragging = false;
             app->ScheduleConfigSave();
         }
         return 0;
@@ -7793,7 +7931,6 @@ void DockApp::ApplySettingsHoverHighlight(uint8_t* pixels, int width, int height
             radius, 0.10F, inkB, inkG, inkR);
         break;
     }
-    case SettingsHitKind::QsColorReset:
     case SettingsHitKind::RevealSpeedOverride: {
         const float scale = static_cast<float>(HostDpi() == 0 ? 96U : HostDpi()) / 96.0F;
         FillSquircleColorPremul(pixels, width, height, hit.bounds,
@@ -7827,10 +7964,6 @@ void DockApp::ApplySettingsHoverHighlight(uint8_t* pixels, int width, int height
     }
     case SettingsHitKind::Frost:
     case SettingsHitKind::RevealSpeed:
-    case SettingsHitKind::QsColorSwatch:
-    case SettingsHitKind::QsColorHue:
-    case SettingsHitKind::QsColorSat:
-    case SettingsHitKind::QsColorVal:
         break;
     case SettingsHitKind::None:
         break;
@@ -8274,131 +8407,6 @@ bool DockApp::TryBakePopupGlass(POINT origin, LONG width, LONG height, uint8_t* 
     return true;
 }
 
-namespace {
-
-// Quick Settings colour picker presets; the first is the shipped default.
-constexpr unsigned kQsColorSwatches[8] = {0x98A869U, 0x1A91DCU, 0x3DB5A6U, 0x8E6CD8U, 0xE0629AU,
-    0xE5574BU, 0xF0923AU, 0xE8C547U};
-
-unsigned QsHsvToRgb(float h, float s, float v) noexcept {
-    h = h - std::floor(h);
-    s = std::clamp(s, 0.0F, 1.0F);
-    v = std::clamp(v, 0.0F, 1.0F);
-    const float scaled = h * 6.0F;
-    const int sector = static_cast<int>(scaled) % 6;
-    const float f = scaled - std::floor(scaled);
-    const float p = v * (1.0F - s);
-    const float q = v * (1.0F - f * s);
-    const float t = v * (1.0F - (1.0F - f) * s);
-    float r = v;
-    float g = t;
-    float b = p;
-    switch (sector) {
-    case 1: r = q; g = v; b = p; break;
-    case 2: r = p; g = v; b = t; break;
-    case 3: r = p; g = q; b = v; break;
-    case 4: r = t; g = p; b = v; break;
-    case 5: r = v; g = p; b = q; break;
-    default: break;
-    }
-    const auto byte = [](float x) { return static_cast<unsigned>(std::lround(std::clamp(x, 0.0F, 1.0F) * 255.0F)); };
-    return (byte(r) << 16) | (byte(g) << 8) | byte(b);
-}
-
-void QsRgbToHsv(unsigned rgb, float& h, float& s, float& v) noexcept {
-    const float r = static_cast<float>((rgb >> 16) & 0xFFU) / 255.0F;
-    const float g = static_cast<float>((rgb >> 8) & 0xFFU) / 255.0F;
-    const float b = static_cast<float>(rgb & 0xFFU) / 255.0F;
-    const float mx = std::max({r, g, b});
-    const float mn = std::min({r, g, b});
-    const float d = mx - mn;
-    v = mx;
-    s = mx <= 0.0F ? 0.0F : d / mx;
-    if (d <= 1e-6F) {
-        return;  // grey: keep the previous hue
-    }
-    float hue;
-    if (mx == r) {
-        hue = std::fmod((g - b) / d, 6.0F);
-    } else if (mx == g) {
-        hue = (b - r) / d + 2.0F;
-    } else {
-        hue = (r - g) / d + 4.0F;
-    }
-    hue /= 6.0F;
-    h = hue < 0.0F ? hue + 1.0F : hue;
-}
-
-// Pill filled with a horizontal colour ramp (0xRRGGBB from colorAt(t)).
-template <class ColorAt>
-void FillGradientPillPremul(uint8_t* dest, int destWidth, int destHeight, float cxLeft, float cxRight,
-    float cy, float radius, float alpha, ColorAt&& colorAt) {
-    const int left = std::max(0, static_cast<int>(std::floor(cxLeft - radius - 1.0F)));
-    const int top = std::max(0, static_cast<int>(std::floor(cy - radius - 1.0F)));
-    const int right = std::min(destWidth, static_cast<int>(std::ceil(cxRight + radius + 1.0F)));
-    const int bottom = std::min(destHeight, static_cast<int>(std::ceil(cy + radius + 1.0F)));
-    const float span = std::max(cxRight - cxLeft, 1.0F);
-    for (int y = top; y < bottom; ++y) {
-        for (int x = left; x < right; ++x) {
-            const float px = static_cast<float>(x) + 0.5F;
-            const float dx = px < cxLeft ? cxLeft - px : (px > cxRight ? px - cxRight : 0.0F);
-            const float dy = static_cast<float>(y) + 0.5F - cy;
-            const float coverage =
-                1.0F - std::clamp((std::sqrt(dx * dx + dy * dy) - radius) / 1.15F + 0.5F, 0.0F, 1.0F);
-            if (coverage <= 0.0F) {
-                continue;
-            }
-            const unsigned rgb = colorAt(std::clamp((px - cxLeft) / span, 0.0F, 1.0F));
-            const float srcA = coverage * alpha;
-            uint8_t pixel[4] = {
-                static_cast<uint8_t>(std::lround(static_cast<float>(rgb & 0xFFU) * srcA)),
-                static_cast<uint8_t>(std::lround(static_cast<float>((rgb >> 8) & 0xFFU) * srcA)),
-                static_cast<uint8_t>(std::lround(static_cast<float>((rgb >> 16) & 0xFFU) * srcA)),
-                static_cast<uint8_t>(std::lround(255.0F * srcA)),
-            };
-            CompositePremul(dest, destWidth, destHeight, x, y, pixel, 1, 1);
-        }
-    }
-}
-
-}  // namespace
-
-void DockApp::SetQsIconColorLive(unsigned rgb) {
-    m_config.SetQsIconColor(rgb);
-    SetQsAccent(m_config.QsIconColor());
-    if (IsOverflowOpen()) {
-        QueueOverflowPaint();
-    }
-    QueueSettingsPaint();
-}
-
-void DockApp::ApplyQsColorDragAt(LONG clientX) {
-    int index = 0;
-    switch (m_dsDragKind) {
-    case SettingsHitKind::QsColorHue: index = 0; break;
-    case SettingsHitKind::QsColorSat: index = 1; break;
-    case SettingsHitKind::QsColorVal: index = 2; break;
-    default: return;
-    }
-    const RECT& track = m_dsColorTracks[index];
-    const float span = static_cast<float>(std::max(1L, track.right - track.left));
-    const float f = std::clamp(static_cast<float>(clientX - track.left) / span, 0.0F, 1.0F);
-    if (index == 0) {
-        m_dsHue = std::min(f, 0.9999F);
-    } else if (index == 1) {
-        m_dsSat = f;
-    } else {
-        m_dsVal = f;
-    }
-    m_dsHsvValid = true;
-    const unsigned rgb = QsHsvToRgb(m_dsHue, m_dsSat, m_dsVal);
-    if (rgb != m_config.QsIconColor()) {
-        SetQsIconColorLive(rgb);
-    } else {
-        QueueSettingsPaint();
-    }
-}
-
 void DockApp::ApplyFrostSliderAt(LONG clientX) {
     const LONG left = m_frostSliderTrack.left;
     const LONG right = m_frostSliderTrack.right;
@@ -8593,18 +8601,6 @@ void DockApp::HandleSettingsClick(const SettingsHit& hit, UINT message) {
         }
         break;
     }
-    case SettingsHitKind::QsColorSwatch:
-        if (hit.index >= 0 && hit.index < 8) {
-            m_dsHsvValid = false;
-            SetQsIconColorLive(kQsColorSwatches[hit.index]);
-            ScheduleConfigSave();
-        }
-        break;
-    case SettingsHitKind::QsColorReset:
-        m_dsHsvValid = false;
-        SetQsIconColorLive(DockConfig::kDefaultQsIconColor);
-        ScheduleConfigSave();
-        break;
     case SettingsHitKind::AiApiKey:
     case SettingsHitKind::AiModel:
         // Search owns the text entry; post so this click handler returns first.
@@ -8612,10 +8608,6 @@ void DockApp::HandleSettingsClick(const SettingsHit& hit, UINT message) {
             static_cast<WPARAM>(hit.kind == SettingsHitKind::AiApiKey ? SearchMode::KeyEntry : SearchMode::ModelEntry),
             0);
         break;
-    case SettingsHitKind::QsColorHue:
-    case SettingsHitKind::QsColorSat:
-    case SettingsHitKind::QsColorVal:
-        break;  // drag tracks, handled in the window procedure
     case SettingsHitKind::CheckNow:
         if (!m_updateInFlight.load() && !m_updateInstalling.load()) {
             CheckForUpdatesAsync(true);
@@ -8644,6 +8636,7 @@ void DockApp::PositionDockSettings() {
 }
 
 void DockApp::OpenDockSettings() {
+    EnsureDeferredBootServicesStarted();
     // The settings panel lives beside Quick Settings: keep the popup open and
     // paint the panel to its right (or left when there is no room).
     HideHoverLabel();
@@ -8680,7 +8673,7 @@ void DockApp::ToggleDockSettings() {
 void DockApp::CloseDockSettings() noexcept {
     m_settingsHover = -1;
     m_frostSliderDragging = false;
-    m_dsDragKind = SettingsHitKind::None;
+    m_revealSliderDragging = false;
     if (m_settingsWindow != nullptr) {
         ShowWindow(m_settingsWindow, SW_HIDE);
     }
@@ -8731,7 +8724,6 @@ void DockApp::PaintSettingsPopup() {
     const LONG frostRowHeight = P(58.0F);
     const LONG revealRowHeight = P(74.0F);
     const LONG buttonHeight = P(44.0F);
-    const LONG colorHeight = P(166.0F);
     const LONG subHeight = P(15.0F);
     const LONG labelHeight = P(18.0F);
     const LONG switchWidth = P(44.0F);
@@ -8819,8 +8811,6 @@ void DockApp::PaintSettingsPopup() {
     const RECT glassRect{padding, contentY, padding + moduleWidth,
         contentY + rowHeight * (glassCount - 1L) + frostRowHeight};
     contentY = glassRect.bottom + gutter;
-    const RECT colorRect{padding, contentY, padding + moduleWidth, contentY + colorHeight};
-    contentY = colorRect.bottom + gutter;
     const RECT checkRect{padding, contentY, padding + moduleWidth, contentY + buttonHeight};
     const LONG statusTop = checkRect.bottom + gutter;
     const LONG statusCardHeight = subHeight * 2L + P(14.0F);
@@ -8859,7 +8849,6 @@ void DockApp::PaintSettingsPopup() {
         addShape(generalRect, static_cast<float>(moduleRadius));
         addShape(aiRect, static_cast<float>(moduleRadius));
         addShape(glassRect, static_cast<float>(moduleRadius));
-        addShape(colorRect, static_cast<float>(moduleRadius));
         addShape(checkRect, static_cast<float>(buttonHeight) * 0.5F);
         if (macosCc) {
             addShape(statusRect, static_cast<float>(statusCardHeight) * 0.5F);
@@ -9079,8 +9068,7 @@ void DockApp::PaintSettingsPopup() {
     };
 
     // Match Quick Settings ink and accent palette: smoked dark liquid glass
-    // uses crisp light ink + macOS blue accent; legacy CC uses dark ink + custom accent.
-    SetQsAccent(m_config.QsIconColor());
+    // uses crisp light ink + macOS blue accent; legacy CC uses dark ink + default accent.
     const CcAccents pal = ResolveCcAccents(macosCc);
     const uint8_t inkR = macosCc ? DOCK_CHROME_INK_R : DOCK_INK_R;
     const uint8_t inkG = macosCc ? DOCK_CHROME_INK_G : DOCK_INK_G;
@@ -9216,90 +9204,6 @@ void DockApp::PaintSettingsPopup() {
     drawRows(aiRect, aiRows, aiCount);
     drawRows(glassRect, glassRows, glassCount);
 
-    // ---- Quick Settings icon colour picker -----------------------------------
-    {
-        const RECT& m = colorRect;
-        const LONG textLeft = m.left + insetX;
-        const LONG right = m.right - insetX;
-        const unsigned current = m_config.QsIconColor();
-        if (!m_dsHsvValid || QsHsvToRgb(m_dsHue, m_dsSat, m_dsVal) != current) {
-            QsRgbToHsv(current, m_dsHue, m_dsSat, m_dsVal);
-            m_dsHsvValid = true;
-        }
-        const bool isDefault = current == DockConfig::kDefaultQsIconColor;
-        const RECT resetBounds{right - P(46.0F), m.top + P(10.0F), right, m.top + P(32.0F)};
-        const RECT hexBounds{resetBounds.left - P(66.0F), resetBounds.top, resetBounds.left - P(6.0F),
-            resetBounds.bottom};
-        const RECT titleRect{textLeft, resetBounds.top, hexBounds.left, resetBounds.bottom};
-        wchar_t hexText[16]{};
-        swprintf_s(hexText, L"#%06X", current & 0xFFFFFFU);
-        DrawFlyoutText(content, contentWidth, contentHeightInt, titleRect, labelFont,
-            L"Quick Settings colour", DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, 255);
-        DrawFlyoutText(content, contentWidth, contentHeightInt, hexBounds, statusFont, hexText,
-            DT_RIGHT | DT_VCENTER | DT_SINGLELINE, 190);
-        DrawFlyoutText(content, contentWidth, contentHeightInt, resetBounds, labelFont, L"Reset",
-            DT_RIGHT | DT_VCENTER | DT_SINGLELINE, isDefault ? 90 : 255);
-        pushHit(SettingsHitKind::QsColorReset, {resetBounds.left - P(6.0F), resetBounds.top - P(4.0F),
-            resetBounds.right + P(4.0F), resetBounds.bottom + P(4.0F)});
-
-        // Preset swatches (first one is the shipped default).
-        const float swatchR = static_cast<float>(P(12.0F));
-        const float swatchStep = (static_cast<float>(right - textLeft) - 2.0F * swatchR) / 7.0F;
-        const float swatchCy = static_cast<float>(m.top + P(56.0F));
-        for (int i = 0; i < 8; ++i) {
-            const unsigned rgb = kQsColorSwatches[i];
-            const float cx = static_cast<float>(textLeft) + swatchR + swatchStep * static_cast<float>(i);
-            if (rgb == current) {
-                FillPillColorPremul(content, contentWidth, contentHeightInt, cx, cx, swatchCy,
-                    swatchR + static_cast<float>(P(4.0F)), 0.45F, 36, 34, 33);
-                FillCirclePremul(content, contentWidth, contentHeightInt, cx, swatchCy,
-                    swatchR + static_cast<float>(P(2.5F)), 0.98F, false);
-            }
-            FillPillColorPremul(content, contentWidth, contentHeightInt, cx, cx, swatchCy, swatchR, 0.98F,
-                static_cast<uint8_t>(rgb & 0xFFU), static_cast<uint8_t>((rgb >> 8) & 0xFFU),
-                static_cast<uint8_t>((rgb >> 16) & 0xFFU));
-            pushHit(SettingsHitKind::QsColorSwatch,
-                {static_cast<LONG>(cx - swatchR) - P(3.0F), static_cast<LONG>(swatchCy - swatchR) - P(3.0F),
-                    static_cast<LONG>(cx + swatchR) + P(3.0F), static_cast<LONG>(swatchCy + swatchR) + P(3.0F)},
-                i);
-        }
-
-        // Hue / saturation / value tracks (drag; applied live to Quick Settings).
-        auto colorTrack = [&](int index, SettingsHitKind kind, LONG centerY, float level,
-                              auto&& colorAt) {
-            const RECT track{textLeft, centerY - P(6.0F), right, centerY + P(6.0F)};
-            const float trackRadius = static_cast<float>(track.bottom - track.top) * 0.5F;
-            const float left = static_cast<float>(track.left) + trackRadius;
-            const float rightCap = static_cast<float>(track.right) - trackRadius;
-            FillGradientPillPremul(content, contentWidth, contentHeightInt, left, rightCap,
-                static_cast<float>(centerY), trackRadius, 0.98F, colorAt);
-            const float knobX = left + (rightCap - left) * std::clamp(level, 0.0F, 1.0F);
-            const float knobR = trackRadius + static_cast<float>(P(2.0F));
-            FillPillColorPremul(content, contentWidth, contentHeightInt, knobX, knobX,
-                static_cast<float>(centerY) + std::max(1.0F, 1.5F * scale), knobR, 0.22F, 36, 34, 33);
-            FillCirclePremul(content, contentWidth, contentHeightInt, knobX,
-                static_cast<float>(centerY), knobR, 0.99F, false);
-            const unsigned knobRgb = colorAt(std::clamp(level, 0.0F, 1.0F));
-            FillPillColorPremul(content, contentWidth, contentHeightInt, knobX, knobX,
-                static_cast<float>(centerY), knobR - std::max(2.0F, 2.5F * scale), 1.0F,
-                static_cast<uint8_t>(knobRgb & 0xFFU), static_cast<uint8_t>((knobRgb >> 8) & 0xFFU),
-                static_cast<uint8_t>((knobRgb >> 16) & 0xFFU));
-            m_dsColorTracks[index] = {static_cast<LONG>(std::lround(left)), track.top - P(6.0F),
-                static_cast<LONG>(std::lround(rightCap)), track.bottom + P(6.0F)};
-            pushHit(kind, {track.left - P(4.0F), track.top - P(8.0F), track.right + P(4.0F),
-                track.bottom + P(8.0F)});
-        };
-        const float hue = m_dsHue;
-        const float sat = m_dsSat;
-        const float val = m_dsVal;
-        colorTrack(0, SettingsHitKind::QsColorHue, m.top + P(92.0F), hue,
-            [&](float t) { return QsHsvToRgb(t, 1.0F, 1.0F); });
-        colorTrack(1, SettingsHitKind::QsColorSat, m.top + P(118.0F), sat,
-            [&](float t) { return QsHsvToRgb(hue, t, 1.0F); });
-        colorTrack(2, SettingsHitKind::QsColorVal, m.top + P(144.0F), val,
-            [&](float t) { return QsHsvToRgb(hue, sat, t); });
-    }
-
     const bool checking = m_updateInFlight.load() || m_updateInstalling.load();
     DrawFlyoutText(content, contentWidth, contentHeightInt, checkRect, labelFont,
         checking ? L"Checking..." : L"Check for updates now",
@@ -9337,9 +9241,6 @@ void DockApp::PaintSettingsPopup() {
     }
     OffsetRect(&m_frostSliderTrack, shadowMargin, shadowMargin);
     OffsetRect(&m_revealSliderTrack, shadowMargin, shadowMargin);
-    for (RECT& track : m_dsColorTracks) {
-        OffsetRect(&track, shadowMargin, shadowMargin);
-    }
 
     g_flyoutTextHalo = false;
     m_settingsPresentBits.resize(bytes);
@@ -11270,6 +11171,10 @@ void DockApp::BeginShow() {
         m_visibility == VisibilityState::Visible) {
         return;
     }
+    if (!m_rendererInitialized) {
+        m_showPendingRenderer = true;
+        return;
+    }
 
     HideHoverLabel();
     ++m_showSessionId;
@@ -11692,6 +11597,8 @@ void DockApp::HandlePointer(POINT cursor) {
         if (inHotZone && !IsForegroundBorderlessFullscreenAt(cursor)) {
             static_cast<void>(AdoptMonitorForCursor(cursor));
             BeginShow();
+        } else {
+            m_showPendingRenderer = false;
         }
         return;
     }
@@ -13821,6 +13728,11 @@ void DockApp::RefreshRunningWindows(bool force) {
 }
 
 void DockApp::BeginBackgroundRefresh(bool force) {
+    // Wait until D3D12 initialization finishes so the catalog worker never
+    // races icon/atlas state before initial upload.
+    if (!m_rendererInitialized) {
+        return;
+    }
     // Still refresh while Hidden so an app that opens off-screen updates
     // m_displayApps / layout before the next reveal (no width flash). Skip
     // while Hiding (BeginHide owns the slide) or while locked / display off.
@@ -14038,7 +13950,7 @@ void DockApp::ApplyBackgroundRefresh(UINT generation) {
         }
     }
 
-    if (!snapshot.missingIconTargets.empty()) {
+    if (m_rendererInitialized && !snapshot.missingIconTargets.empty()) {
         try {
             m_renderer.AppendMissingIcons(snapshot.missingIconTargets, snapshot.missingIconPixels);
         } catch (const std::exception&) {
@@ -14115,23 +14027,40 @@ void DockApp::EnsureMissingPinIconsAsync(bool forceAll) {
         missing.push_back(
             {key, WindowCatalog::IconResolutionCandidates(app.app, app.runningWindow)});
     }
-    if (missing.empty()) {
+    const bool needTrashEmpty = forceAll || !m_renderer.HasCachedIconPixels(RecycleBin::kEmptyTarget);
+    const bool needTrashFull = forceAll || !m_renderer.HasCachedIconPixels(RecycleBin::kFullTarget);
+    if (missing.empty() && !needTrashEmpty && !needTrashFull) {
         return;
+    }
+    if (needTrashEmpty || needTrashFull) {
+        m_trashIconsLoading = true;
     }
 
     const UINT generation = ++m_pinIconGeneration;
     const UINT extent =
         m_loadedIconExtent != 0 ? m_loadedIconExtent : IconPixelExtent();
+    const UINT trashExtent = m_renderer.IconAtlasPixelExtent();
     const HWND replyWindow = m_window;
     {
         const std::lock_guard lock(m_pinIconMutex);
         m_pinIconPending.reset();
     }
-    std::thread([this, generation, replyWindow, extent, work = std::move(missing)]() {
+    std::thread([this, generation, replyWindow, extent, trashExtent, needTrashEmpty, needTrashFull,
+                    work = std::move(missing)]() {
+        const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        struct ComGuard {
+            bool owned = false;
+            ~ComGuard() {
+                if (owned) {
+                    CoUninitialize();
+                }
+            }
+        } comGuard{comHr == S_OK};
+
         PinIconResult result;
         result.generation = generation;
-        result.targets.reserve(work.size());
-        result.pixels.reserve(work.size());
+        result.targets.reserve(work.size() + (needTrashEmpty ? 1U : 0U) + (needTrashFull ? 1U : 0U));
+        result.pixels.reserve(result.targets.capacity());
         for (const MissingIcon& icon : work) {
             if (generation != m_pinIconGeneration.load()) {
                 return;
@@ -14139,6 +14068,34 @@ void DockApp::EnsureMissingPinIconsAsync(bool forceAll) {
             result.targets.push_back(icon.key);
             result.pixels.push_back(
                 Renderer::ExtractIconPixels(icon.candidates, extent));
+        }
+        if ((needTrashEmpty || needTrashFull) && trashExtent > 0) {
+            if (generation != m_pinIconGeneration.load()) {
+                return;
+            }
+            std::vector<uint8_t> emptyPixels =
+                needTrashEmpty ? RecycleBin::IconPixels(false, trashExtent) : std::vector<uint8_t>{};
+            std::vector<uint8_t> fullPixels =
+                needTrashFull ? RecycleBin::IconPixels(true, trashExtent) : std::vector<uint8_t>{};
+            if ((needTrashEmpty && emptyPixels.empty()) || (needTrashFull && fullPixels.empty())) {
+                const std::vector<std::wstring> fallbackCandidates = {L"shell:RecycleBinFolder"};
+                const std::vector<uint8_t> fallback =
+                    Renderer::ExtractIconPixels(fallbackCandidates, trashExtent);
+                if (needTrashEmpty && emptyPixels.empty()) {
+                    emptyPixels = fallback;
+                }
+                if (needTrashFull && fullPixels.empty()) {
+                    fullPixels = fallback;
+                }
+            }
+            if (needTrashEmpty && !emptyPixels.empty()) {
+                result.targets.emplace_back(RecycleBin::kEmptyTarget);
+                result.pixels.push_back(std::move(emptyPixels));
+            }
+            if (needTrashFull && !fullPixels.empty()) {
+                result.targets.emplace_back(RecycleBin::kFullTarget);
+                result.pixels.push_back(std::move(fullPixels));
+            }
         }
         if (generation != m_pinIconGeneration.load()) {
             return;
@@ -14166,13 +14123,19 @@ void DockApp::ApplyPinIcons(UINT generation) {
         result = std::move(*m_pinIconPending);
         m_pinIconPending.reset();
     }
+    m_trashIconsLoading = false;
     std::vector<std::wstring> targets;
     std::vector<std::vector<uint8_t>> pixels;
     targets.reserve(result.targets.size());
     pixels.reserve(result.pixels.size());
+    bool updatedTrash = false;
     for (size_t i = 0; i < result.targets.size() && i < result.pixels.size(); ++i) {
         if (result.pixels[i].empty() && m_renderer.HasCachedIconPixels(result.targets[i])) {
             continue;
+        }
+        if (result.targets[i] == RecycleBin::kEmptyTarget ||
+            result.targets[i] == RecycleBin::kFullTarget) {
+            updatedTrash = true;
         }
         targets.push_back(std::move(result.targets[i]));
         pixels.push_back(std::move(result.pixels[i]));
@@ -14185,6 +14148,10 @@ void DockApp::ApplyPinIcons(UINT generation) {
     } catch (const std::exception&) {
         Log(L"Incremental pin icon upload failed; reloading icons.");
         LoadIconTextures();
+    }
+    if (updatedTrash && m_renderer.HasIconForTarget(RecycleBin::kEmptyTarget) &&
+        m_renderer.HasIconForTarget(RecycleBin::kFullTarget)) {
+        m_loadedTrashExtent = m_renderer.IconAtlasPixelExtent();
     }
     AssignIconTextureIndices();
     QueueRenderFrame(false);
@@ -14685,6 +14652,18 @@ bool DockApp::MaintainNativeTaskbarSuppression() {
 void DockApp::StartTaskbarMonitor() noexcept {
     if (wake_policy::ShouldSuspendBackgroundWork(m_sessionLocked, m_displayOff)) {
         StopTaskbarMonitor();
+        return;
+    }
+    if (!m_taskbarHidden) {
+        // Early logon: Dock.exe started before Explorer finished creating
+        // Shell_TrayWnd. Poll fast until it appears so it is hidden immediately
+        // instead of waiting 5 seconds.
+        m_taskbarMonitorQuietPasses = 0;
+        m_taskbarMonitorFast = true;
+        m_taskbarStartupSearchPasses = 0;
+        if (m_window != nullptr) {
+            SetTimer(m_window, kTaskbarMonitorTimerId, kTaskbarMonitorIntervalMs, nullptr);
+        }
         return;
     }
     // HideTaskbar() already applied suppression synchronously; start calm and

@@ -4073,8 +4073,10 @@ void DockApp::QsLiveSignatures(int64_t& meter, int64_t& scrub) const noexcept {
     meter = -1;
     scrub = -1;
     const bool macosCc = m_config.MacosControlCentreGlass();
-    const int64_t accent = (static_cast<int64_t>(g_qsAccentR) << 16) | (static_cast<int64_t>(g_qsAccentG) << 8) |
-        static_cast<int64_t>(g_qsAccentB) | (macosCc ? (1LL << 24) : 0LL);
+    const CcAccents pal = ResolveCcAccents(macosCc);
+    const int64_t accent = (static_cast<int64_t>(pal.accentR) << 16) |
+        (static_cast<int64_t>(pal.accentG) << 8) | static_cast<int64_t>(pal.accentB) |
+        (macosCc ? (1LL << 24) : 0LL);
     if (m_qsMeterValid) {
         const int64_t ink = (static_cast<int64_t>(m_qsMeterInkR) << 16) |
             (static_cast<int64_t>(m_qsMeterInkG) << 8) | static_cast<int64_t>(m_qsMeterInkB);
@@ -4309,16 +4311,6 @@ std::wstring DockApp::TrayItemCountText() const {
 
 namespace dock_detail {
 
-uint8_t g_qsAccentR = 152;
-uint8_t g_qsAccentG = 168;
-uint8_t g_qsAccentB = 105;
-
-void SetQsAccent(unsigned rgb) noexcept {
-    g_qsAccentR = static_cast<uint8_t>((rgb >> 16) & 0xFFU);
-    g_qsAccentG = static_cast<uint8_t>((rgb >> 8) & 0xFFU);
-    g_qsAccentB = static_cast<uint8_t>(rgb & 0xFFU);
-}
-
 void CcOnAccentInk(uint8_t accentR, uint8_t accentG, uint8_t accentB, uint8_t& r, uint8_t& g,
     uint8_t& b) noexcept {
     const float luma = (0.2126F * static_cast<float>(accentR) + 0.7152F * static_cast<float>(accentG) +
@@ -4371,7 +4363,7 @@ CcAccents ResolveCcAccents(bool macosCc) noexcept {
     if (macosCc) {
         return {0, 122, 255, 255, 255, 255};
     }
-    return {g_qsAccentR, g_qsAccentG, g_qsAccentB, g_qsAccentR, g_qsAccentG, g_qsAccentB};
+    return {152, 168, 105, 152, 168, 105};
 }
 
 // macOS Control Centre flat white pill bar on a translucent white track.
@@ -4583,7 +4575,6 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
         m_qsTrayStatusRect = {};
         m_qsTrayArrowRects.clear();
     }
-    SetQsAccent(m_config.QsIconColor());
     const bool macosCc = m_config.MacosControlCentreGlass();
     const CcAccents pal = ResolveCcAccents(macosCc);
     const uint8_t accentR = pal.accentR;
@@ -5039,7 +5030,7 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
         capsule(moduleRect(QsModule::Power), L'\uE83F', L"Power", EnergyModeLabel(m_qsCache.powerMode),
             TrayFlyoutHitKind::Power, false, 0, 3, TrayFlyoutHitKind::None);
         // Row 2: System Tray capsule (item count, live overlay) + Microphone.
-        capsule(moduleRect(QsModule::SystemTray), L'\uE70E', L"Tray", std::wstring{},
+        capsule(moduleRect(QsModule::SystemTray), L'\uE8A9', L"Tray", std::wstring{},
             TrayFlyoutHitKind::SystemTrayPage, false, 3, 6, TrayFlyoutHitKind::None);
         {
             const RECT b = moduleRect(QsModule::Microphone);

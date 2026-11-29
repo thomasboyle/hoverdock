@@ -779,6 +779,7 @@ bool DockApp::OpenSearch() {
     SetTimer(m_searchWindow, kSearchAnimTimerId, BackdropFrameIntervalMs(), nullptr);
     Log(L"Search opened: first paint " + std::to_wstring(painted - openStarted) + L" ms, total " +
         std::to_wstring(GetTickCount64() - openStarted) + L" ms, focused=" + (focused ? L"1" : L"0"));
+    m_fileSearch.Start(m_window, kSearchStatusMessage);
     m_fileSearch.SetActive(true);
     RefreshSearchApps();
     if (m_searchMode == SearchMode::Ai) {
@@ -2624,12 +2625,16 @@ void DockApp::ExitSearchEntry(bool refresh) {
 
 // ---- lifetime -------------------------------------------------------------------------
 
-void DockApp::StartSearchServices() {
-    m_fileSearch.Start(m_window, kSearchStatusMessage);
+void DockApp::StartSearchHotkey() {
     if (m_config.SearchHotkey() && !m_searchHotkey.Start(m_window, kSearchHotkeyMessage)) {
         Log(L"Search: Ctrl+Space is taken by another app; use the dock Search tile.");
     }
     SyncSearchHotkeyForFullscreen();
+}
+
+void DockApp::StartSearchServices() {
+    m_fileSearch.Start(m_window, kSearchStatusMessage);
+    StartSearchHotkey();
 }
 
 void DockApp::StopSearchServices() noexcept {

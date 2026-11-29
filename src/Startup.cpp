@@ -3,10 +3,12 @@
 #include <Windows.h>
 
 #include <OleAuto.h>
+#include <sddl.h>
 #include <taskschd.h>
 
 #include <array>
 #include <string>
+#include <vector>
 
 namespace {
 constexpr wchar_t kRunKeyPath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -15,9 +17,89 @@ constexpr wchar_t kTaskName[] = L"Hoverdock";
 constexpr wchar_t kSerializeKeyPath[] =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Serialize";
 constexpr wchar_t kStartupDelayValue[] = L"StartupDelayInMSec";
+constexpr wchar_t kWaitForIdleStateValue[] = L"WaitForIdleState";
+// Task Scheduler priority 4 = NORMAL_PRIORITY_CLASS + IoPriorityNormal +
+// MEMORY_PRIORITY_NORMAL (5 is also NORMAL_PRIORITY_CLASS + IoPriorityNormal).
+// The default (7) runs at BELOW_NORMAL + IoPriorityLow, which starves startup
+// behind every normal-priority boot process.
+constexpr int kInteractiveTaskPriority = 4;
+constexpr int kMaxHealthyTaskPriority = 5;
 
 std::wstring Quoted(const std::wstring& path) {
     return L"\"" + path + L"\"";
+}
+
+struct UserIdentity {
+    std::wstring sid;
+    std::wstring domainUser;
+    std::wstring bareUser;
+
+    [[nodiscard]] const std::wstring& Preferred() const noexcept {
+        if (!sid.empty()) {
+            return sid;
+        }
+        if (!domainUser.empty()) {
+            return domainUser;
+        }
+        return bareUser;
+    }
+
+    [[nodiscard]] bool Matches(const wchar_t* userId) const noexcept {
+        if (userId == nullptr || userId[0] == L'\0') {
+            return false;
+        }
+        if (!sid.empty() && _wcsicmp(userId, sid.c_str()) == 0) {
+            return true;
+        }
+        if (!domainUser.empty() && _wcsicmp(userId, domainUser.c_str()) == 0) {
+            return true;
+        }
+        // Only accept bare username when neither SID nor DOMAIN\User was obtainable.
+        return sid.empty() && domainUser.empty() && !bareUser.empty() &&
+            _wcsicmp(userId, bareUser.c_str()) == 0;
+    }
+};
+
+UserIdentity CurrentUserIdentity() {
+    UserIdentity identity;
+    HANDLE token = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) != FALSE) {
+        DWORD needed = 0;
+        GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+        if (needed > 0) {
+            std::vector<BYTE> buffer(needed);
+            if (GetTokenInformation(token, TokenUser, buffer.data(), needed, &needed) != FALSE) {
+                const auto* user = reinterpret_cast<const TOKEN_USER*>(buffer.data());
+                LPWSTR sidText = nullptr;
+                if (ConvertSidToStringSidW(user->User.Sid, &sidText) != FALSE && sidText != nullptr) {
+                    identity.sid.assign(sidText);
+                    LocalFree(sidText);
+                }
+                wchar_t name[257]{};
+                wchar_t domain[257]{};
+                DWORD nameLen = static_cast<DWORD>(std::size(name));
+                DWORD domainLen = static_cast<DWORD>(std::size(domain));
+                SID_NAME_USE use = SidTypeUnknown;
+                if (LookupAccountSidW(nullptr, user->User.Sid, name, &nameLen, domain, &domainLen,
+                        &use) != FALSE && name[0] != L'\0') {
+                    if (domain[0] != L'\0') {
+                        identity.domainUser = std::wstring(domain) + L"\\" + name;
+                    } else {
+                        identity.bareUser.assign(name);
+                    }
+                }
+            }
+        }
+        CloseHandle(token);
+    }
+    if (identity.Preferred().empty()) {
+        wchar_t userName[257]{};
+        DWORD userNameSize = static_cast<DWORD>(std::size(userName));
+        if (GetUserNameW(userName, &userNameSize) != FALSE && userName[0] != L'\0') {
+            identity.bareUser.assign(userName);
+        }
+    }
+    return identity;
 }
 
 bool ReadRunCommand(std::wstring* command = nullptr) {
@@ -72,9 +154,11 @@ bool DeleteRunValue() {
     return deleted == ERROR_SUCCESS || deleted == ERROR_FILE_NOT_FOUND;
 }
 
-// Windows delays Run-key apps after logon (the "Startup delay"). Zeroing it
-// makes the Run fallback fire as early as Explorer allows. Only applied when
-// startup is enabled; disabling startup leaves the system value alone.
+// Windows delays Run-key apps after logon (StartupDelayInMSec) and Windows 11
+// additionally waits for CPU/disk idle (WaitForIdleState) before launching
+// them. Zeroing both makes the Run fallback fire immediately alongside
+// Explorer. Only applied when startup is enabled; disabling leaves system
+// values alone.
 void DisableStartupDelay() {
     HKEY key = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kSerializeKeyPath, 0, nullptr, 0, KEY_SET_VALUE,
@@ -83,6 +167,8 @@ void DisableStartupDelay() {
     }
     constexpr DWORD kNoDelay = 0;
     static_cast<void>(RegSetValueExW(key, kStartupDelayValue, 0, REG_DWORD,
+        reinterpret_cast<const BYTE*>(&kNoDelay), sizeof(kNoDelay)));
+    static_cast<void>(RegSetValueExW(key, kWaitForIdleStateValue, 0, REG_DWORD,
         reinterpret_cast<const BYTE*>(&kNoDelay), sizeof(kNoDelay)));
     RegCloseKey(key);
 }
@@ -180,7 +266,7 @@ private:
     bool m_ownedCom = false;
 };
 
-bool TaskExists(bool requireBatteryAllowed = false) {
+bool TaskExists(bool requireHealthy = false, const std::wstring& expectedExePath = {}) {
     TaskService task;
     if (!task.Connect()) {
         return false;
@@ -195,19 +281,103 @@ bool TaskExists(bool requireBatteryAllowed = false) {
     if (FAILED(got) || registered == nullptr) {
         return false;
     }
-    bool ok = !requireBatteryAllowed;
-    if (requireBatteryAllowed) {
+    bool ok = !requireHealthy;
+    if (requireHealthy) {
+        VARIANT_BOOL taskEnabled = VARIANT_FALSE;
+        const bool enabledOk = SUCCEEDED(registered->get_Enabled(&taskEnabled)) &&
+            taskEnabled == VARIANT_TRUE;
         ITaskDefinition* definition = nullptr;
-        if (SUCCEEDED(registered->get_Definition(&definition)) && definition != nullptr) {
+        if (enabledOk && SUCCEEDED(registered->get_Definition(&definition)) &&
+            definition != nullptr) {
+            bool settingsOk = false;
             ITaskSettings* settings = nullptr;
             if (SUCCEEDED(definition->get_Settings(&settings)) && settings != nullptr) {
                 VARIANT_BOOL disallow = VARIANT_TRUE;
                 VARIANT_BOOL stop = VARIANT_TRUE;
-                ok = SUCCEEDED(settings->get_DisallowStartIfOnBatteries(&disallow)) &&
+                VARIANT_BOOL settingsEnabled = VARIANT_FALSE;
+                int priority = 7;
+                settingsOk = SUCCEEDED(settings->get_DisallowStartIfOnBatteries(&disallow)) &&
                     SUCCEEDED(settings->get_StopIfGoingOnBatteries(&stop)) &&
-                    disallow == VARIANT_FALSE && stop == VARIANT_FALSE;
+                    SUCCEEDED(settings->get_Enabled(&settingsEnabled)) &&
+                    SUCCEEDED(settings->get_Priority(&priority)) &&
+                    disallow == VARIANT_FALSE && stop == VARIANT_FALSE &&
+                    settingsEnabled == VARIANT_TRUE && priority <= kMaxHealthyTaskPriority;
                 settings->Release();
             }
+
+            bool triggerOk = false;
+            const UserIdentity expectedUser = CurrentUserIdentity();
+            ITriggerCollection* triggers = nullptr;
+            if (settingsOk && SUCCEEDED(definition->get_Triggers(&triggers)) &&
+                triggers != nullptr) {
+                long count = 0;
+                if (SUCCEEDED(triggers->get_Count(&count))) {
+                    for (long i = 1; i <= count && !triggerOk; ++i) {
+                        ITrigger* trigger = nullptr;
+                        if (FAILED(triggers->get_Item(i, &trigger)) || trigger == nullptr) {
+                            continue;
+                        }
+                        TASK_TRIGGER_TYPE2 type = TASK_TRIGGER_EVENT;
+                        VARIANT_BOOL trigEnabled = VARIANT_FALSE;
+                        if (SUCCEEDED(trigger->get_Type(&type)) && type == TASK_TRIGGER_LOGON &&
+                            SUCCEEDED(trigger->get_Enabled(&trigEnabled)) &&
+                            trigEnabled == VARIANT_TRUE) {
+                            ILogonTrigger* logon = nullptr;
+                            if (SUCCEEDED(trigger->QueryInterface(IID_ILogonTrigger,
+                                    reinterpret_cast<void**>(&logon))) && logon != nullptr) {
+                                BSTR delay = nullptr;
+                                BSTR userId = nullptr;
+                                static_cast<void>(logon->get_Delay(&delay));
+                                static_cast<void>(logon->get_UserId(&userId));
+                                const bool zeroDelay = delay == nullptr || delay[0] == L'\0' ||
+                                    _wcsicmp(delay, L"PT0S") == 0;
+                                const bool userMatches = expectedUser.Preferred().empty() ||
+                                    expectedUser.Matches(userId);
+                                triggerOk = zeroDelay && userMatches;
+                                if (delay != nullptr) {
+                                    SysFreeString(delay);
+                                }
+                                if (userId != nullptr) {
+                                    SysFreeString(userId);
+                                }
+                                logon->Release();
+                            }
+                        }
+                        trigger->Release();
+                    }
+                }
+                triggers->Release();
+            }
+
+            bool actionOk = expectedExePath.empty();
+            if (settingsOk && triggerOk && !actionOk) {
+                IActionCollection* actions = nullptr;
+                if (SUCCEEDED(definition->get_Actions(&actions)) && actions != nullptr) {
+                    long count = 0;
+                    if (SUCCEEDED(actions->get_Count(&count))) {
+                        for (long i = 1; i <= count && !actionOk; ++i) {
+                            IAction* action = nullptr;
+                            if (FAILED(actions->get_Item(i, &action)) || action == nullptr) {
+                                continue;
+                            }
+                            IExecAction* exec = nullptr;
+                            if (SUCCEEDED(action->QueryInterface(IID_IExecAction,
+                                    reinterpret_cast<void**>(&exec))) && exec != nullptr) {
+                                BSTR path = nullptr;
+                                if (SUCCEEDED(exec->get_Path(&path)) && path != nullptr) {
+                                    actionOk = _wcsicmp(path, expectedExePath.c_str()) == 0;
+                                    SysFreeString(path);
+                                }
+                                exec->Release();
+                            }
+                            action->Release();
+                        }
+                    }
+                    actions->Release();
+                }
+            }
+
+            ok = settingsOk && triggerOk && actionOk;
             definition->Release();
         }
     }
@@ -270,6 +440,15 @@ bool CreateLogonTask(const std::wstring& exePath) {
         if (FAILED(definition->get_Principal(&principal)) || principal == nullptr) {
             break;
         }
+        const UserIdentity currentIdentity = CurrentUserIdentity();
+        const std::wstring& currentUser = currentIdentity.Preferred();
+        if (!currentUser.empty()) {
+            BSTR principalUser = SysAllocString(currentUser.c_str());
+            if (principalUser != nullptr) {
+                static_cast<void>(principal->put_UserId(principalUser));
+                SysFreeString(principalUser);
+            }
+        }
         static_cast<void>(principal->put_LogonType(TASK_LOGON_INTERACTIVE_TOKEN));
         static_cast<void>(principal->put_RunLevel(TASK_RUNLEVEL_LUA));
 
@@ -281,6 +460,10 @@ bool CreateLogonTask(const std::wstring& exePath) {
         static_cast<void>(settings->put_StartWhenAvailable(VARIANT_TRUE));
         static_cast<void>(settings->put_DisallowStartIfOnBatteries(VARIANT_FALSE));
         static_cast<void>(settings->put_StopIfGoingOnBatteries(VARIANT_FALSE));
+        static_cast<void>(settings->put_RunOnlyIfIdle(VARIANT_FALSE));
+        static_cast<void>(settings->put_RunOnlyIfNetworkAvailable(VARIANT_FALSE));
+        static_cast<void>(settings->put_WakeToRun(VARIANT_FALSE));
+        static_cast<void>(settings->put_Priority(kInteractiveTaskPriority));
         BSTR noLimit = SysAllocString(L"PT0S");
         if (noLimit != nullptr) {
             static_cast<void>(settings->put_ExecutionTimeLimit(noLimit));
@@ -315,12 +498,11 @@ bool CreateLogonTask(const std::wstring& exePath) {
             static_cast<void>(logon->put_Delay(delay));
             SysFreeString(delay);
         }
-        // Scope the trigger to the current user when the name is available;
-        // leaving it blank (any user) is an acceptable fallback.
-        wchar_t userName[257]{};
-        DWORD userNameSize = 257;
-        if (GetUserNameW(userName, &userNameSize) != FALSE && userName[0] != L'\0') {
-            BSTR userId = SysAllocString(userName);
+        // Scope the trigger to the current user's SID (or DOMAIN\User fallback)
+        // so unelevated registration succeeds across local, domain, Entra ID,
+        // and Microsoft Account logins.
+        if (!currentUser.empty()) {
+            BSTR userId = SysAllocString(currentUser.c_str());
             if (userId != nullptr) {
                 static_cast<void>(logon->put_UserId(userId));
                 SysFreeString(userId);
@@ -376,9 +558,21 @@ bool CreateLogonTask(const std::wstring& exePath) {
         VariantInit(&password);
         VARIANT sddl{};
         VariantInit(&sddl);
-        const HRESULT registeredResult = task.Folder()->RegisterTaskDefinition(name, definition,
-            TASK_CREATE_OR_UPDATE, user, password, TASK_LOGON_INTERACTIVE_TOKEN, sddl,
-            &registered);
+        constexpr std::array<int, 3> kPriorityFallbacks = {kInteractiveTaskPriority, 5, 7};
+        HRESULT registeredResult = E_FAIL;
+        for (const int priority : kPriorityFallbacks) {
+            static_cast<void>(settings->put_Priority(priority));
+            registeredResult = task.Folder()->RegisterTaskDefinition(name, definition,
+                TASK_CREATE_OR_UPDATE, user, password, TASK_LOGON_INTERACTIVE_TOKEN, sddl,
+                &registered);
+            if (SUCCEEDED(registeredResult)) {
+                break;
+            }
+            if (registered != nullptr) {
+                registered->Release();
+                registered = nullptr;
+            }
+        }
         VariantClear(&user);
         VariantClear(&password);
         VariantClear(&sddl);
@@ -481,9 +675,9 @@ void Startup::SyncWithConfig(bool configEnabled) {
     if (!runOk) {
         static_cast<void>(WriteRunCommand(command));
     }
-    // Fast path: Run already correct and the logon task exists with battery
-    // launch enabled (the common steady state) — nothing to repair.
-    if (runOk && TaskExists(true)) {
+    // Fast path: Run already correct and the logon task exists with interactive
+    // priority, battery launch, matching user/path, and zero delay.
+    if (runOk && TaskExists(true, exe)) {
         DisableStartupDelay();
         return;
     }

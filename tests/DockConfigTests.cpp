@@ -366,6 +366,34 @@ void TestWindowsDockConfigDpapiAndUpdatePersistence() {
         DockConfig cleared;
         EXPECT(cleared.LoadOrCreate());
         EXPECT(cleared.GroqApiKey().empty());
+
+        // Deferred taskbar pin import preserves cached pins at startup without
+        // blocking on CloudStore/IShellLink and reconciles cleanly afterwards.
+        {
+            std::ofstream raw(iniPath, std::ios::binary | std::ios::trunc);
+            const std::string cachedPinsIni =
+                "[Dock]\n"
+                "FollowTaskbarPins=1\n"
+                "[Pin0]\n"
+                "Name=CachedApp\n"
+                "Target=C:\\Windows\\notepad.exe\n";
+            raw.write(cachedPinsIni.data(), static_cast<std::streamsize>(cachedPinsIni.size()));
+        }
+        DockConfig deferred;
+        EXPECT(deferred.LoadOrCreate(true));
+        EXPECT(deferred.FollowsTaskbarPins());
+        EXPECT(deferred.Pins().size() == 1U && deferred.Pins()[0].name == L"CachedApp");
+        EXPECT(!deferred.ApplyImportedTaskbarPins(deferred.Pins()));
+        std::vector<PinnedApp> refreshedPins = {
+            {L"UpdatedApp", L"C:\\Windows\\System32\\calc.exe", L"", L""}
+        };
+        EXPECT(deferred.ApplyImportedTaskbarPins(refreshedPins));
+        EXPECT(deferred.Pins().size() == 1U && deferred.Pins()[0].name == L"UpdatedApp");
+        deferred.StopFollowingTaskbarPins();
+        EXPECT(!deferred.ApplyImportedTaskbarPins({
+            {L"IgnoredApp", L"C:\\Windows\\notepad.exe", L"", L""}
+        }));
+        EXPECT(deferred.Pins().size() == 1U && deferred.Pins()[0].name == L"UpdatedApp");
     }
 
     const std::wstring cfgDir = testRoot + L"\\LiquidGlassDock";

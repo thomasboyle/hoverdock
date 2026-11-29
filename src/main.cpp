@@ -73,6 +73,32 @@ void InstallCrashDumps() noexcept {
     });
 }
 
+// Task Scheduler defaults tasks to Priority 7 (BELOW_NORMAL + IoPriorityLow +
+// MEMORY_PRIORITY_LOW). Lift the interactive dock process back to normal
+// scheduling immediately on entry (even before Startup::SyncWithConfig upgrades
+// an older task) so boot-time background workloads cannot starve startup.
+void BoostInteractiveStartupPriority() noexcept {
+    HANDLE process = GetCurrentProcess();
+    const DWORD priorityClass = GetPriorityClass(process);
+    if (priorityClass == BELOW_NORMAL_PRIORITY_CLASS || priorityClass == IDLE_PRIORITY_CLASS) {
+        static_cast<void>(SetPriorityClass(process, NORMAL_PRIORITY_CLASS));
+    }
+#ifdef PROCESS_POWER_THROTTLING_CURRENT_VERSION
+    PROCESS_POWER_THROTTLING_STATE throttling{};
+    throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    throttling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    throttling.StateMask = 0;
+    static_cast<void>(SetProcessInformation(process, ProcessPowerThrottling, &throttling,
+        sizeof(throttling)));
+#endif
+#ifdef MEMORY_PRIORITY_NORMAL
+    MEMORY_PRIORITY_INFORMATION memoryPriority{};
+    memoryPriority.MemoryPriority = MEMORY_PRIORITY_NORMAL;
+    static_cast<void>(SetProcessInformation(process, ProcessMemoryPriority, &memoryPriority,
+        sizeof(memoryPriority)));
+#endif
+}
+
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
@@ -101,6 +127,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         }
         LocalFree(argv);
     }
+
+    BoostInteractiveStartupPriority();
 
     try {
         DockApp app(instance);

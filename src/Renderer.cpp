@@ -15,11 +15,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -44,6 +46,101 @@ namespace {
 
 constexpr wchar_t kStartTarget[] = L"dock:start";
 constexpr wchar_t kSearchTarget[] = L"dock:search";
+constexpr uint32_t kPsoCacheMagic = 0x314F5350U;  // "PSO1"
+constexpr uint32_t kPsoCacheVersion = 1U;
+constexpr size_t kMaxPsoCacheBytes = 64U * 1024U * 1024U;
+
+struct PsoCacheHeader {
+    uint32_t magic = kPsoCacheMagic;
+    uint32_t version = kPsoCacheVersion;
+    uint64_t shaderHash = 0;
+};
+static_assert(sizeof(PsoCacheHeader) == 16);
+
+void Fnv1aUpdate(uint64_t& hash, const void* data, size_t size) noexcept {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= static_cast<uint64_t>(bytes[i]);
+        hash *= 1099511628211ULL;
+    }
+}
+
+std::wstring PsoCachePath(D3D_SHADER_MODEL shaderModel) {
+    PWSTR base = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_CREATE, nullptr, &base)) ||
+        base == nullptr) {
+        return {};
+    }
+    std::wstring dir(base);
+    CoTaskMemFree(base);
+    dir += L"\\Hoverdock";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + (shaderModel == D3D_SHADER_MODEL_6_6
+        ? L"\\pso-cache-sm66.bin"
+        : L"\\pso-cache-sm60.bin");
+}
+
+bool ReadPsoCacheFile(const std::wstring& path, uint64_t expectedHash,
+    std::vector<uint8_t>& outBytes) {
+    outBytes.clear();
+    if (path.empty()) {
+        return false;
+    }
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    LARGE_INTEGER fileSize{};
+    if (GetFileSizeEx(file, &fileSize) == FALSE ||
+        fileSize.QuadPart <= static_cast<LONGLONG>(sizeof(PsoCacheHeader)) ||
+        fileSize.QuadPart > static_cast<LONGLONG>(kMaxPsoCacheBytes)) {
+        CloseHandle(file);
+        return false;
+    }
+    const auto totalBytes = static_cast<DWORD>(fileSize.QuadPart);
+    outBytes.resize(totalBytes);
+    DWORD bytesRead = 0;
+    const BOOL ok = ReadFile(file, outBytes.data(), totalBytes, &bytesRead, nullptr);
+    CloseHandle(file);
+    if (ok == FALSE || bytesRead != totalBytes) {
+        outBytes.clear();
+        return false;
+    }
+    PsoCacheHeader header{};
+    std::memcpy(&header, outBytes.data(), sizeof(header));
+    if (header.magic != kPsoCacheMagic || header.version != kPsoCacheVersion ||
+        header.shaderHash != expectedHash) {
+        outBytes.clear();
+        return false;
+    }
+    return true;
+}
+
+void WritePsoCacheFileAsync(std::wstring path, std::vector<uint8_t> bytes) {
+    if (path.empty() || bytes.size() <= sizeof(PsoCacheHeader) ||
+        bytes.size() > kMaxPsoCacheBytes) {
+        return;
+    }
+    std::thread([path = std::move(path), bytes = std::move(bytes)]() {
+        const std::wstring tempPath = path + L".tmp";
+        HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            return;
+        }
+        const auto totalBytes = static_cast<DWORD>(bytes.size());
+        DWORD written = 0;
+        const bool ok =
+            WriteFile(file, bytes.data(), totalBytes, &written, nullptr) != FALSE &&
+            written == totalBytes;
+        CloseHandle(file);
+        if (!ok || MoveFileExW(tempPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) == FALSE) {
+            DeleteFileW(tempPath.c_str());
+        }
+    }).detach();
+}
 
 UINT16 TextureArraySize(UINT arraySize) {
     return static_cast<UINT16>(std::min(arraySize, static_cast<UINT>(UINT16_MAX)));
@@ -959,10 +1056,28 @@ void RecordFrostBlur(ID3D12GraphicsCommandList* cmd, float frostAmt,
 
 }  // namespace
 
-void Renderer::BeginDeviceCreation() {
+void Renderer::BeginDeviceCreation(HWND notifyWindow, UINT notifyMessage) {
     if (!m_deviceCreation.valid() && m_device == nullptr) {
-        m_deviceCreation = std::async(std::launch::async, [this] { CreateDevice(); });
+        m_deviceCreation = std::async(std::launch::async, [this, notifyWindow, notifyMessage] {
+            struct NotifyGuard {
+                HWND window = nullptr;
+                UINT message = 0;
+                ~NotifyGuard() {
+                    if (window != nullptr && message != 0 && IsWindow(window) != FALSE) {
+                        PostMessageW(window, message, 0, 0);
+                    }
+                }
+            } guard{notifyWindow, notifyMessage};
+            CreateDevice();
+            CreateFrameResources();
+            CreateRootSignatureAndPipelines();
+        });
     }
+}
+
+bool Renderer::IsDeviceCreationReady() const noexcept {
+    return m_deviceCreation.valid() &&
+        m_deviceCreation.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
 }
 
 Renderer::~Renderer() {
@@ -993,12 +1108,12 @@ void Renderer::Initialize(HWND window, UINT width, UINT height) {
     m_dpiScale = static_cast<float>(std::max(GetDpiForWindow(window), 96U)) / 96.0F;
     if (m_deviceCreation.valid()) {
         m_deviceCreation.get();
-    } else {
+    } else if (m_device == nullptr) {
         CreateDevice();
+        CreateFrameResources();
+        CreateRootSignatureAndPipelines();
     }
     CreateCompositionSwapChain(window, m_width, m_height);
-    CreateFrameResources();
-    CreateRootSignatureAndPipelines();
     CreateRenderTargets();
     CreateBackdropResources();
 }
@@ -3021,70 +3136,185 @@ void Renderer::CreateRootSignatureAndPipelines() {
               IID_PPV_ARGS(&m_rootSignature)),
         "Create root signature");
 
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC pipeline{};
-    pipeline.pRootSignature = m_rootSignature.Get();
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC basePipeline{};
+    basePipeline.pRootSignature = m_rootSignature.Get();
     // GlassPS always draws over a freshly-cleared (0,0,0,0) target and outputs
     // premultiplied RGBA; disabling blending eliminates destination ROP reads.
-    pipeline.BlendState = D3D12_BLEND_DESC{};
-    pipeline.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-    pipeline.SampleMask = UINT_MAX;
-    pipeline.RasterizerState = RasterizerDescription();
-    pipeline.DepthStencilState.DepthEnable = FALSE;
-    pipeline.DepthStencilState.StencilEnable = FALSE;
-    pipeline.InputLayout = {nullptr, 0};
-    pipeline.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    pipeline.NumRenderTargets = 1;
-    pipeline.RTVFormats[0] = DXGI_FORMAT_B8G8R8A8_UNORM;
-    pipeline.SampleDesc.Count = 1;
+    basePipeline.BlendState = D3D12_BLEND_DESC{};
+    basePipeline.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    basePipeline.SampleMask = UINT_MAX;
+    basePipeline.RasterizerState = RasterizerDescription();
+    basePipeline.DepthStencilState.DepthEnable = FALSE;
+    basePipeline.DepthStencilState.StencilEnable = FALSE;
+    basePipeline.InputLayout = {nullptr, 0};
+    basePipeline.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    basePipeline.NumRenderTargets = 1;
+    basePipeline.RTVFormats[0] = DXGI_FORMAT_B8G8R8A8_UNORM;
+    basePipeline.SampleDesc.Count = 1;
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC glassDesc = basePipeline;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC blurHDesc = basePipeline;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC blurVDesc = basePipeline;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC blurH2Desc = basePipeline;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC iconDesc = basePipeline;
+    iconDesc.BlendState = PremultipliedBlendDescription();
 
     if (m_shaderModel == D3D_SHADER_MODEL_6_6) {
-        pipeline.VS = Shader(gGlassVs66, sizeof(gGlassVs66));
-        pipeline.PS = Shader(gGlassPs66, sizeof(gGlassPs66));
+        glassDesc.VS = Shader(gGlassVs66, sizeof(gGlassVs66));
+        glassDesc.PS = Shader(gGlassPs66, sizeof(gGlassPs66));
+        blurHDesc.VS = Shader(gGlassVs66, sizeof(gGlassVs66));
+        blurHDesc.PS = Shader(gBlurPs66, sizeof(gBlurPs66));
+        blurVDesc.VS = Shader(gGlassVs66, sizeof(gGlassVs66));
+        blurVDesc.PS = Shader(gBlurVPs66, sizeof(gBlurVPs66));
+        blurH2Desc.VS = Shader(gGlassVs66, sizeof(gGlassVs66));
+        blurH2Desc.PS = Shader(gBlurH2Ps66, sizeof(gBlurH2Ps66));
+        iconDesc.VS = Shader(gIconVs66, sizeof(gIconVs66));
+        iconDesc.PS = Shader(gIconPs66, sizeof(gIconPs66));
     } else {
-        pipeline.VS = Shader(gGlassVs60, sizeof(gGlassVs60));
-        pipeline.PS = Shader(gGlassPs60, sizeof(gGlassPs60));
+        glassDesc.VS = Shader(gGlassVs60, sizeof(gGlassVs60));
+        glassDesc.PS = Shader(gGlassPs60, sizeof(gGlassPs60));
+        blurHDesc.VS = Shader(gGlassVs60, sizeof(gGlassVs60));
+        blurHDesc.PS = Shader(gBlurPs60, sizeof(gBlurPs60));
+        blurVDesc.VS = Shader(gGlassVs60, sizeof(gGlassVs60));
+        blurVDesc.PS = Shader(gBlurVPs60, sizeof(gBlurVPs60));
+        blurH2Desc.VS = Shader(gGlassVs60, sizeof(gGlassVs60));
+        blurH2Desc.PS = Shader(gBlurH2Ps60, sizeof(gBlurH2Ps60));
+        iconDesc.VS = Shader(gIconVs60, sizeof(gIconVs60));
+        iconDesc.PS = Shader(gIconPs60, sizeof(gIconPs60));
     }
-    Check(m_device->CreateGraphicsPipelineState(&pipeline, IID_PPV_ARGS(&m_glassPipeline)),
-        "Create glass pipeline");
 
-    // Separable frost pass 1: horizontal Gaussian into the temp target.
-    // Blending disabled (full overdraw each frame); same root signature.
-    if (m_shaderModel == D3D_SHADER_MODEL_6_6) {
-        pipeline.VS = Shader(gGlassVs66, sizeof(gGlassVs66));
-        pipeline.PS = Shader(gBlurPs66, sizeof(gBlurPs66));
-    } else {
-        pipeline.VS = Shader(gGlassVs60, sizeof(gGlassVs60));
-        pipeline.PS = Shader(gBlurPs60, sizeof(gBlurPs60));
-    }
-    Check(m_device->CreateGraphicsPipelineState(&pipeline, IID_PPV_ARGS(&m_blurPipeline)),
-        "Create blur pipeline");
+    uint64_t shaderHash = 14695981039346656037ULL;
+    const auto shaderModelTag = static_cast<uint32_t>(m_shaderModel);
+    Fnv1aUpdate(shaderHash, &shaderModelTag, sizeof(shaderModelTag));
+    Fnv1aUpdate(shaderHash, serialized->GetBufferPointer(), serialized->GetBufferSize());
+    Fnv1aUpdate(shaderHash, glassDesc.VS.pShaderBytecode, glassDesc.VS.BytecodeLength);
+    Fnv1aUpdate(shaderHash, glassDesc.PS.pShaderBytecode, glassDesc.PS.BytecodeLength);
+    Fnv1aUpdate(shaderHash, blurHDesc.PS.pShaderBytecode, blurHDesc.PS.BytecodeLength);
+    Fnv1aUpdate(shaderHash, blurVDesc.PS.pShaderBytecode, blurVDesc.PS.BytecodeLength);
+    Fnv1aUpdate(shaderHash, blurH2Desc.PS.pShaderBytecode, blurH2Desc.PS.BytecodeLength);
+    Fnv1aUpdate(shaderHash, iconDesc.VS.pShaderBytecode, iconDesc.VS.BytecodeLength);
+    Fnv1aUpdate(shaderHash, iconDesc.PS.pShaderBytecode, iconDesc.PS.BytecodeLength);
 
-    // Iterated frost passes (same blending-disabled overdraw setup).
-    if (m_shaderModel == D3D_SHADER_MODEL_6_6) {
-        pipeline.PS = Shader(gBlurVPs66, sizeof(gBlurVPs66));
-    } else {
-        pipeline.PS = Shader(gBlurVPs60, sizeof(gBlurVPs60));
-    }
-    Check(m_device->CreateGraphicsPipelineState(&pipeline, IID_PPV_ARGS(&m_blurVPipeline)),
-        "Create vertical iteration blur pipeline");
-    if (m_shaderModel == D3D_SHADER_MODEL_6_6) {
-        pipeline.PS = Shader(gBlurH2Ps66, sizeof(gBlurH2Ps66));
-    } else {
-        pipeline.PS = Shader(gBlurH2Ps60, sizeof(gBlurH2Ps60));
-    }
-    Check(m_device->CreateGraphicsPipelineState(&pipeline, IID_PPV_ARGS(&m_blurH2Pipeline)),
-        "Create horizontal iteration blur pipeline");
-    pipeline.BlendState = PremultipliedBlendDescription();
+    ComPtr<ID3D12Device1> device1;
+    static_cast<void>(m_device.As(&device1));
+    const std::wstring cachePath = device1 != nullptr ? PsoCachePath(m_shaderModel) : std::wstring{};
 
-    if (m_shaderModel == D3D_SHADER_MODEL_6_6) {
-        pipeline.VS = Shader(gIconVs66, sizeof(gIconVs66));
-        pipeline.PS = Shader(gIconPs66, sizeof(gIconPs66));
-    } else {
-        pipeline.VS = Shader(gIconVs60, sizeof(gIconVs60));
-        pipeline.PS = Shader(gIconPs60, sizeof(gIconPs60));
+    // Try loading precompiled native driver PSOs from disk so warm startups
+    // bypass DXIL-to-ISA shader compilation (~1 ms vs hundreds of ms cold).
+    bool cacheMiss = false;
+    if (device1 != nullptr && !cachePath.empty()) {
+        std::vector<uint8_t> cacheBytes;
+        if (ReadPsoCacheFile(cachePath, shaderHash, cacheBytes)) {
+            ComPtr<ID3D12PipelineLibrary> library;
+            const SIZE_T blobSize = cacheBytes.size() - sizeof(PsoCacheHeader);
+            if (SUCCEEDED(device1->CreatePipelineLibrary(
+                    cacheBytes.data() + sizeof(PsoCacheHeader), blobSize,
+                    IID_PPV_ARGS(&library))) && library != nullptr) {
+                static_cast<void>(library->LoadGraphicsPipeline(L"Glass", &glassDesc,
+                    IID_PPV_ARGS(&m_glassPipeline)));
+                static_cast<void>(library->LoadGraphicsPipeline(L"BlurH", &blurHDesc,
+                    IID_PPV_ARGS(&m_blurPipeline)));
+                static_cast<void>(library->LoadGraphicsPipeline(L"BlurV", &blurVDesc,
+                    IID_PPV_ARGS(&m_blurVPipeline)));
+                static_cast<void>(library->LoadGraphicsPipeline(L"BlurH2", &blurH2Desc,
+                    IID_PPV_ARGS(&m_blurH2Pipeline)));
+                static_cast<void>(library->LoadGraphicsPipeline(L"Icon", &iconDesc,
+                    IID_PPV_ARGS(&m_iconPipeline)));
+            }
+            // Release library before cacheBytes goes out of scope.
+            library.Reset();
+        }
     }
-    Check(m_device->CreateGraphicsPipelineState(&pipeline, IID_PPV_ARGS(&m_iconPipeline)),
-        "Create icon pipeline");
+
+    const bool needGlass = m_glassPipeline == nullptr;
+    const bool needAux = m_blurPipeline == nullptr || m_blurVPipeline == nullptr ||
+        m_blurH2Pipeline == nullptr || m_iconPipeline == nullptr;
+    cacheMiss = needGlass || needAux;
+
+    if (cacheMiss) {
+        // ID3D12Device::CreateGraphicsPipelineState is free-threaded. Overlap
+        // the large GlassPS compilation with the four smaller blur/icon PSOs.
+        std::future<void> auxFuture;
+        if (needAux && needGlass) {
+            auxFuture = std::async(std::launch::async, [&] {
+                if (m_blurPipeline == nullptr) {
+                    Check(m_device->CreateGraphicsPipelineState(&blurHDesc,
+                              IID_PPV_ARGS(&m_blurPipeline)),
+                        "Create blur pipeline");
+                }
+                if (m_blurVPipeline == nullptr) {
+                    Check(m_device->CreateGraphicsPipelineState(&blurVDesc,
+                              IID_PPV_ARGS(&m_blurVPipeline)),
+                        "Create vertical iteration blur pipeline");
+                }
+                if (m_blurH2Pipeline == nullptr) {
+                    Check(m_device->CreateGraphicsPipelineState(&blurH2Desc,
+                              IID_PPV_ARGS(&m_blurH2Pipeline)),
+                        "Create horizontal iteration blur pipeline");
+                }
+                if (m_iconPipeline == nullptr) {
+                    Check(m_device->CreateGraphicsPipelineState(&iconDesc,
+                              IID_PPV_ARGS(&m_iconPipeline)),
+                        "Create icon pipeline");
+                }
+            });
+        }
+        if (needGlass) {
+            Check(m_device->CreateGraphicsPipelineState(&glassDesc,
+                      IID_PPV_ARGS(&m_glassPipeline)),
+                "Create glass pipeline");
+        }
+        if (auxFuture.valid()) {
+            auxFuture.get();
+        } else if (needAux) {
+            if (m_blurPipeline == nullptr) {
+                Check(m_device->CreateGraphicsPipelineState(&blurHDesc,
+                          IID_PPV_ARGS(&m_blurPipeline)),
+                    "Create blur pipeline");
+            }
+            if (m_blurVPipeline == nullptr) {
+                Check(m_device->CreateGraphicsPipelineState(&blurVDesc,
+                          IID_PPV_ARGS(&m_blurVPipeline)),
+                    "Create vertical iteration blur pipeline");
+            }
+            if (m_blurH2Pipeline == nullptr) {
+                Check(m_device->CreateGraphicsPipelineState(&blurH2Desc,
+                          IID_PPV_ARGS(&m_blurH2Pipeline)),
+                    "Create horizontal iteration blur pipeline");
+            }
+            if (m_iconPipeline == nullptr) {
+                Check(m_device->CreateGraphicsPipelineState(&iconDesc,
+                          IID_PPV_ARGS(&m_iconPipeline)),
+                    "Create icon pipeline");
+            }
+        }
+
+        if (device1 != nullptr && !cachePath.empty()) {
+            ComPtr<ID3D12PipelineLibrary> saveLibrary;
+            if (SUCCEEDED(device1->CreatePipelineLibrary(nullptr, 0,
+                    IID_PPV_ARGS(&saveLibrary))) && saveLibrary != nullptr) {
+                const bool stored =
+                    SUCCEEDED(saveLibrary->StorePipeline(L"Glass", m_glassPipeline.Get())) &&
+                    SUCCEEDED(saveLibrary->StorePipeline(L"BlurH", m_blurPipeline.Get())) &&
+                    SUCCEEDED(saveLibrary->StorePipeline(L"BlurV", m_blurVPipeline.Get())) &&
+                    SUCCEEDED(saveLibrary->StorePipeline(L"BlurH2", m_blurH2Pipeline.Get())) &&
+                    SUCCEEDED(saveLibrary->StorePipeline(L"Icon", m_iconPipeline.Get()));
+                if (stored) {
+                    const SIZE_T serializedSize = saveLibrary->GetSerializedSize();
+                    if (serializedSize > 0 &&
+                        serializedSize <= kMaxPsoCacheBytes - sizeof(PsoCacheHeader)) {
+                        std::vector<uint8_t> out(sizeof(PsoCacheHeader) + serializedSize);
+                        const PsoCacheHeader header{kPsoCacheMagic, kPsoCacheVersion, shaderHash};
+                        std::memcpy(out.data(), &header, sizeof(header));
+                        if (SUCCEEDED(saveLibrary->Serialize(out.data() + sizeof(PsoCacheHeader),
+                                serializedSize))) {
+                            WritePsoCacheFileAsync(cachePath, std::move(out));
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     D3D12_DESCRIPTOR_HEAP_DESC descriptors{};
     descriptors.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;

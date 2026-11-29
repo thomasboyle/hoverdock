@@ -12,8 +12,11 @@ struct PinnedApp {
 
 class DockConfig {
 public:
-    bool LoadOrCreate();
+    bool LoadOrCreate(bool deferTaskbarImport = false);
     bool Save() const;
+    [[nodiscard]] static std::vector<PinnedApp> QueryTaskbarPins();
+    bool ApplyImportedTaskbarPins(std::vector<PinnedApp> imported);
+    [[nodiscard]] bool FollowsTaskbarPins() const noexcept;
 
     [[nodiscard]] const std::vector<PinnedApp>& Pins() const noexcept;
     [[nodiscard]] std::vector<PinnedApp>& Pins() noexcept;
@@ -73,11 +76,6 @@ public:
     // setting queues ONE disable/enable of 111E on the Bluetooth worker.
     [[nodiscard]] bool HandsFree() const noexcept;
     void SetHandsFree(bool enabled) noexcept;
-    // Quick Settings accent / icon colour (0xRRGGBB). Default #98A869 keeps the
-    // shipped look; dock.ini key QuickSettingsIconColor=RRGGBB.
-    static constexpr unsigned kDefaultQsIconColor = 0x98A869U;
-    [[nodiscard]] unsigned QsIconColor() const noexcept;
-    void SetQsIconColor(unsigned rgb) noexcept;
     // Quick Settings Home module order, comma-separated module names; empty
     // means the shipped order. dock.ini key QuickSettingsLayout.
     [[nodiscard]] const std::wstring& QsLayout() const noexcept;
@@ -116,6 +114,7 @@ private:
     std::vector<PinnedApp> m_pins;
     bool m_showDevBounds = false;
     bool m_followsTaskbarPins = true;
+    bool m_hadFollowTaskbarPinsKey = false;
     float m_dockScale = 1.0F;
     SecretValue m_typeSafeApiKey;
     SecretValue m_groqApiKey;
@@ -136,7 +135,6 @@ private:
     int m_revealDurationMs = 50;
     bool m_lightPanels = false;
     bool m_handsFree = true;
-    unsigned m_qsIconColor = kDefaultQsIconColor;
     std::wstring m_qsLayout;
     std::wstring m_lastInstalledVersion;
     long long m_lastInstalledTime = 0;

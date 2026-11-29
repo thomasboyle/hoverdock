@@ -1036,6 +1036,22 @@ std::wstring UnprotectSecret(const std::wstring& stored) {
     return secret;
 }
 
+bool HasStartupRunEntry() noexcept {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0,
+            KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
+        return false;
+    }
+    wchar_t value[8]{};
+    DWORD byteCount = sizeof(value);
+    DWORD type = 0;
+    const LONG queried = RegQueryValueExW(key, L"Hoverdock", nullptr, &type,
+        reinterpret_cast<BYTE*>(value), &byteCount);
+    RegCloseKey(key);
+    return (queried == ERROR_SUCCESS || queried == ERROR_MORE_DATA) &&
+        type == REG_SZ && byteCount > sizeof(wchar_t);
+}
+
 }  // namespace
 
 void DockConfig::ClearSecret(SecretValue& secret) noexcept {
@@ -1077,14 +1093,30 @@ std::wstring DockConfig::PersistSecret(const SecretValue& secret) {
     return secret.protectedRaw;
 }
 
-bool DockConfig::LoadOrCreate() {
+std::vector<PinnedApp> DockConfig::QueryTaskbarPins() {
+    return ImportTaskbarPins();
+}
+
+bool DockConfig::ApplyImportedTaskbarPins(std::vector<PinnedApp> imported) {
+    if (!m_followsTaskbarPins || imported.empty() || SamePins(m_pins, imported)) {
+        return false;
+    }
+    m_pins = std::move(imported);
+    return true;
+}
+
+bool DockConfig::FollowsTaskbarPins() const noexcept {
+    return m_followsTaskbarPins;
+}
+
+bool DockConfig::LoadOrCreate(bool deferTaskbarImport) {
     m_path = AppDataConfigPath();
     m_hadUnreadableExistingFile = false;
-    auto initDefaultPins = [this]() {
+    auto initDefaultPins = [this](bool preserveInstallerStartup) {
         m_followsTaskbarPins = true;
         m_pins = ImportTaskbarPins();
         m_showDevBounds = false;
-        m_launchAtStartup = false;
+        m_launchAtStartup = preserveInstallerStartup && HasStartupRunEntry();
         m_checkForUpdates = true;
         if (m_pins.empty()) {
             SetDefaults();
@@ -1092,14 +1124,14 @@ bool DockConfig::LoadOrCreate() {
     };
 
     if (m_path.empty()) {
-        initDefaultPins();
+        initDefaultPins(false);
         return false;
     }
 
     const DWORD attributes = GetFileAttributesW(m_path.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES &&
         (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND)) {
-        initDefaultPins();
+        initDefaultPins(true);
         return Save();
     }
 
@@ -1107,7 +1139,7 @@ bool DockConfig::LoadOrCreate() {
         // Do not overwrite an existing dock.ini when a transient lock/read
         // error prevented loading it; doing so would wipe saved API keys.
         m_hadUnreadableExistingFile = true;
-        initDefaultPins();
+        initDefaultPins(false);
         return false;
     }
 
@@ -1115,13 +1147,23 @@ bool DockConfig::LoadOrCreate() {
         return true;
     }
 
+    // Fast startup path: use the cached pins from dock.ini immediately and
+    // reconcile CloudStore/IShellLink taskbar pins asynchronously after boot.
+    if (deferTaskbarImport && !m_pins.empty()) {
+        return true;
+    }
+
     std::vector<PinnedApp> imported = ImportTaskbarPins();
-    if (!imported.empty() && !SamePins(m_pins, imported)) {
+    const bool pinsChanged = !imported.empty() && !SamePins(m_pins, imported);
+    if (pinsChanged) {
         m_pins = std::move(imported);
     }
 
-    // Rewriting configurations that follow taskbar pins also migrates configurations created
-    // before FollowTaskbarPins existed.
+    // Avoid an unconditional fsync write on every launch when nothing changed
+    // and the config already carries FollowTaskbarPins.
+    if (!pinsChanged && m_hadFollowTaskbarPinsKey) {
+        return true;
+    }
     return Save();
 }
 
@@ -1144,6 +1186,7 @@ bool DockConfig::Load() {
     m_pins.clear();
     m_showDevBounds = false;
     m_followsTaskbarPins = true;
+    m_hadFollowTaskbarPinsKey = false;
     m_dockScale = 1.0F;
     ClearSecret(m_typeSafeApiKey);
     ClearSecret(m_groqApiKey);
@@ -1163,7 +1206,6 @@ bool DockConfig::Load() {
     m_revealDurationMs = dockconfig::kDefaultRevealDurationMs;
     m_lightPanels = false;
     m_handsFree = true;
-    m_qsIconColor = kDefaultQsIconColor;
     m_qsLayout.clear();
     m_lastInstalledVersion.clear();
     m_lastInstalledTime = 0;
@@ -1176,6 +1218,7 @@ bool DockConfig::Load() {
         }
         const auto followTaskbarPins = dockSection->second.find(L"followtaskbarpins");
         if (followTaskbarPins != dockSection->second.end()) {
+            m_hadFollowTaskbarPinsKey = true;
             m_followsTaskbarPins = ParseBoolean(followTaskbarPins->second);
         }
         const auto dockScale = dockSection->second.find(L"scale");
@@ -1265,18 +1308,6 @@ bool DockConfig::Load() {
         const auto handsFree = dockSection->second.find(L"handsfree");
         if (handsFree != dockSection->second.end()) {
             m_handsFree = ParseBoolean(handsFree->second);
-        }
-        const auto qsIconColor = dockSection->second.find(L"quicksettingsiconcolor");
-        if (qsIconColor != dockSection->second.end()) {
-            std::wstring hex = qsIconColor->second;
-            if (!hex.empty() && hex.front() == L'#') {
-                hex.erase(0, 1);
-            }
-            wchar_t* end = nullptr;
-            const unsigned long parsed = hex.size() == 6 ? std::wcstoul(hex.c_str(), &end, 16) : 0UL;
-            if (hex.size() == 6 && end != nullptr && *end == L'\0') {
-                m_qsIconColor = static_cast<unsigned>(parsed & 0xFFFFFFU);
-            }
         }
         const auto qsLayout = dockSection->second.find(L"quicksettingslayout");
         if (qsLayout != dockSection->second.end()) {
@@ -1389,11 +1420,6 @@ bool DockConfig::Save() const {
     contents << L"RevealDurationMs=" << m_revealDurationMs << L"\n";
     contents << L"LightPanels=" << (m_lightPanels ? L"1" : L"0") << L"\n";
     contents << L"HandsFree=" << (m_handsFree ? L"1" : L"0") << L"\n";
-    {
-        wchar_t colorText[16]{};
-        swprintf_s(colorText, L"%06X", m_qsIconColor & 0xFFFFFFU);
-        contents << L"QuickSettingsIconColor=" << colorText << L"\n";
-    }
     if (!m_qsLayout.empty()) {
         contents << L"QuickSettingsLayout=" << dockconfig::SanitizeIniValue(m_qsLayout) << L"\n";
     }
@@ -1572,14 +1598,6 @@ void DockConfig::SetHandsFree(bool enabled) noexcept {
     m_handsFree = enabled;
 }
 
-unsigned DockConfig::QsIconColor() const noexcept {
-    return m_qsIconColor;
-}
-
-void DockConfig::SetQsIconColor(unsigned rgb) noexcept {
-    m_qsIconColor = rgb & 0xFFFFFFU;
-}
-
 const std::wstring& DockConfig::QsLayout() const noexcept {
     return m_qsLayout;
 }
@@ -1668,7 +1686,6 @@ void DockConfig::SetDefaults() {
     m_revealDurationMs = dockconfig::kDefaultRevealDurationMs;
     m_lightPanels = false;
     m_handsFree = true;
-    m_qsIconColor = kDefaultQsIconColor;
     m_qsLayout.clear();
     m_frostAmount = 0.0F;
     m_searchHotkey = true;
