@@ -114,16 +114,22 @@ private:
         bool privileged = false;  // use FSCTL_READ_USN_JOURNAL
     };
 
+    enum class PollStatus : uint8_t {
+        CaughtUp,
+        Incomplete,
+        RebuildNeeded,
+    };
+
     void IndexThread();
     void SearchThread();
     bool BuildIndex(std::unique_ptr<filesearch::FileIndex>& index, std::vector<Journal>& journals,
         FileSearchMode& mode);
     bool LoadCachedIndex(std::unique_ptr<filesearch::FileIndex>& index, std::vector<Journal>& journals,
         FileSearchMode& mode, bool metadataOnly = false, size_t* outLiveEntries = nullptr);
-    void SaveCachedIndex() const noexcept;
+    bool SaveCachedIndex() const noexcept;
     [[nodiscard]] bool NeedResident() const noexcept;
-    // Returns false when a journal wrapped / was reset (rebuild needed).
-    bool PollJournals();
+    // Drains live USN records into m_index and advances each journal's nextUsn.
+    [[nodiscard]] PollStatus PollJournals();
     void CloseJournals() noexcept;
     void NotifyStatus() const noexcept;
 

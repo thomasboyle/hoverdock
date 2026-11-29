@@ -268,6 +268,32 @@ std::vector<wchar_t> FixedNtfsVolumes() {
     return letters;
 }
 
+// Fixed NTFS volumes that currently expose an active USN journal. Prevents a
+// fixed NTFS partition with a disabled or unreadable journal from causing
+// LoadCachedIndex to reject a valid cache and rebuild the MFT on every wake.
+size_t ActiveFixedNtfsJournalCount() {
+    size_t count = 0;
+    constexpr DWORD kShare = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    for (const wchar_t letter : FixedNtfsVolumes()) {
+        const wchar_t device[] = {L'\\', L'\\', L'.', L'\\', letter, L':', L'\0'};
+        Handle handle(CreateFileW(device, GENERIC_READ, kShare, nullptr, OPEN_EXISTING, 0, nullptr));
+        if (!handle.Valid()) {
+            handle.Reset(CreateFileW(device, FILE_TRAVERSE, kShare, nullptr, OPEN_EXISTING, 0, nullptr));
+        }
+        if (!handle.Valid()) {
+            continue;
+        }
+        USN_JOURNAL_DATA_V0 live{};
+        DWORD returned = 0;
+        if (DeviceIoControl(handle.Get(), FSCTL_QUERY_USN_JOURNAL, nullptr, 0, &live, sizeof(live),
+                &returned, nullptr) != FALSE &&
+            live.UsnJournalID != 0) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 std::string RootName(wchar_t letter) {
     return std::string{static_cast<char>(letter), ':'};
 }
@@ -1213,7 +1239,7 @@ bool FileSearchService::LoadCachedIndex(std::unique_ptr<FileIndex>& index, std::
     const std::wstring sid = CurrentUserSid();
     const bool elevated = IsElevated();
     if ((savedMode == FileSearchMode::Folders && (elevated || (!sid.empty() && MftTaskExists(sid)))) ||
-        (savedMode == FileSearchMode::Mft && FixedNtfsVolumes().size() != journalCount)) {
+        (savedMode == FileSearchMode::Mft && ActiveFixedNtfsJournalCount() != journalCount)) {
         return false;
     }
     std::vector<Journal> opened;
@@ -1272,7 +1298,7 @@ bool FileSearchService::LoadCachedIndex(std::unique_ptr<FileIndex>& index, std::
     return true;
 }
 
-void FileSearchService::SaveCachedIndex() const noexcept {
+bool FileSearchService::SaveCachedIndex() const noexcept {
     try {
         std::shared_lock lock(m_indexLock);
         FileSearchMode mode = FileSearchMode::Starting;
@@ -1282,11 +1308,11 @@ void FileSearchService::SaveCachedIndex() const noexcept {
         }
         if (m_index == nullptr || m_journals.empty() || m_journals.size() > 26 ||
             m_index->LiveEntryCount() == 0) {
-            return;
+            return false;
         }
         const std::wstring path = IndexCachePath();
         if (path.empty()) {
-            return;
+            return false;
         }
         std::vector<uint8_t> bytes(8);
         bytes.reserve(m_index->MemoryBytes() + 256);
@@ -1305,11 +1331,18 @@ void FileSearchService::SaveCachedIndex() const noexcept {
             Handle file(CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                 FILE_ATTRIBUTE_NORMAL, nullptr));
             if (!file.Valid() || !WriteAll(file.Get(), bytes.data(), bytes.size())) {
-                return;
+                file.Reset();
+                DeleteFileW(tmpPath.c_str());
+                return false;
             }
         }
-        MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+        if (MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) == FALSE) {
+            DeleteFileW(tmpPath.c_str());
+            return false;
+        }
+        return true;
     } catch (...) {
+        return false;
     }
 }
 
@@ -1323,7 +1356,7 @@ void FileSearchService::CloseJournals() noexcept {
     m_journals.clear();
 }
 
-bool FileSearchService::PollJournals() {
+FileSearchService::PollStatus FileSearchService::PollJournals() {
     struct Update {
         uint8_t volume;
         bool remove;
@@ -1335,13 +1368,14 @@ bool FileSearchService::PollJournals() {
     std::vector<Update> updates;
     std::vector<BYTE>& buffer = m_journalBuffer;
     buffer.resize(kJournalBufferBytes);
-    bool healthy = true;
+    PollStatus status = PollStatus::CaughtUp;
     for (Journal& journal : m_journals) {
         READ_USN_JOURNAL_DATA_V0 read{};
         read.StartUsn = journal.nextUsn;
         read.ReasonMask = kJournalReasons;
         read.UsnJournalID = journal.journalId;
         bool switched = false;
+        bool journalComplete = false;
         for (int batch = 0; batch < 256 && !m_stop.load(); ++batch) {
             DWORD bytes = 0;
             const DWORD code = journal.privileged ? FSCTL_READ_USN_JOURNAL : FSCTL_READ_UNPRIVILEGED_USN_JOURNAL;
@@ -1350,37 +1384,52 @@ bool FileSearchService::PollJournals() {
                 const DWORD error = GetLastError();
                 if (error == ERROR_JOURNAL_ENTRY_DELETED || error == ERROR_JOURNAL_NOT_ACTIVE ||
                     error == ERROR_JOURNAL_DELETE_IN_PROGRESS) {
-                    healthy = false;
+                    status = PollStatus::RebuildNeeded;
                 } else if (!switched && (error == ERROR_INVALID_PARAMETER || error == ERROR_ACCESS_DENIED ||
                                error == ERROR_INVALID_FUNCTION)) {
                     journal.privileged = !journal.privileged;
                     switched = true;
                     continue;
+                } else if (status == PollStatus::CaughtUp) {
+                    status = PollStatus::Incomplete;
                 }
                 break;
             }
-            if (bytes <= sizeof(USN)) {
+            if (bytes < sizeof(USN)) {
+                if (status == PollStatus::CaughtUp) {
+                    status = PollStatus::Incomplete;
+                }
                 break;
             }
-            ForEachUsnRecord(buffer.data() + sizeof(USN), bytes - sizeof(USN),
-                [&](uint64_t id, uint64_t parent, DWORD attributes, DWORD reason, const char16_t* name, size_t length) {
-                    Update update{journal.volume, (reason & USN_REASON_FILE_DELETE) != 0,
-                        FlagsFromAttributes(attributes), id, parent, {}};
-                    if (!update.remove) {
-                        filesearch::AppendUtf8(update.name, name, length);
-                    }
-                    updates.push_back(std::move(update));
-                });
             USN next = 0;
             std::memcpy(&next, buffer.data(), sizeof(next));
-            if (next != journal.nextUsn) {
-                m_dirtySinceSave = true;
+            if (bytes > sizeof(USN)) {
+                ForEachUsnRecord(buffer.data() + sizeof(USN), bytes - sizeof(USN),
+                    [&](uint64_t id, uint64_t parent, DWORD attributes, DWORD reason, const char16_t* name,
+                        size_t length) {
+                        Update update{journal.volume, (reason & USN_REASON_FILE_DELETE) != 0,
+                            FlagsFromAttributes(attributes), id, parent, {}};
+                        if (!update.remove) {
+                            filesearch::AppendUtf8(update.name, name, length);
+                        }
+                        updates.push_back(std::move(update));
+                    });
             }
-            read.StartUsn = next;
-            journal.nextUsn = next;
-            if (bytes < kJournalBufferBytes / 2) {
+            // Advance nextUsn even when bytes == sizeof(USN): NTFS returns only
+            // the 8-byte next USN after scanning past records outside kJournalReasons.
+            const bool advanced = next > journal.nextUsn;
+            if (advanced) {
+                m_dirtySinceSave = true;
+                read.StartUsn = next;
+                journal.nextUsn = next;
+            }
+            if (!advanced) {
+                journalComplete = true;
                 break;
             }
+        }
+        if (!journalComplete && status == PollStatus::CaughtUp) {
+            status = PollStatus::Incomplete;
         }
     }
     if (!updates.empty()) {
@@ -1400,14 +1449,15 @@ bool FileSearchService::PollJournals() {
             m_status.memoryBytes = m_index->MemoryBytes();
         }
     }
-    return healthy;
+    return status;
 }
 
 void FileSearchService::IndexThread() {
     bool forceRebuild = false;
-    auto hibernate = [&]() noexcept {
+    auto hibernate = [&]() noexcept -> bool {
+        bool savedOk = true;
         if (m_dirtySinceSave) {
-            SaveCachedIndex();
+            savedOk = SaveCachedIndex();
             m_dirtySinceSave = false;
         }
         {
@@ -1418,6 +1468,7 @@ void FileSearchService::IndexThread() {
         }
         std::vector<BYTE>().swap(m_journalBuffer);
         static_cast<void>(_heapmin());
+        return savedOk;
     };
 
     while (!m_stop.load()) {
@@ -1469,20 +1520,23 @@ void FileSearchService::IndexThread() {
             continue;
         }
         if (m_index != nullptr) {
-            if (!PollJournals()) {
+            if (PollJournals() == PollStatus::RebuildNeeded) {
                 forceRebuild = true;
+                WaitForSingleObject(m_wake, kRetryBuildMs);
                 continue;
             }
-            SaveCachedIndex();
+            static_cast<void>(SaveCachedIndex());
             m_dirtySinceSave = false;
             if (!NeedResident()) {
-                hibernate();
+                static_cast<void>(hibernate());
             }
         }
 
+        DWORD hibernatedPollMs = kHibernatedPollMs;
         while (!m_stop.load() && !m_rebuild.load()) {
             if (m_index == nullptr) {
-                bool needHydrate = NeedResident();
+                const bool demanded = NeedResident();
+                bool needHydrate = demanded;
                 if (!needHydrate) {
                     for (const Journal& j : m_journals) {
                         USN_JOURNAL_DATA_V0 live{};
@@ -1508,6 +1562,19 @@ void FileSearchService::IndexThread() {
                     }
                 }
                 if (needHydrate) {
+                    const bool backgroundCatchup = !demanded;
+                    if (backgroundCatchup) {
+                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                    struct PriorityGuard {
+                        bool lowered = false;
+                        ~PriorityGuard() {
+                            if (lowered) {
+                                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                            }
+                        }
+                    } priorityGuard{backgroundCatchup};
+
                     CloseJournals();
                     std::unique_ptr<FileIndex> loaded;
                     std::vector<Journal> reopened;
@@ -1525,28 +1592,48 @@ void FileSearchService::IndexThread() {
                         m_status.entries = m_index->LiveEntryCount();
                         m_status.memoryBytes = m_index->MemoryBytes();
                     }
-                    if (!PollJournals()) {
+                    const PollStatus polled = PollJournals();
+                    if (polled == PollStatus::RebuildNeeded) {
                         forceRebuild = true;
                         break;
                     }
                     m_residentCv.notify_all();
                     if (!NeedResident()) {
-                        hibernate();
+                        const bool savedOk = hibernate();
+                        if (polled == PollStatus::CaughtUp && savedOk) {
+                            hibernatedPollMs = kHibernatedPollMs;
+                        } else {
+                            // Back off up to kRetryBuildMs so a transient read or
+                            // cache-write failure cannot re-hydrate in a spin loop.
+                            hibernatedPollMs = (std::min)(hibernatedPollMs * 2UL, kRetryBuildMs);
+                        }
+                        if (!NeedResident()) {
+                            WaitForSingleObject(m_wake, hibernatedPollMs);
+                        }
+                    } else {
+                        hibernatedPollMs = kHibernatedPollMs;
                     }
                     continue;
                 }
-                WaitForSingleObject(m_wake, kHibernatedPollMs);
+                WaitForSingleObject(m_wake, hibernatedPollMs);
                 continue;
             }
 
-            if (!PollJournals()) {
+            if (PollJournals() == PollStatus::RebuildNeeded) {
                 forceRebuild = true;
                 break;
             }
             if (!NeedResident()) {
-                hibernate();
+                const bool savedOk = hibernate();
+                hibernatedPollMs = savedOk
+                    ? kHibernatedPollMs
+                    : (std::min)(hibernatedPollMs * 2UL, kRetryBuildMs);
+                if (!NeedResident()) {
+                    WaitForSingleObject(m_wake, hibernatedPollMs);
+                }
                 continue;
             }
+            hibernatedPollMs = kHibernatedPollMs;
             WaitForSingleObject(m_wake, m_active.load() ? kActivePollMs : kWarmGracePollMs);
         }
         if (m_rebuild.load()) {
@@ -1555,7 +1642,7 @@ void FileSearchService::IndexThread() {
         m_residentCv.notify_all();
     }
     if (m_dirtySinceSave) {
-        SaveCachedIndex();
+        static_cast<void>(SaveCachedIndex());
     }
     m_residentCv.notify_all();
     CloseJournals();

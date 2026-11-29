@@ -17,7 +17,6 @@ constexpr wchar_t kTaskName[] = L"Hoverdock";
 constexpr wchar_t kSerializeKeyPath[] =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Serialize";
 constexpr wchar_t kStartupDelayValue[] = L"StartupDelayInMSec";
-constexpr wchar_t kWaitForIdleStateValue[] = L"WaitForIdleState";
 // Task Scheduler priority 4 = NORMAL_PRIORITY_CLASS + IoPriorityNormal +
 // MEMORY_PRIORITY_NORMAL (5 is also NORMAL_PRIORITY_CLASS + IoPriorityNormal).
 // The default (7) runs at BELOW_NORMAL + IoPriorityLow, which starves startup
@@ -154,11 +153,11 @@ bool DeleteRunValue() {
     return deleted == ERROR_SUCCESS || deleted == ERROR_FILE_NOT_FOUND;
 }
 
-// Windows delays Run-key apps after logon (StartupDelayInMSec) and Windows 11
-// additionally waits for CPU/disk idle (WaitForIdleState) before launching
-// them. Zeroing both makes the Run fallback fire immediately alongside
-// Explorer. Only applied when startup is enabled; disabling leaves system
-// values alone.
+// Windows delays Run-key apps after logon (the "Startup delay"). Zeroing it
+// makes the Run fallback fire earlier without disabling Windows 11's global
+// WaitForIdleState (the Priority-4 logon task already bypasses Explorer's
+// Run-key idle gating on its own). Only applied when startup is enabled;
+// disabling startup leaves the system value alone.
 void DisableStartupDelay() {
     HKEY key = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kSerializeKeyPath, 0, nullptr, 0, KEY_SET_VALUE,
@@ -167,8 +166,6 @@ void DisableStartupDelay() {
     }
     constexpr DWORD kNoDelay = 0;
     static_cast<void>(RegSetValueExW(key, kStartupDelayValue, 0, REG_DWORD,
-        reinterpret_cast<const BYTE*>(&kNoDelay), sizeof(kNoDelay)));
-    static_cast<void>(RegSetValueExW(key, kWaitForIdleStateValue, 0, REG_DWORD,
         reinterpret_cast<const BYTE*>(&kNoDelay), sizeof(kNoDelay)));
     RegCloseKey(key);
 }
