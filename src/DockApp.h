@@ -10,6 +10,7 @@
 #include "TypeSafeClient.h"
 #include "FileSearch.h"
 #include "SearchAnimation.h"
+#include "DockReorderAnimation.h"
 #include "SearchHotkey.h"
 #include "WindowCatalog.h"
 #include "SystemTray.h"
@@ -187,6 +188,8 @@ private:
     static constexpr UINT kOpenSearchEntryMessage = WM_APP + 42;
     // AI image attachment prepared: lParam owns an AiAttachmentReply.
     static constexpr UINT kAiAttachmentMessage = WM_APP + 43;
+    // Cursor crossed monitors while a fullscreen app is focused: re-sync Ctrl+Space.
+    static constexpr UINT kSearchHotkeySyncMessage = WM_APP + 44;
     static constexpr UINT_PTR kWeatherTimerId = 10;
     static constexpr UINT_PTR kRefreshTimerId = 1;
     static constexpr UINT_PTR kDeferredRefreshTimerId = 2;
@@ -218,6 +221,8 @@ private:
     // taskbar strip on resume/unlock, which shrinks maximized windows and
     // pushes others up. Debounce bursts and restore cleanly after wake.
     static constexpr UINT_PTR kWakeLayoutTimerId = 24;
+    // Fallback timer for macOS dock icon reorder animation (when high-res waitable unavailable).
+    static constexpr UINT_PTR kDragAnimTimerId = 25;
     static constexpr UINT kQsChevronFadeIntervalMs = 16;
     static constexpr float kQsChevronFadeMs = 140.0F;
     // Home tiles with a hover arrow: Wi-Fi, Bluetooth, Boost, Power, Sound,
@@ -739,22 +744,24 @@ private:
     void UpdateDrag(POINT screenCursor);
     void FinishDrag(POINT screenCursor);
     void CancelDragWithSnapBack(POINT releaseCursor);
-    void AdvanceDragSnapBack();
+    void TickDragAnimation();
+    void StartDragAnimTimer() noexcept;
+    void ArmDragAnimTimer() noexcept;
+    void StopDragAnimTimer() noexcept;
+    [[nodiscard]] dockreorder::LayoutMetrics BuildDragLayoutMetrics() const;
     void CompleteDrag();
-    void ApplyDragPreviewLayout();
     void CacheLayoutSlotBounds();
     [[nodiscard]] std::wstring TrayIconsKey() const;
     [[nodiscard]] bool TrayIconsNeedApply() const;
     void UpdateDividerScaleDrag(POINT screenCursor);
     void EnsureDragGhostWindow();
     void UpdateDragGhostContent();
-    void UpdateDragGhostPosition(POINT screenCursor);
-    void SnapDragGhostToInsertionSlot();
+    void UpdateDragGhostVisual(float screenLeft, float screenTop, float opacity);
     void BringDragGhostToFront();
     void FinishDropPresent(bool presented);
     void HideDragGhost() noexcept;
     void DestroyDragGhostWindow();
-    void ClearPressState() noexcept;
+    void ClearPressState(bool hideGhost = true) noexcept;
     void RefreshRunningWindows(bool force = false);
     void BeginBackgroundRefresh(bool force);
     void ApplyBackgroundRefresh(UINT generation);
@@ -823,6 +830,7 @@ private:
     void LogInputMouse(UINT message, POINT screenPoint, int icon) const;
     void Log(const std::wstring& message) const;
 
+    [[nodiscard]] HMONITOR MonitorAtPoint(POINT cursor, RECT* boundsOut = nullptr) const noexcept;
     [[nodiscard]] bool IsCursorInBottomHotZone(POINT cursor) const noexcept;
     // True when the foreground app should suppress dock edge-show on the
     // monitor under `cursor` (borderless/chromeless fullscreen, maximized game
@@ -833,17 +841,22 @@ private:
     [[nodiscard]] bool IsForegroundBorderlessFullscreen(HMONITOR* monitor = nullptr) const noexcept;
     // Focused-app fullscreen/game suppression for Ctrl+Space: exclusive D3D,
     // F11, windowed-fullscreen engines, focused game windows, and cursor lock.
-    [[nodiscard]] bool IsForegroundAppFullscreen() const noexcept;
+    [[nodiscard]] bool IsForegroundAppFullscreen(HMONITOR* monitor = nullptr,
+        active_dock_policy::ForegroundWindowSnapshot* snapshotOut = nullptr) const noexcept;
+    // Same suppression scoped to the monitor under `cursor`: moving the cursor
+    // onto another monitor keeps Ctrl+Space available there.
+    [[nodiscard]] bool IsForegroundAppFullscreenAt(POINT cursor) const noexcept;
     // The foreground window if it belongs to another app (not the dock, not the
     // desktop); nullptr otherwise.
     [[nodiscard]] HWND ForegroundAppWindow(
         HWND foreground, wchar_t* classNameOut, size_t classNameCap, int& classNameLenOut) const noexcept;
-    // Ctrl+Space stays out of fullscreen apps, like the dock's edge-show: the
-    // chord is released to the app while one is focused.
+    // Ctrl+Space stays out of fullscreen apps on the cursor's monitor, like the
+    // dock's edge-show: the chord is released while the cursor is on that monitor
+    // and re-registered as soon as the cursor moves to another monitor.
     void SyncSearchHotkeyForFullscreen() noexcept;
+    void NoteCursorMonitorForSearchHotkey(POINT cursor) noexcept;
     [[nodiscard]] int IconAtScreenPoint(POINT cursor) const noexcept;
     [[nodiscard]] int DividerAtScreenPoint(POINT cursor) const noexcept;
-    [[nodiscard]] int InsertionIndexForDrag(POINT cursor) const noexcept;
     [[nodiscard]] bool HasCrossedDragThreshold(POINT cursor) const noexcept;
     [[nodiscard]] bool IsCursorOverDock(POINT cursor) const noexcept;
     [[nodiscard]] bool NeedsHookPointerPost(POINT cursor) const noexcept;
@@ -979,11 +992,14 @@ private:
     int m_dragInsertion = -1;
     RECT m_dragOriginBounds{};
     POINT m_dragGrabOffset{};
-    POINT m_dragSnapFrom{};
-    POINT m_dragSnapTo{};
-    double m_dragSnapStartedAt = 0.0;
-    double m_lastDragPresentAt = 0.0;
-    bool m_dragSnapAnimating = false;
+    dockreorder::Controller m_dragAnim;
+    double m_dragAnimLastTickAt = 0.0;
+    bool m_dragAnimTimerRunning = false;
+    HANDLE m_dragAnimWaitable = nullptr;
+    bool m_dragAnimWaitableArmed = false;
+    POINT m_dragGhostLastPos{};
+    BYTE m_dragGhostLastAlpha = 0;
+    bool m_dragGhostStateValid = false;
     bool m_scalingDivider = false;
     float m_dockScale = 1.0F;
     float m_scaleDragStartValue = 1.0F;
@@ -1157,6 +1173,9 @@ private:
     // ---- Spotlight Search ----
     FileSearchService m_fileSearch;
     SearchHotkey m_searchHotkey;
+    bool m_searchHotkeyTrackMonitor = false;
+    HMONITOR m_searchHotkeyLastMonitor = nullptr;
+    RECT m_searchHotkeyLastMonitorRect{};
     std::wstring m_searchText;
     size_t m_searchCaret = 0;
     bool m_searchSelectAll = false;

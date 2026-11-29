@@ -199,6 +199,93 @@ void TestGameAndFullscreenSuppression() {
     d3dOnly.d3dFullscreen = true;
     EXPECT(!ShouldSuppressDockForForeground(d3dOnly));
     EXPECT(ShouldSuppressSearchHotkeyForForeground(d3dOnly));
+
+    // Multi-monitor Search hotkey scoping: fullscreen video / F11 / QUNS_BUSY
+    // on Monitor A suppresses Ctrl+Space while the cursor is on Monitor A,
+    // but allows Ctrl+Space when the cursor moves to Monitor B.
+    using active_dock_policy::ShouldSuppressSearchHotkeyAtCursor;
+    using active_dock_policy::ShouldTrackCursorMonitorForSearchHotkey;
+
+    ForegroundWindowSnapshot fullscreenVideo = chromelessFullscreen;
+    fullscreenVideo.qunsBusy = true;
+    fullscreenVideo.fillsHalfMonitor = true;
+    EXPECT(ShouldSuppressSearchHotkeyAtCursor(fullscreenVideo, true));
+    EXPECT(!ShouldSuppressSearchHotkeyAtCursor(fullscreenVideo, false));
+    EXPECT(ShouldTrackCursorMonitorForSearchHotkey(fullscreenVideo, 2U, true));
+    EXPECT(!ShouldTrackCursorMonitorForSearchHotkey(fullscreenVideo, 1U, true));
+    EXPECT(!ShouldTrackCursorMonitorForSearchHotkey(fullscreenVideo, 2U, false));
+
+    // D3D fullscreen with an identified foreground monitor allows Search on
+    // another monitor, while D3D fullscreen with no foreground HWND stays
+    // suppressed because the fullscreen monitor cannot be disambiguated.
+    ForegroundWindowSnapshot d3dWithWindow = fullscreenVideo;
+    d3dWithWindow.d3dFullscreen = true;
+    EXPECT(ShouldSuppressSearchHotkeyAtCursor(d3dWithWindow, true));
+    EXPECT(!ShouldSuppressSearchHotkeyAtCursor(d3dWithWindow, false));
+    EXPECT(ShouldSuppressSearchHotkeyAtCursor(d3dOnly, true));
+    EXPECT(ShouldSuppressSearchHotkeyAtCursor(d3dOnly, false));
+    EXPECT(!ShouldTrackCursorMonitorForSearchHotkey(d3dOnly, 2U, false));
+
+    // Clipped cursor (3D camera pointer lock) keeps Search suppressed; unclipped
+    // game window allows Search once the cursor moves to another monitor.
+    EXPECT(ShouldSuppressSearchHotkeyAtCursor(windowedMinecraft, true));
+    EXPECT(ShouldSuppressSearchHotkeyAtCursor(windowedMinecraft, false));
+    windowedMinecraft.cursorClippedToWindow = false;
+    EXPECT(ShouldSuppressSearchHotkeyAtCursor(windowedMinecraft, true));
+    EXPECT(!ShouldSuppressSearchHotkeyAtCursor(windowedMinecraft, false));
+
+    // Normal maximized desktop app never suppresses or needs monitor tracking.
+    EXPECT(!ShouldSuppressSearchHotkeyAtCursor(normalMaximized, true));
+    EXPECT(!ShouldSuppressSearchHotkeyAtCursor(normalMaximized, false));
+    EXPECT(!ShouldTrackCursorMonitorForSearchHotkey(normalMaximized, 2U, true));
+}
+
+void TestCursorMonitorCrossingTracker() {
+    using active_dock_policy::DidCursorCrossMonitor;
+
+    const HMONITOR monA = reinterpret_cast<HMONITOR>(1);
+    const HMONITOR monB = reinterpret_cast<HMONITOR>(2);
+    const std::pair<HMONITOR, RECT> monitors[2] = {
+        {monA, {0, 0, 2560, 1440}},
+        {monB, {2560, 180, 4480, 1260}},
+    };
+
+    HMONITOR lastMon = monA;
+    RECT lastRect = monitors[0].second;
+
+    // Motion inside Monitor A never triggers a sync.
+    EXPECT(!DidCursorCrossMonitor({100, 100}, monitors, lastMon, lastRect));
+    EXPECT(!DidCursorCrossMonitor({2559, 1439}, monitors, lastMon, lastRect));
+    EXPECT(lastMon == monA);
+
+    // Clamped coordinates outside Monitor A's edge still nearest Monitor A: no spam.
+    EXPECT(!DidCursorCrossMonitor({-2, 500}, monitors, lastMon, lastRect));
+    EXPECT(lastMon == monA);
+
+    // Crossing onto Monitor B triggers exactly once and updates tracked state.
+    EXPECT(DidCursorCrossMonitor({2560, 500}, monitors, lastMon, lastRect));
+    EXPECT(lastMon == monB);
+    EXPECT(lastRect.left == 2560 && lastRect.right == 4480);
+
+    // Subsequent motion on Monitor B does not re-trigger.
+    EXPECT(!DidCursorCrossMonitor({3200, 600}, monitors, lastMon, lastRect));
+    EXPECT(lastMon == monB);
+
+    // Crossing back to Monitor A triggers once and updates back to Monitor A.
+    EXPECT(DidCursorCrossMonitor({2500, 600}, monitors, lastMon, lastRect));
+    EXPECT(lastMon == monA);
+    EXPECT(lastRect.left == 0 && lastRect.right == 2560);
+
+    // After display-change invalidation (nullptr), the next move re-syncs once.
+    lastMon = nullptr;
+    lastRect = {};
+    EXPECT(DidCursorCrossMonitor({3000, 600}, monitors, lastMon, lastRect));
+    EXPECT(lastMon == monB);
+    EXPECT(!DidCursorCrossMonitor({3100, 600}, monitors, lastMon, lastRect));
+
+    // Empty monitor cache fails safely without triggering.
+    const std::span<const std::pair<HMONITOR, RECT>> emptyMonitors{};
+    EXPECT(!DidCursorCrossMonitor({100, 100}, emptyMonitors, lastMon, lastRect));
 }
 
 void TestStartMenuFallbackPolicy() {
@@ -288,6 +375,7 @@ int main() {
     TestMonitorHotZoneAndHookGate();
     TestExactSlidingHoverShadowBlur();
     TestGameAndFullscreenSuppression();
+    TestCursorMonitorCrossingTracker();
     TestStartMenuFallbackPolicy();
     TestHoverLabelSelfDirtSuppression();
     TestBackdropCadenceBackoff();

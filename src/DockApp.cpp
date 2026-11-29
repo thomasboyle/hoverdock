@@ -106,7 +106,6 @@ std::vector<uint8_t> BoxDownsamplePremultiplied(const std::vector<uint8_t>& sour
 
 namespace dock_detail {
 
-constexpr double kDragSnapDurationSeconds = 0.050;
 constexpr double kDragThresholdLogicalPixels = 20.0;
 constexpr double kMinDragPressSeconds = 0.100;
 constexpr double kMaxPointerStallSeconds = 0.220;
@@ -2413,6 +2412,11 @@ DockApp::~DockApp() {
         CloseHandle(m_glintWaitable);
         m_glintWaitable = nullptr;
     }
+    if (m_dragAnimWaitable != nullptr) {
+        CancelWaitableTimer(m_dragAnimWaitable);
+        CloseHandle(m_dragAnimWaitable);
+        m_dragAnimWaitable = nullptr;
+    }
     if (s_instance == this) {
         s_instance = nullptr;
     }
@@ -2561,11 +2565,12 @@ int DockApp::Run() {
         const bool slideAnimating = m_visibility == VisibilityState::Showing ||
             m_visibility == VisibilityState::Hiding;
         HANDLE frameWaitable = slideAnimating ? m_renderer.FrameLatencyWaitableObject() : nullptr;
-        HANDLE waits[3]{};
+        HANDLE waits[4]{};
         DWORD waitCount = 0;
         DWORD frameSlot = static_cast<DWORD>(-1);
         DWORD backdropSlot = static_cast<DWORD>(-1);
         DWORD glintSlot = static_cast<DWORD>(-1);
+        DWORD dragAnimSlot = static_cast<DWORD>(-1);
         if (frameWaitable != nullptr) {
             frameSlot = waitCount;
             waits[waitCount++] = frameWaitable;
@@ -2578,12 +2583,16 @@ int DockApp::Run() {
             glintSlot = waitCount;
             waits[waitCount++] = m_glintWaitable;
         }
-        const DWORD timeout = (slideAnimating || m_dragSnapAnimating) ? 16 : INFINITE;
+        if (m_dragAnimWaitableArmed && m_dragAnimWaitable != nullptr) {
+            dragAnimSlot = waitCount;
+            waits[waitCount++] = m_dragAnimWaitable;
+        }
+        const DWORD timeout = slideAnimating ? 16 : INFINITE;
         // WH_MOUSE_LL is delivered by a sent message, which sets QS_SENDMESSAGE.
         // That bit is in QS_ALLINPUT but not QS_INPUT, so an idle wait missed the
         // hook until LowLevelHooksTimeout and the system cursor stalled. The dock
         // stayed smooth because its 16 ms glint timer still woke this thread.
-        const DWORD wakeMask = (slideAnimating || m_dragSnapAnimating)
+        const DWORD wakeMask = slideAnimating
             ? QS_ALLINPUT
             : (QS_SENDMESSAGE | QS_INPUT | QS_POSTMESSAGE | QS_TIMER | QS_PAINT);
         const DWORD wait = MsgWaitForMultipleObjectsEx(waitCount,
@@ -2601,13 +2610,6 @@ int DockApp::Run() {
                 lastSlideTickAt = QpcSeconds();
                 AdvanceAnimation();
             }
-            if (frameDue && m_dragSnapAnimating) {
-                AdvanceDragSnapBack();
-            }
-        } else if (m_dragSnapAnimating && wait != WAIT_FAILED) {
-            // The 8 ms backdrop timer wakes this wait before the 16 ms snap
-            // timeout, so the ghost would otherwise stay at the drop point.
-            AdvanceDragSnapBack();
         }
         if (objectSignaled && backdropSlot != static_cast<DWORD>(-1) &&
             wait == WAIT_OBJECT_0 + backdropSlot) {
@@ -2616,6 +2618,10 @@ int DockApp::Run() {
         if (objectSignaled && glintSlot != static_cast<DWORD>(-1) &&
             wait == WAIT_OBJECT_0 + glintSlot) {
             TickGlint();
+        }
+        if (objectSignaled && dragAnimSlot != static_cast<DWORD>(-1) &&
+            wait == WAIT_OBJECT_0 + dragAnimSlot) {
+            TickDragAnimation();
         }
 
         if (wait == WAIT_OBJECT_0 + waitCount || wait == WAIT_FAILED || objectSignaled ||
@@ -3077,6 +3083,9 @@ LRESULT CALLBACK DockApp::MouseHook(int code, WPARAM wParam, LPARAM lParam) {
     if (code == HC_ACTION && s_instance != nullptr && s_instance->m_window != nullptr) {
         s_instance->m_mouseHookEventCount.fetch_add(1, std::memory_order_relaxed);
         const auto* mouse = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+        if (wParam == WM_MOUSEMOVE) {
+            s_instance->NoteCursorMonitorForSearchHotkey(mouse->pt);
+        }
         if (wParam == WM_MOUSEMOVE && !s_instance->IsDragActive() &&
             s_instance->NeedsHookPointerPost(mouse->pt)) {
             static POINT s_lastPostedCursor{std::numeric_limits<LONG>::min(),
@@ -3389,6 +3398,7 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
         m_renderer.ResetAfterWake();
         RebuildLayout(true);
         HideTaskbar();
+        SyncSearchHotkeyForFullscreen();
         ScheduleWakeLayoutSettle();
         return 0;
 
@@ -3567,7 +3577,7 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
         m_deferredClickPending = false;
         const POINT point{static_cast<LONG>(static_cast<SHORT>(LOWORD(lParam))),
             static_cast<LONG>(static_cast<SHORT>(HIWORD(lParam)))};
-        if (m_dragSnapAnimating) {
+        if (m_dragAnim.IsSettling()) {
             return 0;
         }
         const int branch = static_cast<int>(wParam);
@@ -3587,7 +3597,7 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
         if (GetCapture() == m_inputWindow) {
             ReleaseCapture();
         }
-        if (!m_dragSnapAnimating) {
+        if (!m_dragAnim.IsSettling() && !m_dropPresentPending) {
             ClearPressState();
         }
         if (branch != 1) {
@@ -3790,22 +3800,27 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
         }
         return 0;
 
-    case kSearchHotkeyMessage:
+    case kSearchHotkeyMessage: {
+        POINT cursor{};
+        const bool haveCursor = GetCursorPos(&cursor) != FALSE;
         // A press racing a switch into fullscreen still never opens Search
-        // over a fullscreen app.
-        if (!IsSearchOpen() && IsForegroundAppFullscreen()) {
+        // over a fullscreen app on the cursor's monitor.
+        if (!IsSearchOpen() &&
+            (haveCursor ? IsForegroundAppFullscreenAt(cursor) : IsForegroundAppFullscreen())) {
             SyncSearchHotkeyForFullscreen();
             return 0;
         }
         // Open on the monitor under the cursor, like the dock's edge-show:
         // the dock moves there and Search sits above it at that monitor's DPI.
-        if (!IsSearchOpen()) {
-            POINT cursor{};
-            if (GetCursorPos(&cursor) != FALSE) {
-                static_cast<void>(AdoptMonitorForCursor(cursor));
-            }
+        if (!IsSearchOpen() && haveCursor) {
+            static_cast<void>(AdoptMonitorForCursor(cursor));
         }
         ToggleSearch();
+        return 0;
+    }
+
+    case kSearchHotkeySyncMessage:
+        SyncSearchHotkeyForFullscreen();
         return 0;
 
     case kSearchMftAccessMessage:
@@ -3911,6 +3926,8 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
             HandleStartMenuRetryTimer();
         } else if (wParam == kGlintTimerId) {
             TickGlint();
+        } else if (wParam == kDragAnimTimerId) {
+            TickDragAnimation();
         } else if (wParam == kChromeInkTimerId) {
             TickChromeInk();
         } else if (wParam == kBackdropTimerId) {
@@ -4078,6 +4095,9 @@ LRESULT DockApp::HandleInputMessage(HWND window, UINT message, WPARAM wParam, LP
     }
 
     case WM_LBUTTONDOWN: {
+        if (m_dragAnim.IsSettling()) {
+            return 0;
+        }
         m_deferredClickPending = false;
         const POINT point = ScreenPointFromClient(window, lParam);
         ClearPressState();
@@ -4115,7 +4135,7 @@ LRESULT DockApp::HandleInputMessage(HWND window, UINT message, WPARAM wParam, LP
 
     case WM_MOUSEMOVE: {
         POINT point = CoalescePostedClientMoves(window, ScreenPointFromClient(window, lParam));
-        if (m_dragSnapAnimating) {
+        if (m_dragAnim.IsSettling()) {
             return 0;
         }
         if (HasPostedMessage(window, WM_LBUTTONUP)) {
@@ -4163,7 +4183,7 @@ LRESULT DockApp::HandleInputMessage(HWND window, UINT message, WPARAM wParam, LP
         POINT point{};
         GetCursorPos(&point);
         LogInputMouse(message, point, IconAtScreenPoint(point));
-        if (m_dragSnapAnimating) {
+        if (m_dragAnim.IsSettling()) {
             return 0;
         }
         // Input-critical work only: the actions below (app Focus/launch via
@@ -4179,7 +4199,9 @@ LRESULT DockApp::HandleInputMessage(HWND window, UINT message, WPARAM wParam, LP
     }
 
     case WM_CAPTURECHANGED:
-        if (!IsDragActive() && !m_deferredClickPending) {
+        if (m_draggedIcon >= 0 && m_dragAnim.IsDragging() && !m_deferredClickPending) {
+            CancelDragWithSnapBack(m_lastCursor);
+        } else if (!IsDragActive() && !m_deferredClickPending) {
             ClearPressState();
             if (QpcSeconds() >= m_suppressBackdropUntil) {
                 QueueRenderFrame();
@@ -4521,6 +4543,14 @@ void DockApp::RebuildLayout(bool reloadIcons) {
 
     CacheLayoutSlotBounds();
     UpdatePillScreenBounds();
+    if (m_dragAnim.IsDragging() && m_draggedIcon >= 0) {
+        if (!m_dragAnim.SyncLayout(BuildDragLayoutMetrics(), m_draggedIcon)) {
+            ClearPressState();
+        }
+    } else if (m_dragAnim.IsDotFadingIn()) {
+        m_dragAnim.CancelDotFadeIn();
+        StopDragAnimTimer();
+    }
     m_chromeInkBackdropSerial = ~0ULL;
 
     const bool sizeChanged = previousWidth != m_dockWidth || previousHeight != m_dockHeight;
@@ -4830,6 +4860,7 @@ void DockApp::OnSystemWake(bool sessionJustUnlocked) {
     ReinstallMouseHook();
     SyncCursorWatchInterval();
     HideTaskbar();
+    SyncSearchHotkeyForFullscreen();
     ScheduleWakeLayoutSettle();
     ScheduleResumeZOrderReassert();
     if (!wake_policy::ShouldSuspendBackgroundWork(m_sessionLocked, m_displayOff)) {
@@ -11029,6 +11060,8 @@ void DockApp::RefreshDisplayTopologyCache() noexcept {
     }
     m_cachedHostDpi = dpi;
     m_fgBorderlessValid = false;
+    m_searchHotkeyLastMonitor = nullptr;
+    m_searchHotkeyLastMonitorRect = {};
     UpdatePillScreenBounds();
 }
 
@@ -11391,14 +11424,26 @@ bool DockApp::RenderFrame(bool allowBlockingGpuWait) {
         return false;
     }
 
+    const bool hideDraggedSlot = m_dragAnim.IsDragOrSettling() && m_dragGhostBitmap != nullptr &&
+        m_draggedIcon >= 0;
     for (size_t index = 0; index < m_iconRenderData.size(); ++index) {
         DockIconRenderData& icon = m_iconRenderData[index];
-        icon.hovered = m_draggedIcon < 0 && static_cast<int>(index) == m_hoveredIcon;
-        icon.dragged = static_cast<int>(index) == m_draggedIcon;
+        const int idx = static_cast<int>(index);
+        icon.hovered = !IsDragActive() && idx == m_hoveredIcon;
+        icon.dragged = idx == m_draggedIcon;
         // Reuse the pressed 50% darken path for Trash OLE drag-over feedback.
-        icon.pressed = m_draggedIcon < 0 &&
-            (static_cast<int>(index) == m_pressedIcon ||
-                (m_trashDragOver && static_cast<int>(index) == m_trashIndex));
+        icon.pressed = !IsDragActive() &&
+            (idx == m_pressedIcon ||
+                (m_trashDragOver && idx == m_trashIndex));
+        if (hideDraggedSlot && idx == m_draggedIcon) {
+            icon.offsetX = -32000.0F;
+            icon.offsetY = -32000.0F;
+            icon.runningDotAlpha = 0.0F;
+        } else {
+            icon.offsetX = m_dragAnim.IconOffsetX(idx);
+            icon.offsetY = 0.0F;
+            icon.runningDotAlpha = m_dragAnim.RunningDotAlphaFor(idx);
+        }
     }
 
     DockRenderState state;
@@ -11450,29 +11495,37 @@ bool DockApp::RenderFrame(bool allowBlockingGpuWait) {
         state.glintY = m_glintY;
         state.glintStrength = m_glintStrength;
     }
+    state.pillHalfWidthInsetPx = m_dragAnim.PillHalfWidthInsetPx();
     state.showDevBounds = m_config.ShowDevBounds();
     UpdateChromeInkTarget();
     state.chromeDarkInk = m_chromeInk;
-    // Glint easing frames are cosmetic: drop one rather than wait on the GPU
-    // (the settle frame in TickGlint is allowed to wait).
-    state.skipIfGpuBusy = m_dropPresentPending || (IsDragActive() && !m_dragSnapAnimating) ||
+    // Glint and drag-reorder animation frames are cosmetic: drop one rather
+    // than wait on the GPU (the settle frame in TickGlint is allowed to wait).
+    const bool dragOrDotAnim = IsDragActive() || m_dragAnim.IsDotFadingIn();
+    state.skipIfGpuBusy = m_dropPresentPending || dragOrDotAnim ||
         (m_glintTimerRunning && !IsAnimating());
-    state.allowBlockingGpuWait = allowBlockingGpuWait && !IsAnimating() && !IsDragActive() &&
-        !m_dragSnapAnimating && !m_dropPresentPending;
+    state.allowBlockingGpuWait = allowBlockingGpuWait && !IsAnimating() && !dragOrDotAnim &&
+        !m_dropPresentPending;
     if (m_dockBadges.empty()) {
         state.icons = m_iconRenderData;
     } else {
         // Badges draw after every icon so neighbours never cover them; bounds
-        // follow the live icon rect (drag previews move icons between layouts).
+        // and sub-pixel offsets follow the live icon animation.
         m_frameIcons.assign(m_iconRenderData.begin(), m_iconRenderData.end());
         for (const DockBadge& badge : m_dockBadges) {
             if (!badge.ready || badge.iconIndex >= m_iconRenderData.size()) {
                 continue;
             }
+            if (hideDraggedSlot && static_cast<int>(badge.iconIndex) == m_draggedIcon) {
+                continue;
+            }
+            const DockIconRenderData& parent = m_iconRenderData[badge.iconIndex];
             DockIconRenderData data;
             data.kind = DockIconKind::Badge;
             data.textureIndex = badge.textureIndex;
-            data.bounds = BadgeBounds(m_iconRenderData[badge.iconIndex].bounds, badge.width, badge.height);
+            data.bounds = BadgeBounds(parent.bounds, badge.width, badge.height);
+            data.offsetX = parent.offsetX;
+            data.offsetY = parent.offsetY;
             m_frameIcons.push_back(data);
         }
         state.icons = m_frameIcons;
@@ -13007,22 +13060,7 @@ void DockApp::UpdateDragGhostContent() {
 
     m_dragGhostSize.cx = static_cast<LONG>(extent);
     m_dragGhostSize.cy = static_cast<LONG>(extent);
-}
-
-void DockApp::SnapDragGhostToInsertionSlot() {
-    if (m_draggedIcon < 0 || m_dragInsertion < 0 || m_layoutSlotBounds.empty()) {
-        return;
-    }
-
-    int slot = m_dragInsertion;
-    if (slot > m_draggedIcon) {
-        --slot;
-    }
-    slot = std::clamp(slot, 0, static_cast<int>(m_layoutSlotBounds.size()) - 1);
-    const RECT& bounds = m_layoutSlotBounds[static_cast<size_t>(slot)];
-    const POINT topLeft =
-        ScreenFromDockClient({bounds.left, bounds.top}, m_windowX, m_currentY);
-    UpdateDragGhostPosition({topLeft.x + m_dragGrabOffset.x, topLeft.y + m_dragGrabOffset.y});
+    m_dragGhostStateValid = false;
 }
 
 void DockApp::FinishDropPresent(bool presented) {
@@ -13038,10 +13076,20 @@ void DockApp::FinishDropPresent(bool presented) {
     QueueRenderFrame();
 }
 
-void DockApp::UpdateDragGhostPosition(POINT screenCursor) {
-    ProfileScope scope("UpdateDragGhostPosition");
+void DockApp::UpdateDragGhostVisual(float screenLeft, float screenTop, float opacity) {
+    ProfileScope scope("UpdateDragGhostVisual");
     if (m_dragGhostWindow == nullptr || m_dragGhostBitmap == nullptr ||
         m_dragGhostSize.cx <= 0 || m_dragGhostSize.cy <= 0) {
+        return;
+    }
+
+    const POINT destination{std::lround(screenLeft), std::lround(screenTop)};
+    const BYTE alpha = static_cast<BYTE>(
+        std::clamp(std::lround(std::clamp(opacity, 0.0F, 1.0F) * 255.0F), 0L, 255L));
+    if (m_dragGhostStateValid &&
+        destination.x == m_dragGhostLastPos.x &&
+        destination.y == m_dragGhostLastPos.y &&
+        alpha == m_dragGhostLastAlpha) {
         return;
     }
 
@@ -13063,14 +13111,17 @@ void DockApp::UpdateDragGhostPosition(POINT screenCursor) {
     }
     m_dragGhostPreviousBitmap = previousBitmap;
 
-    POINT destination{screenCursor.x - m_dragGrabOffset.x, screenCursor.y - m_dragGrabOffset.y};
     POINT source{0L, 0L};
-    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    BLENDFUNCTION blend{AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA};
     const BOOL updated = UpdateLayeredWindow(m_dragGhostWindow, nullptr, &destination,
         &m_dragGhostSize, m_dragGhostMemoryDc, &source, 0, &blend, ULW_ALPHA);
     if (updated == FALSE) {
         Log(L"Could not update the drag ghost window.");
+        return;
     }
+    m_dragGhostLastPos = destination;
+    m_dragGhostLastAlpha = alpha;
+    m_dragGhostStateValid = true;
 }
 
 void DockApp::BringDragGhostToFront() {
@@ -13093,6 +13144,7 @@ void DockApp::BringDragGhostToFront() {
 }
 
 void DockApp::HideDragGhost() noexcept {
+    m_dragGhostStateValid = false;
     if (m_dragGhostWindow != nullptr) {
         ShowWindow(m_dragGhostWindow, SW_HIDE);
     }
@@ -13121,45 +13173,93 @@ void DockApp::DestroyDragGhostWindow() {
     }
 }
 
-void DockApp::ApplyDragPreviewLayout() {
-    if (m_draggedIcon < 0 || m_layoutSlotBounds.size() != m_iconRenderData.size()) {
+void DockApp::ArmDragAnimTimer() noexcept {
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+    if (m_dragAnimWaitable == nullptr) {
+        m_dragAnimWaitable = CreateWaitableTimerExW(nullptr, nullptr,
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    }
+    if (m_dragAnimWaitable != nullptr) {
+        LARGE_INTEGER due{};
+        due.QuadPart = -GlintFrameInterval100ns();
+        if (SetWaitableTimer(m_dragAnimWaitable, &due, 0, nullptr, nullptr, FALSE) != FALSE) {
+            m_dragAnimWaitableArmed = true;
+            return;
+        }
+    }
+    m_dragAnimWaitableArmed = false;
+    if (m_window != nullptr) {
+        SetTimer(m_window, kDragAnimTimerId, BackdropFrameIntervalMs(), nullptr);
+    }
+}
+
+void DockApp::StartDragAnimTimer() noexcept {
+    if (m_dragAnimTimerRunning) {
         return;
     }
+    m_dragAnimLastTickAt = QpcSeconds();
+    m_dragAnimTimerRunning = true;
+    ArmDragAnimTimer();
+}
 
+void DockApp::StopDragAnimTimer() noexcept {
+    if (m_dragAnimWaitable != nullptr) {
+        CancelWaitableTimer(m_dragAnimWaitable);
+    }
+    m_dragAnimWaitableArmed = false;
+    m_dragAnimTimerRunning = false;
+    if (m_window != nullptr) {
+        KillTimer(m_window, kDragAnimTimerId);
+    }
+}
+
+dockreorder::LayoutMetrics DockApp::BuildDragLayoutMetrics() const {
+    dockreorder::LayoutMetrics layout;
+    layout.totalIcons = static_cast<int>(m_layoutSlotBounds.size());
+    layout.firstReorderSlot = 2;  // Start and Search stay fixed at the left.
     const int appCount = AppSlotCount();
-    const int iconCount = m_dividerIndex >= 0 ? m_dividerIndex : appCount;
-    const LONG iconWidth = m_layoutSlotBounds[static_cast<size_t>(m_draggedIcon)].right -
-        m_layoutSlotBounds[static_cast<size_t>(m_draggedIcon)].left;
-    const LONG iconHeight = m_layoutSlotBounds[static_cast<size_t>(m_draggedIcon)].bottom -
-        m_layoutSlotBounds[static_cast<size_t>(m_draggedIcon)].top;
-    const RECT offscreen = {-32000L, -32000L, -32000L + iconWidth, -32000L + iconHeight};
-    m_iconRenderData[static_cast<size_t>(m_draggedIcon)].bounds = offscreen;
+    const int pinnedEnd = m_dividerIndex >= 0 ? m_dividerIndex : appCount;
+    layout.reorderEnd = std::clamp(pinnedEnd, layout.firstReorderSlot, layout.totalIcons);
 
-    const bool overDock = IsCursorOverDock(m_lastCursor) && m_dragInsertion >= 0;
-    if (!overDock) {
-        for (int displayIndex = 0; displayIndex < iconCount; ++displayIndex) {
-            if (displayIndex == m_draggedIcon) {
-                continue;
-            }
-            m_iconRenderData[static_cast<size_t>(displayIndex)].bounds =
-                m_layoutSlotBounds[static_cast<size_t>(displayIndex)];
+    const UINT dpi = HostDpi();
+    const float layoutScale = (static_cast<float>(dpi) / 96.0F) * m_dockScale;
+    const LONG iconSizePx = std::lround(56.0F * layoutScale);
+    const LONG gapPx = std::lround(0.321F * static_cast<float>(iconSizePx));
+    layout.iconSize = static_cast<float>(std::max(1L, iconSizePx));
+    layout.pitch = static_cast<float>(std::max(1L, iconSizePx + gapPx));
+
+    if (layout.reorderEnd - layout.firstReorderSlot >= 2) {
+        const float measuredPitch = static_cast<float>(
+            m_layoutSlotBounds[static_cast<size_t>(layout.firstReorderSlot + 1)].left -
+            m_layoutSlotBounds[static_cast<size_t>(layout.firstReorderSlot)].left);
+        if (measuredPitch > 1.0F) {
+            layout.pitch = measuredPitch;
         }
-        return;
+    }
+    if (layout.firstReorderSlot < layout.totalIcons) {
+        const RECT& sample = m_layoutSlotBounds[static_cast<size_t>(layout.firstReorderSlot)];
+        const float measuredSize = static_cast<float>(sample.right - sample.left);
+        if (measuredSize > 1.0F) {
+            layout.iconSize = measuredSize;
+        }
+        layout.originTopClient = static_cast<float>(sample.top);
     }
 
-    const int insertion = std::clamp(m_dragInsertion, 2, iconCount);
-    int slot = 0;
-    for (int displayIndex = 0; displayIndex < iconCount; ++displayIndex) {
-        if (displayIndex == m_draggedIcon) {
-            continue;
-        }
-        if (displayIndex == insertion) {
-            ++slot;
-        }
-        m_iconRenderData[static_cast<size_t>(displayIndex)].bounds =
-            m_layoutSlotBounds[static_cast<size_t>(slot)];
-        ++slot;
+    layout.dockWindowX = static_cast<float>(m_windowX);
+    layout.dockWindowY = static_cast<float>(m_currentY);
+    layout.pillScreenBounds = {
+        static_cast<float>(m_pillScreenBounds.left),
+        static_cast<float>(m_pillScreenBounds.top),
+        static_cast<float>(m_pillScreenBounds.right),
+        static_cast<float>(m_pillScreenBounds.bottom),
+    };
+    layout.slotLefts.reserve(m_layoutSlotBounds.size());
+    for (const RECT& slot : m_layoutSlotBounds) {
+        layout.slotLefts.push_back(static_cast<float>(slot.left));
     }
+    return layout;
 }
 
 void DockApp::BeginDrag(POINT screenCursor) {
@@ -13178,6 +13278,8 @@ void DockApp::BeginDrag(POINT screenCursor) {
         return;
     }
 
+    m_dragAnim.CancelDotFadeIn();
+    StopDragAnimTimer();
     CacheLayoutSlotBounds();
     m_draggedIcon = m_pressedIcon;
     m_draggedTarget = m_pressedTarget;
@@ -13185,7 +13287,6 @@ void DockApp::BeginDrag(POINT screenCursor) {
         m_draggedTarget = m_displayApps[static_cast<size_t>(m_draggedIcon)].app.target;
     }
     m_dragOriginBounds = m_iconRenderData[static_cast<size_t>(m_draggedIcon)].bounds;
-    m_dragInsertion = InsertionIndexForDrag(screenCursor);
 
     // Same origin as hit-testing (m_windowX/m_currentY); keep press pixel under the cursor.
     const POINT iconTopLeft =
@@ -13197,132 +13298,128 @@ void DockApp::BeginDrag(POINT screenCursor) {
     m_dragGrabOffset.x = std::clamp(m_dragGrabOffset.x, 0L, iconFace - 1L);
     m_dragGrabOffset.y = std::clamp(m_dragGrabOffset.y, 0L, iconFace - 1L);
 
+    if (!m_dragAnim.Begin(BuildDragLayoutMetrics(), m_draggedIcon,
+            static_cast<float>(m_dragGrabOffset.x), static_cast<float>(m_dragGrabOffset.y),
+            static_cast<float>(screenCursor.x), static_cast<float>(screenCursor.y))) {
+        ClearPressState();
+        return;
+    }
+    m_dragInsertion = m_dragAnim.InsertionIndex();
+
     HideHoverLabel();
     EnsureDragGhostWindow();
     UpdateDragGhostContent();
-    UpdateDragGhostPosition(screenCursor);
+    UpdateDragGhostVisual(m_dragAnim.GhostScreenLeft(), m_dragAnim.GhostScreenTop(),
+        m_dragAnim.GhostOpacity());
     BringDragGhostToFront();
-    if (m_dragGhostBitmap != nullptr) {
-        ApplyDragPreviewLayout();
+    if (m_dragAnim.HasUnsettledSprings()) {
+        StartDragAnimTimer();
     }
-    m_lastDragPresentAt = QpcSeconds();
-    RenderFrame();
+    RenderFrame(false);
 }
 
 void DockApp::UpdateDrag(POINT screenCursor) {
     ProfileScope scope("UpdateDrag");
-    if (m_draggedIcon < 0) {
+    if (m_draggedIcon < 0 || !m_dragAnim.IsDragging()) {
         return;
     }
 
     m_lastCursor = screenCursor;
-    if (IsCursorOverDock(screenCursor)) {
-        m_dragInsertion = InsertionIndexForDrag(screenCursor);
-    } else {
-        m_dragInsertion = -1;
+    const bool needsTick = m_dragAnim.UpdatePointer(
+        static_cast<float>(screenCursor.x), static_cast<float>(screenCursor.y));
+    m_dragInsertion = m_dragAnim.InsertionIndex();
+    UpdateDragGhostVisual(m_dragAnim.GhostScreenLeft(), m_dragAnim.GhostScreenTop(),
+        m_dragAnim.GhostOpacity());
+    if (needsTick) {
+        StartDragAnimTimer();
     }
-    UpdateDragGhostPosition(screenCursor);
-    if (m_dragGhostBitmap != nullptr) {
-        ApplyDragPreviewLayout();
-    }
-
-    const double now = QpcSeconds();
-    if (now - m_lastDragPresentAt < 0.016) {
-        return;
-    }
-    m_lastDragPresentAt = now;
-    RenderFrame();
 }
 
 void DockApp::CancelDragWithSnapBack(POINT releaseCursor) {
-    if (m_draggedIcon < 0) {
+    if (m_draggedIcon < 0 || !m_dragAnim.IsDragging()) {
         return;
     }
 
-    const POINT originTopLeft =
-        ScreenFromDockClient({m_dragOriginBounds.left, m_dragOriginBounds.top}, m_windowX,
-            m_currentY);
-
-    m_dragSnapFrom = {releaseCursor.x - m_dragGrabOffset.x, releaseCursor.y - m_dragGrabOffset.y};
-    m_dragSnapTo = originTopLeft;
-    m_dragSnapStartedAt = QpcSeconds();
-    m_dragSnapAnimating = true;
+    m_lastCursor = releaseCursor;
+    m_dragAnim.Cancel();
     m_dragInsertion = -1;
     m_suppressBackdropUntil = QpcSeconds() + 0.35;
-    if (m_dragGhostBitmap != nullptr) {
-        ApplyDragPreviewLayout();
-    }
-    RenderFrame();
+    StartDragAnimTimer();
+    TickDragAnimation();
 }
 
-void DockApp::AdvanceDragSnapBack() {
-    if (!m_dragSnapAnimating) {
+void DockApp::TickDragAnimation() {
+    ProfileScope scope("TickDragAnimation");
+    if (m_visibility != VisibilityState::Visible ||
+        m_dragAnim.CurrentPhase() == dockreorder::Phase::Idle) {
+        StopDragAnimTimer();
         return;
     }
 
-    const double elapsed = QpcSeconds() - m_dragSnapStartedAt;
-    const double linear = std::clamp(elapsed / kDragSnapDurationSeconds, 0.0, 1.0);
-    const double eased = linear * linear * (3.0 - 2.0 * linear);
-    const POINT current{
-        std::lround(static_cast<double>(m_dragSnapFrom.x) +
-            static_cast<double>(m_dragSnapTo.x - m_dragSnapFrom.x) * eased),
-        std::lround(static_cast<double>(m_dragSnapFrom.y) +
-            static_cast<double>(m_dragSnapTo.y - m_dragSnapFrom.y) * eased),
-    };
-    UpdateDragGhostPosition({current.x + m_dragGrabOffset.x, current.y + m_dragGrabOffset.y});
+    const double now = QpcSeconds();
+    const float dt = static_cast<float>(std::clamp(now - m_dragAnimLastTickAt, 0.0, 0.05));
+    m_dragAnimLastTickAt = now;
+    const dockreorder::StepResult step = m_dragAnim.Step(dt);
 
-    if (linear < 1.0) {
+    if (m_dragAnim.IsDragOrSettling()) {
+        UpdateDragGhostVisual(m_dragAnim.GhostScreenLeft(), m_dragAnim.GhostScreenTop(),
+            m_dragAnim.GhostOpacity());
+        RenderFrame(false);
+        if (step.needsMoreFrames) {
+            ArmDragAnimTimer();
+        } else {
+            StopDragAnimTimer();
+        }
         return;
     }
 
-    HideDragGhost();
-    m_dragSnapAnimating = false;
-    ClearPressState();
-    for (size_t index = 0; index < m_iconRenderData.size() && index < m_layoutSlotBounds.size();
-        ++index) {
-        m_iconRenderData[index].bounds = m_layoutSlotBounds[index];
+    if (step.commitReady || step.cancelReady) {
+        StopDragAnimTimer();
+        const int landedSlot = step.landedSlot;
+        if (step.commitReady && landedSlot >= 0) {
+            m_dragInsertion = landedSlot > m_draggedIcon ? (landedSlot + 1) : landedSlot;
+            CompleteDrag();
+        }
+        // Keep the drag ghost pinned over the destination slot until the
+        // swapchain frame presenting the landed icon succeeds (zero flicker).
+        ClearPressState(false);
+        if (landedSlot >= 0 && static_cast<size_t>(landedSlot) < m_iconRenderData.size() &&
+            m_iconRenderData[static_cast<size_t>(landedSlot)].running) {
+            m_dragAnim.BeginDotFadeIn(landedSlot);
+            StartDragAnimTimer();
+        }
+        m_dropPresentPending = true;
+        m_suppressBackdropUntil = QpcSeconds() + 0.35;
+        FinishDropPresent(RenderFrame(false));
+        return;
     }
-    RenderFrame();
+
+    // Running-dot fade-in after landing.
+    if (step.needsMoreFrames) {
+        FinishDropPresent(RenderFrame(false));
+        ArmDragAnimTimer();
+    } else {
+        StopDragAnimTimer();
+        const bool presented = RenderFrame(false);
+        FinishDropPresent(presented);
+        if (!presented) {
+            QueueRenderFrame(false);
+        }
+    }
 }
 
 void DockApp::FinishDrag(POINT screenCursor) {
     ProfileScope scope("FinishDrag");
-    if (m_draggedIcon < 0) {
+    if (m_draggedIcon < 0 || !m_dragAnim.IsDragging()) {
         return;
     }
 
     m_lastCursor = screenCursor;
-    if (IsCursorOverDock(screenCursor)) {
-        m_dragInsertion = InsertionIndexForDrag(screenCursor);
-    } else {
-        m_dragInsertion = -1;
-    }
-
-    if (!IsCursorOverDock(screenCursor) || m_dragInsertion < 0) {
-        CancelDragWithSnapBack(screenCursor);
-        return;
-    }
-
-    const int draggedPin = m_displayApps[static_cast<size_t>(m_draggedIcon)].persistentPinIndex;
-    const int maxInsertion = m_dividerIndex >= 0 ? m_dividerIndex : static_cast<int>(m_displayApps.size());
-    const int insertion = std::clamp(m_dragInsertion, 0, maxInsertion);
-    int target = 0;
-    for (int index = 0; index < insertion; ++index) {
-        if (m_displayApps[static_cast<size_t>(index)].persistentPinIndex >= 0) {
-            ++target;
-        }
-    }
-    if (target == draggedPin || target == draggedPin + 1) {
-        CancelDragWithSnapBack(screenCursor);
-        return;
-    }
-
-    SnapDragGhostToInsertionSlot();
-    CompleteDrag();
-    ClearPressState();
-    m_dropPresentPending = true;
+    m_dragAnim.Release(static_cast<float>(screenCursor.x), static_cast<float>(screenCursor.y));
+    m_dragInsertion = m_dragAnim.InsertionIndex();
     m_suppressBackdropUntil = QpcSeconds() + 0.35;
-    FinishDropPresent(RenderFrame(false));
+    StartDragAnimTimer();
+    TickDragAnimation();
 }
 
 void DockApp::CompleteDrag() {
@@ -13383,8 +13480,10 @@ void DockApp::CompleteDrag() {
     m_lastWindowRefresh = QpcSeconds();
 }
 
-void DockApp::ClearPressState() noexcept {
-    const bool restoreSlots = m_draggedIcon >= 0 || m_dragSnapAnimating;
+void DockApp::ClearPressState(bool hideGhost) noexcept {
+    const bool wasDrag = m_draggedIcon >= 0 || m_dragAnim.IsDragOrSettling();
+    StopDragAnimTimer();
+    m_dragAnim.Reset();
     m_pressedIcon = -1;
     m_draggedIcon = -1;
     m_dragInsertion = -1;
@@ -13396,12 +13495,14 @@ void DockApp::ClearPressState() noexcept {
     m_draggedTarget.clear();
     m_scalingDivider = false;
     m_hoveredDivider = -1;
-    if (restoreSlots) {
-        HideDragGhost();
-        m_dragSnapAnimating = false;
-        for (size_t index = 0; index < m_iconRenderData.size() && index < m_layoutSlotBounds.size();
-            ++index) {
-            m_iconRenderData[index].bounds = m_layoutSlotBounds[index];
+    if (wasDrag) {
+        if (hideGhost) {
+            HideDragGhost();
+        }
+        for (DockIconRenderData& icon : m_iconRenderData) {
+            icon.offsetX = 0.0F;
+            icon.offsetY = 0.0F;
+            icon.runningDotAlpha = 1.0F;
         }
     }
 }
@@ -13513,6 +13614,14 @@ void DockApp::ApplyPinUnpinLayoutChange() {
 
 void DockApp::RemapInteractionAfterLayoutChange(const std::wstring& pressedTarget,
     const std::wstring& draggedTarget) {
+    if (m_dragAnim.IsSettling()) {
+        ClearPressState();
+        return;
+    }
+    if (m_dragAnim.IsDotFadingIn()) {
+        m_dragAnim.CancelDotFadeIn();
+        StopDragAnimTimer();
+    }
     const auto indexOfTarget = [this](const std::wstring& target) -> int {
         if (target.empty()) {
             return -1;
@@ -14769,6 +14878,7 @@ void DockApp::PumpCursorWatch() {
     if (GetCursorPos(&cursor) == FALSE) {
         return;
     }
+    NoteCursorMonitorForSearchHotkey(cursor);
     const double now = QpcSeconds();
     // Large dt between samples (including the 250 ms calm watch cadence) can
     // mean the UI thread hitched or the cursor was stationary; suppress drag so
@@ -15238,14 +15348,58 @@ bool DockApp::IsForegroundBorderlessFullscreen(HMONITOR* monitor) const noexcept
     return result;
 }
 
-bool DockApp::IsForegroundAppFullscreen() const noexcept {
+HMONITOR DockApp::MonitorAtPoint(POINT cursor, RECT* boundsOut) const noexcept {
+    const size_t monIdx =
+        active_dock_policy::FindNearestMonitorIndex(cursor, m_cachedMonitors);
+    if (monIdx != static_cast<size_t>(-1) && monIdx < m_cachedMonitors.size()) {
+        if (boundsOut != nullptr) {
+            *boundsOut = m_cachedMonitors[monIdx].second;
+        }
+        return m_cachedMonitors[monIdx].first;
+    }
+    const HMONITOR mon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    if (boundsOut != nullptr) {
+        MONITORINFO mi{sizeof(mi)};
+        if (mon != nullptr && GetMonitorInfoW(mon, &mi) != FALSE) {
+            *boundsOut = mi.rcMonitor;
+        } else {
+            *boundsOut = {};
+        }
+    }
+    return mon;
+}
+
+bool DockApp::IsForegroundAppFullscreen(HMONITOR* monitor,
+    active_dock_policy::ForegroundWindowSnapshot* snapshotOut) const noexcept {
     wchar_t cls[64]{};
     int clsLen = 0;
     const HWND appFg = ForegroundAppWindow(GetForegroundWindow(), cls, std::size(cls), clsLen);
     const std::wstring_view clsView =
         clsLen > 0 ? std::wstring_view(cls, static_cast<size_t>(clsLen)) : std::wstring_view{};
-    return active_dock_policy::ShouldSuppressSearchHotkeyForForeground(
-        CaptureForegroundSnapshot(appFg, clsView, true, nullptr));
+    HMONITOR resolvedMonitor = nullptr;
+    const active_dock_policy::ForegroundWindowSnapshot snapshot =
+        CaptureForegroundSnapshot(appFg, clsView, true, &resolvedMonitor);
+    const bool result = active_dock_policy::ShouldSuppressSearchHotkeyForForeground(snapshot);
+    if (monitor != nullptr) {
+        *monitor = result ? resolvedMonitor : nullptr;
+    }
+    if (snapshotOut != nullptr) {
+        *snapshotOut = snapshot;
+    }
+    return result;
+}
+
+bool DockApp::IsForegroundAppFullscreenAt(POINT cursor) const noexcept {
+    HMONITOR fgMonitor = nullptr;
+    active_dock_policy::ForegroundWindowSnapshot snapshot{};
+    if (!IsForegroundAppFullscreen(&fgMonitor, &snapshot)) {
+        return false;
+    }
+    const HMONITOR cursorMon = MonitorAtPoint(cursor);
+    const bool cursorOnForegroundMonitor =
+        fgMonitor == nullptr || cursorMon == nullptr || cursorMon == fgMonitor;
+    return active_dock_policy::ShouldSuppressSearchHotkeyAtCursor(
+        snapshot, cursorOnForegroundMonitor);
 }
 
 bool DockApp::IsForegroundBorderlessFullscreenAt(POINT cursor) const noexcept {
@@ -15253,17 +15407,62 @@ bool DockApp::IsForegroundBorderlessFullscreenAt(POINT cursor) const noexcept {
     if (!IsForegroundBorderlessFullscreen(&monitor)) {
         return false;
     }
-    const size_t monIdx =
-        active_dock_policy::FindNearestMonitorIndex(cursor, m_cachedMonitors);
-    const HMONITOR cursorMon = (monIdx != static_cast<size_t>(-1) && monIdx < m_cachedMonitors.size())
-        ? m_cachedMonitors[monIdx].first
-        : MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-    return cursorMon == monitor;
+    return MonitorAtPoint(cursor) == monitor;
 }
 
 void DockApp::SyncSearchHotkeyForFullscreen() noexcept {
-    if (m_searchHotkey.Running()) {
-        m_searchHotkey.SetSuspended(IsForegroundAppFullscreen());
+    if (!m_searchHotkey.Running()) {
+        m_searchHotkeyTrackMonitor = false;
+        m_searchHotkeyLastMonitor = nullptr;
+        m_searchHotkeyLastMonitorRect = {};
+        return;
+    }
+    if (IsSearchOpen()) {
+        m_searchHotkeyTrackMonitor = false;
+        m_searchHotkeyLastMonitor = nullptr;
+        m_searchHotkeyLastMonitorRect = {};
+        m_searchHotkey.SetSuspended(false);
+        return;
+    }
+    HMONITOR fgMonitor = nullptr;
+    active_dock_policy::ForegroundWindowSnapshot snapshot{};
+    if (!IsForegroundAppFullscreen(&fgMonitor, &snapshot)) {
+        m_searchHotkeyTrackMonitor = false;
+        m_searchHotkeyLastMonitor = nullptr;
+        m_searchHotkeyLastMonitorRect = {};
+        m_searchHotkey.SetSuspended(false);
+        return;
+    }
+    POINT cursor{};
+    const bool haveCursor = GetCursorPos(&cursor) != FALSE;
+    RECT cursorMonRect{};
+    const HMONITOR cursorMon = haveCursor ? MonitorAtPoint(cursor, &cursorMonRect) : nullptr;
+    const bool cursorOnForegroundMonitor =
+        !haveCursor || fgMonitor == nullptr || cursorMon == nullptr || cursorMon == fgMonitor;
+    const bool suppress = active_dock_policy::ShouldSuppressSearchHotkeyAtCursor(
+        snapshot, cursorOnForegroundMonitor);
+
+    if (active_dock_policy::ShouldTrackCursorMonitorForSearchHotkey(
+            snapshot, m_cachedMonitors.size(), fgMonitor != nullptr)) {
+        m_searchHotkeyTrackMonitor = true;
+        m_searchHotkeyLastMonitor = cursorMon;
+        m_searchHotkeyLastMonitorRect = cursorMonRect;
+    } else {
+        m_searchHotkeyTrackMonitor = false;
+        m_searchHotkeyLastMonitor = nullptr;
+        m_searchHotkeyLastMonitorRect = {};
+    }
+    m_searchHotkey.SetSuspended(suppress);
+}
+
+void DockApp::NoteCursorMonitorForSearchHotkey(POINT cursor) noexcept {
+    if (!m_searchHotkeyTrackMonitor) {
+        return;
+    }
+    if (active_dock_policy::DidCursorCrossMonitor(
+            cursor, m_cachedMonitors, m_searchHotkeyLastMonitor, m_searchHotkeyLastMonitorRect) &&
+        m_window != nullptr) {
+        PostMessageW(m_window, kSearchHotkeySyncMessage, 0, 0);
     }
 }
 
@@ -15311,33 +15510,6 @@ int DockApp::DividerAtScreenPoint(POINT cursor) const noexcept {
     return -1;
 }
 
-int DockApp::InsertionIndexForDrag(POINT cursor) const noexcept {
-    if (!IsCursorOverDock(cursor) || m_layoutSlotBounds.size() != m_iconRenderData.size() ||
-        m_draggedIcon < 0) {
-        return -1;
-    }
-    POINT clientCursor = ClientFromDockOrigin(cursor, m_windowX, m_currentY);
-    constexpr int kFixedIconCount = 2;
-    const int appCount = AppSlotCount();
-    const int iconCount = m_dividerIndex >= 0 ? m_dividerIndex : appCount;
-    int slot = 0;
-    for (int displayIndex = 0; displayIndex < iconCount; ++displayIndex) {
-        if (displayIndex == m_draggedIcon) {
-            continue;
-        }
-        if (slot >= static_cast<int>(m_layoutSlotBounds.size())) {
-            break;
-        }
-        const RECT& bounds = m_layoutSlotBounds[static_cast<size_t>(slot)];
-        const LONG center = bounds.left + (bounds.right - bounds.left) / 2;
-        if (displayIndex >= kFixedIconCount && clientCursor.x < center) {
-            return displayIndex;
-        }
-        ++slot;
-    }
-    return iconCount;
-}
-
 bool DockApp::IsCursorOverDock(POINT cursor) const noexcept {
     return active_dock_policy::PointInRect(cursor, m_pillScreenBounds);
 }
@@ -15368,7 +15540,7 @@ bool DockApp::NeedsHookPointerPost(POINT cursor) const noexcept {
 }
 
 bool DockApp::IsDragActive() const noexcept {
-    return m_draggedIcon >= 0 || m_dragSnapAnimating || m_scalingDivider;
+    return m_draggedIcon >= 0 || m_dragAnim.IsDragOrSettling() || m_scalingDivider;
 }
 
 bool DockApp::HasCrossedDragThreshold(POINT cursor) const noexcept {
@@ -15391,7 +15563,7 @@ bool DockApp::IsPersistentDisplayIcon(int icon) const noexcept {
 
 bool DockApp::IsAnimating() const noexcept {
     return m_visibility == VisibilityState::Showing || m_visibility == VisibilityState::Hiding ||
-        m_dragSnapAnimating;
+        m_dragAnim.IsSettling();
 }
 
 double DockApp::SecondsSinceAnimationStarted() const noexcept {

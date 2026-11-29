@@ -244,6 +244,45 @@ struct ForegroundWindowSnapshot {
         (fg.noChrome && fg.qunsBusy && fg.fillsHalfMonitor)));
 }
 
+[[nodiscard]] constexpr bool ShouldSuppressSearchHotkeyAtCursor(
+    const ForegroundWindowSnapshot& fg, bool cursorOnForegroundMonitor) noexcept {
+    if (!ShouldSuppressSearchHotkeyForForeground(fg)) {
+        return false;
+    }
+    if (!fg.hasForeground) {
+        return fg.d3dFullscreen;
+    }
+    return cursorOnForegroundMonitor || fg.cursorClippedToWindow;
+}
+
+[[nodiscard]] constexpr bool ShouldTrackCursorMonitorForSearchHotkey(
+    const ForegroundWindowSnapshot& fg, size_t monitorCount,
+    bool hasForegroundMonitor) noexcept {
+    return monitorCount > 1U && hasForegroundMonitor && fg.hasForeground &&
+        ShouldSuppressSearchHotkeyForForeground(fg);
+}
+
+[[nodiscard]] inline bool DidCursorCrossMonitor(POINT cursor,
+    std::span<const std::pair<HMONITOR, RECT>> monitors,
+    HMONITOR& lastMonitor, RECT& lastMonitorRect) noexcept {
+    if (lastMonitor != nullptr && PointInRect(cursor, lastMonitorRect)) {
+        return false;
+    }
+    const size_t monIdx = FindNearestMonitorIndex(cursor, monitors);
+    if (monIdx == static_cast<size_t>(-1) || monIdx >= monitors.size()) {
+        return false;
+    }
+    const HMONITOR monitor = monitors[monIdx].first;
+    const RECT& bounds = monitors[monIdx].second;
+    if (monitor == lastMonitor) {
+        lastMonitorRect = bounds;
+        return false;
+    }
+    lastMonitor = monitor;
+    lastMonitorRect = bounds;
+    return true;
+}
+
 inline void BoxBlurTruncated2Pass(float* data, int width, int height, int radius) {
     if (data == nullptr || width <= 0 || height <= 0 || radius <= 0) {
         return;

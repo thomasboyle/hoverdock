@@ -8,7 +8,7 @@ cbuffer FrameData : register(b0)
 {
     float4 scene0; // output width, output height, glass alpha, dock scale
     float4 scene1; // fx bitmask | icon count, DPI scale, dev bounds, backdrop valid
-    float4 scene2; // pointer glint x, y (output px), strength 0..1, unused
+    float4 scene2; // pointer glint x, y (output px), strength 0..1, dock: pill half-width inset px (>= 0) / panels: label milk
     float4 scene3; // dock: x = chrome ink darkness 0 (white) .. 1 (black), z = 1 for macOS 26 Liquid Glass, w = 1 when blurTemp2 holds the precomputed final vertical blur; panels: y = corner radius px (0 = default)
 };
 
@@ -104,9 +104,11 @@ float SdSquircleRectN(float2 p, float2 halfSize, float r, float n, out float2 nr
 void Dock27Shape(float2 pixel, float2 outputSize, float dpi,
     out float2 halfSize, out float iconS, out float cornerRadius, out float distance, out float2 nrm)
 {
-    halfSize = max(outputSize * 0.5 - Dock27MarginPx(dpi), float2(1.0, 1.0));
+    const float marginPx = Dock27MarginPx(dpi);
+    const float insetX = max(scene2.w, 0.0);
+    halfSize = max(outputSize * 0.5 - float2(marginPx + insetX, marginPx), float2(1.0, 1.0));
     iconS = 2.0 * halfSize.y / kDock27HeightS;
-    cornerRadius = max(min(kDock27CornerS * iconS, halfSize.y), 1.0);
+    cornerRadius = max(min(kDock27CornerS * iconS, min(halfSize.x, halfSize.y)), 1.0);
     distance = SdSquircleRectN(pixel - outputSize * 0.5, halfSize, cornerRadius, kDock27CornerN, nrm);
 }
 
@@ -1751,7 +1753,8 @@ float4 IconPS(VertexOutput input) : SV_Target
         alpha = shaded * iconBrightness;
     }
 
-    if (icon.iconMeta.x > 0.5 && contentHeightRatio < 0.98 && input.uv.y > contentHeightRatio) {
+    const float dotVisibility = saturate(icon.iconMeta.x);
+    if (dotVisibility > 0.001 && contentHeightRatio < 0.98 && input.uv.y > contentHeightRatio) {
         // macOS 27 running dot: diameter 0.091 S, centre 0.21 S below the
         // icon body (S = icon width), opaque near-black, 1 px AA.
         const float iconS = icon.iconRect.z;
@@ -1760,7 +1763,7 @@ float4 IconPS(VertexOutput input) : SV_Target
         dotOffset.x = (input.uv.x - 0.5) * icon.iconRect.z;
         dotOffset.y = input.uv.y * icon.iconRect.w - (iconS + 0.21 * iconS);
         const float dist = length(dotOffset);
-        const float dotAlpha = saturate(dotRadiusPx + 0.5 - dist);
+        const float dotAlpha = saturate(dotRadiusPx + 0.5 - dist) * dotVisibility;
         // macOS running indicator: small black circle on dark, light, and photo bars.
         const float3 runningDot = float3(0.0, 0.0, 0.0);
         color = color * (1.0 - dotAlpha) + runningDot * dotAlpha;

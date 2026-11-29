@@ -767,6 +767,7 @@ bool DockApp::OpenSearch() {
 
     m_searchAnim.BeginReveal(m_searchMode != SearchMode::Ai && Trimmed(m_searchText).empty());
     m_searchAnimLastTickAt = QpcSeconds();
+    SyncSearchHotkeyForFullscreen();
 
     PaintSearch();
     const ULONGLONG painted = GetTickCount64();
@@ -834,6 +835,7 @@ void DockApp::FinishSearchHide() noexcept {
         ShowWindow(m_searchWindow, SW_HIDE);
     }
     m_searchAnim.ForceHidden();
+    SyncSearchHotkeyForFullscreen();
     const bool hideDock = m_searchHideDockAfterClose;
     m_searchHideDockAfterClose = false;
     m_searchRows.clear();

@@ -2641,7 +2641,7 @@ bool Renderer::Render(const DockRenderState& state) {
     frame.mappedConstants->scene2[0] = state.glintX;
     frame.mappedConstants->scene2[1] = state.glintY;
     frame.mappedConstants->scene2[2] = state.glintStrength;
-    frame.mappedConstants->scene2[3] = 0.0F;
+    frame.mappedConstants->scene2[3] = std::max(0.0F, state.pillHalfWidthInsetPx);
     frame.mappedConstants->scene3[0] = std::clamp(state.chromeDarkInk, 0.0F, 1.0F);
     frame.mappedConstants->scene3[1] = 0.0F;
     frame.mappedConstants->scene3[2] = state.macosLiquidGlass ? 1.0F : 0.0F;
@@ -2727,6 +2727,7 @@ bool Renderer::Render(const DockRenderState& state) {
     if (frostPass) {
         const BlurCacheKey blurKey{m_backdropGpuSerial, state.width, state.height,
             state.macosLiquidGlass ? 0u : (state.fxFlags & ~(0x3Fu << 8)),
+            state.macosLiquidGlass ? 0 : static_cast<int>(std::lround(std::max(0.0F, state.pillHalfWidthInsetPx) * 4.0F)),
             state.macosLiquidGlass};
         const bool cachedReady = precomputedFinalV
             ? m_blurTemp2IsShaderResource
@@ -2776,11 +2777,11 @@ bool Renderer::Render(const DockRenderState& state) {
     for (UINT index = 0; index < iconCount; ++index) {
         const DockIconRenderData& icon = state.icons[index];
         IconInstanceConstants& instance = frame.mappedIcons[index];
-        instance.iconRect[0] = static_cast<float>(icon.bounds.left);
-        instance.iconRect[1] = static_cast<float>(icon.bounds.top);
+        instance.iconRect[0] = static_cast<float>(icon.bounds.left) + icon.offsetX;
+        instance.iconRect[1] = static_cast<float>(icon.bounds.top) + icon.offsetY;
         instance.iconRect[2] = static_cast<float>(icon.bounds.right - icon.bounds.left);
         instance.iconRect[3] = static_cast<float>(icon.bounds.bottom - icon.bounds.top);
-        instance.iconMeta[0] = icon.running ? 1.0F : 0.0F;
+        instance.iconMeta[0] = icon.running ? std::clamp(icon.runningDotAlpha, 0.0F, 1.0F) : 0.0F;
         float mode = 0.0F;
         switch (icon.kind) {
         case DockIconKind::Divider:

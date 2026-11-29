@@ -35,6 +35,9 @@ enum class DockIconKind : uint8_t {
 
 struct DockIconRenderData {
     RECT bounds{};
+    float offsetX = 0.0F;
+    float offsetY = 0.0F;
+    float runningDotAlpha = 1.0F;
     bool running = false;
     bool dragged = false;
     bool hovered = false;
@@ -56,10 +59,14 @@ struct DockRenderState {
     // (Previously wall-clock seconds; the shader never consumed it.)
     float dockScale = 1.0F;
     // Pointer-reactive rim glint: dock-client px position and 0..1 strength
-    // (scene2). Strength 0 disables it.
+    // (scene2.xyz). Strength 0 disables it.
     float glintX = 0.0F;
     float glintY = 0.0F;
     float glintStrength = 0.0F;
+    // Horizontal pill half-width inset (device px, >= 0) during macOS-style
+    // drag-out collapse: shrinks Dock27Shape symmetrically without resizing
+    // the swap chain (written to scene2.w).
+    float pillHalfWidthInsetPx = 0.0F;
     bool showDevBounds = false;
     // Adaptive chrome ink, macOS menu bar style: 0 = white ink (dark backdrop),
     // 1 = black ink (light backdrop); in between while crossfading.
@@ -193,6 +200,7 @@ private:
         UINT width = 0;
         UINT height = 0;
         UINT fxMask = ~0u;
+        int pillInsetQuarterPx = 0;
         bool macosLiquidGlass = false;
         bool operator==(const BlurCacheKey&) const noexcept = default;
     };

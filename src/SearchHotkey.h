@@ -20,8 +20,9 @@ public:
     // chord is already registered by another app.
     bool Start(HWND target, UINT message);
     void Stop() noexcept;
-    // Releases Ctrl+Space while suspended (a fullscreen app is focused) so the
-    // app receives the chord itself; re-registers it when resumed.
+    // Releases Ctrl+Space while suspended (a fullscreen app is focused on the
+    // cursor's monitor) so the app receives the chord itself; re-registers it
+    // when resumed.
     void SetSuspended(bool suspended) noexcept;
     [[nodiscard]] bool Running() const noexcept { return m_thread.joinable(); }
 
