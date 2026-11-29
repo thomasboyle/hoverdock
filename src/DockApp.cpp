@@ -7488,6 +7488,7 @@ LRESULT CALLBACK DockApp::DockSettingsProcedure(HWND window, UINT message, WPARA
             app->m_dsDragKind = SettingsHitKind::None;
             std::vector<uint8_t>().swap(app->m_settingsBaseBits);
             std::vector<uint8_t>().swap(app->m_settingsPresentBits);
+            std::vector<uint8_t>().swap(app->m_settingsContentScratch);
             app->m_settingsPresentSize = {};
             app->InvalidateSettingsGlass();
             app->ReleaseLayerPresentDib(app->m_settingsLayerDib);
@@ -7664,9 +7665,11 @@ bool DockApp::SettingsScreenOrigin(POINT& origin) const noexcept {
     // Fallback when Quick Settings is closed: center above the dock.
     const LONG width = m_settingsSize.cx;
     const LONG height = m_settingsSize.cy;
+    const LONG shadowMargin = DockShadowMarginPx(scale);
+    const LONG popupMargin = std::max(1L, std::lround(DOCK_SHADOW_MARGIN_PT * scale));
     const LONG dockCenter = m_windowX + static_cast<LONG>(m_dockWidth) / 2L;
     LONG x = dockCenter - width / 2L;
-    LONG y = m_currentY - gap - height;
+    LONG y = m_currentY + shadowMargin - gap - height + popupMargin;
     const LONG minX = m_hostBounds.left + margin;
     const LONG maxX = m_hostBounds.right - width - margin;
     if (maxX >= minX) {
@@ -7681,6 +7684,7 @@ bool DockApp::SettingsScreenOrigin(POINT& origin) const noexcept {
 
 void DockApp::InvalidateSettingsGlass() noexcept {
     std::vector<uint8_t>().swap(m_settingsGlass);
+    m_settingsGlassCcHash = 0;
     m_settingsGlassSize = {};
     m_settingsGlassOrigin = {};
     m_settingsGlassFrost = -1.0F;
@@ -7719,37 +7723,50 @@ void DockApp::ApplySettingsHoverHighlight(uint8_t* pixels, int width, int height
     if (pixels == nullptr || width <= 0 || height <= 0) {
         return;
     }
+    const bool macosCc = m_config.MacosControlCentreGlass();
+    const uint8_t inkR = macosCc ? DOCK_CHROME_INK_R : DOCK_INK_R;
+    const uint8_t inkG = macosCc ? DOCK_CHROME_INK_G : DOCK_INK_G;
+    const uint8_t inkB = macosCc ? DOCK_CHROME_INK_B : DOCK_INK_B;
     switch (hit.kind) {
     case SettingsHitKind::Close: {
-        // Squircle behind the X, centered on the glyph rather than the wide hit.
-        const UINT dpi = HostDpi();
-        const float scale = static_cast<float>(dpi == 0 ? 96U : dpi) / 96.0F;
-        const float closeExtent = static_cast<float>(std::max(22L, std::lround(24.0F * scale)));
-        const float cx = static_cast<float>(hit.bounds.right) - closeExtent * 0.5F - 4.0F;
-        const float cy = 0.5F * static_cast<float>(hit.bounds.top + hit.bounds.bottom);
-        const LONG side = std::max(8L, std::lround(closeExtent * 1.24F));
-        const LONG left = std::lround(cx) - side / 2L;
-        const LONG top = std::lround(cy) - side / 2L;
-        const RECT bubble{left, top, left + side, top + side};
-        FillSquirclePremul(pixels, width, height, bubble, static_cast<float>(side) * 0.5F, 0.55F);
+        if (macosCc) {
+            const float h = static_cast<float>(hit.bounds.bottom - hit.bounds.top);
+            const float radius = (std::max)(1.0F, 0.5F * h - 1.0F);
+            const float cx = 0.5F * static_cast<float>(hit.bounds.left + hit.bounds.right);
+            const float cy = 0.5F * static_cast<float>(hit.bounds.top + hit.bounds.bottom);
+            FillPillColorPremul(pixels, width, height, cx, cx, cy, radius, 0.12F, inkB, inkG, inkR);
+        } else {
+            // Squircle behind the X, centered on the glyph rather than the wide hit.
+            const UINT dpi = HostDpi();
+            const float scale = static_cast<float>(dpi == 0 ? 96U : dpi) / 96.0F;
+            const float closeExtent = static_cast<float>(std::max(22L, std::lround(24.0F * scale)));
+            const float cx = static_cast<float>(hit.bounds.right) - closeExtent * 0.5F - 4.0F;
+            const float cy = 0.5F * static_cast<float>(hit.bounds.top + hit.bounds.bottom);
+            const LONG side = std::max(8L, std::lround(closeExtent * 1.24F));
+            const LONG left = std::lround(cx) - side / 2L;
+            const LONG top = std::lround(cy) - side / 2L;
+            const RECT bubble{left, top, left + side, top + side};
+            FillSquircleColorPremul(pixels, width, height, bubble, static_cast<float>(side) * 0.5F,
+                0.55F, inkB, inkG, inkR);
+        }
         break;
     }
     case SettingsHitKind::CheckNow: {
-        // Capsule modules: dark wash in the exact pill (round caps), inset
-        // 1px. A squircle of the same radius bulged past the rounded ends.
+        // Capsule modules: wash in the exact pill (round caps), inset 1px.
+        // A squircle of the same radius bulged past the rounded ends.
         const float h = static_cast<float>(hit.bounds.bottom - hit.bounds.top);
         const float radius = (std::max)(1.0F, 0.5F * h - 1.0F);
         FillPillColorPremul(pixels, width, height, static_cast<float>(hit.bounds.left) + 0.5F * h,
-            static_cast<float>(hit.bounds.right) - 0.5F * h, 0.5F * static_cast<float>(hit.bounds.top + hit.bounds.bottom),
-            radius, 0.10F, 36, 34, 33);
+            static_cast<float>(hit.bounds.right) - 0.5F * h,
+            0.5F * static_cast<float>(hit.bounds.top + hit.bounds.bottom),
+            radius, 0.10F, inkB, inkG, inkR);
         break;
     }
     case SettingsHitKind::QsColorReset:
     case SettingsHitKind::RevealSpeedOverride: {
-        SetFlyoutChromeInk(33, 34, 36);
         const float scale = static_cast<float>(HostDpi() == 0 ? 96U : HostDpi()) / 96.0F;
-        FillSquirclePremul(pixels, width, height, hit.bounds, ContentSquircleRadius(hit.bounds, scale),
-            0.09F);
+        FillSquircleColorPremul(pixels, width, height, hit.bounds,
+            ContentSquircleRadius(hit.bounds, scale), macosCc ? 0.12F : 0.09F, inkB, inkG, inkR);
         break;
     }
     case SettingsHitKind::Startup:
@@ -7767,14 +7784,14 @@ void DockApp::ApplySettingsHoverHighlight(uint8_t* pixels, int width, int height
     case SettingsHitKind::AiApiKey:
     case SettingsHitKind::AiModel: {
         // Rows sit inside a group module: wash an inset chip so module corners stay clean.
-        SetFlyoutChromeInk(33, 34, 36);
         const float scale = static_cast<float>(HostDpi() == 0 ? 96U : HostDpi()) / 96.0F;
         const LONG insetX = std::lround(6.0F * scale);
         const LONG insetY = std::lround(3.0F * scale);
         const RECT chip{hit.bounds.left + insetX, hit.bounds.top + insetY, hit.bounds.right - insetX,
             hit.bounds.bottom - insetY};
         const float h = static_cast<float>(chip.bottom - chip.top);
-        FillSquirclePremul(pixels, width, height, chip, std::min(h * 0.5F, 16.0F * scale), 0.09F);
+        FillSquircleColorPremul(pixels, width, height, chip, std::min(h * 0.5F, 16.0F * scale),
+            macosCc ? 0.10F : 0.09F, inkB, inkG, inkR);
         break;
     }
     case SettingsHitKind::Frost:
@@ -7866,7 +7883,7 @@ void DockApp::PaintSettingsHoverFast() {
     // only shrinks the UpdateLayeredWindowIndirect composition region.
     if (!PresentLayeredBits(m_settingsWindow, origin, m_settingsPresentSize.cx,
             m_settingsPresentSize.cy, m_settingsPresentBits.data(), m_settingsPresentBits.size(),
-            m_settingsLayerDib, haveDirty ? &dirty : nullptr)) {
+            m_settingsLayerDib, haveDirty ? &dirty : nullptr, true)) {
         return;
     }
     if (!IsWindowVisible(m_settingsWindow)) {
@@ -7928,7 +7945,7 @@ UINT DockApp::PackPopupGlassFxFlags(bool dockFace, bool popupShadow, bool allowC
         ((popupShadow && !m_qsCcShapes.empty()) || (dockFace && !popupShadow && !m_dsCcDescs.empty()))) {
         // Quick Settings / Dock Settings: macOS 26 Control Centre material (own blur/lens stack).
         glassFx |= DOCK_FX_CC;
-        if (popupShadow && m_config.MacosControlCentreGlass()) {
+        if (m_config.MacosControlCentreGlass()) {
             glassFx |= DOCK_FX_CC_LIQUID;
         }
         frostByte = 0;
@@ -7960,6 +7977,38 @@ bool DockApp::ApplyLivePopupGlass(std::vector<uint8_t>& glassBits, SIZE size,
     cachedGlass.swap(glassBits);
     presentBits = baseBits;
     presentSize = size;
+    return true;
+}
+
+bool DockApp::ApplySettingsLiveGlass(std::vector<uint8_t>& glassBits)
+{
+    const int width = SaturatedInt(m_settingsSize.cx);
+    const int height = SaturatedInt(m_settingsSize.cy);
+    const size_t bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4U;
+    if (width <= 0 || height <= 0 || glassBits.size() != bytes || m_settingsGlass.size() != bytes) {
+        return false;
+    }
+    if (std::memcmp(glassBits.data(), m_settingsGlass.data(), bytes) == 0) {
+        return false;
+    }
+    const UINT dpi = HostDpi();
+    const float scale = static_cast<float>(dpi == 0 ? 96U : dpi) / 96.0F;
+    const LONG shadowMargin = std::max(1L, std::lround(DOCK_SHADOW_MARGIN_PT * scale));
+    const int contentWidth = width - static_cast<int>(shadowMargin * 2L);
+    const int contentHeight = height - static_cast<int>(shadowMargin * 2L);
+    if (contentWidth <= 0 || contentHeight <= 0 ||
+        m_settingsContentScratch.size() !=
+            static_cast<size_t>(contentWidth) * static_cast<size_t>(contentHeight) * 4U) {
+        return ApplyLivePopupGlass(glassBits, m_settingsSize, m_settingsGlass, m_settingsBaseBits,
+            m_settingsPresentBits, m_settingsPresentSize);
+    }
+    m_settingsGlass.swap(glassBits);
+    m_settingsBaseBits = m_settingsGlass;
+    CompositePremul(m_settingsBaseBits.data(), width, height,
+        static_cast<int>(shadowMargin), static_cast<int>(shadowMargin),
+        m_settingsContentScratch.data(), contentWidth, contentHeight);
+    m_settingsPresentBits = m_settingsBaseBits;
+    m_settingsPresentSize = m_settingsSize;
     return true;
 }
 
@@ -8025,8 +8074,7 @@ bool DockApp::TickLivePopupGlass()
                 glass.size() == m_settingsGlass.size() &&
                 m_settingsGlassSize.cx == m_settingsSize.cx &&
                 m_settingsGlassSize.cy == m_settingsSize.cy) {
-                if (ApplyLivePopupGlass(glass, m_settingsSize, m_settingsGlass, m_settingsBaseBits,
-                        m_settingsPresentBits, m_settingsPresentSize)) {
+                if (ApplySettingsLiveGlass(glass)) {
                     m_settingsLayerDib.contentValid = false;
                     m_settingsHoverDirtyValid = false;
                     PaintSettingsHoverFast();
@@ -8423,11 +8471,12 @@ void DockApp::HandleSettingsClick(const SettingsHit& hit, UINT message) {
     case SettingsHitKind::MacosControlCentreGlass: {
         m_config.SetMacosControlCentreGlass(!m_config.MacosControlCentreGlass());
         ScheduleConfigSave();
+        InvalidateSettingsGlass();
         InvalidateOverflowGlass();
-        QueueSettingsPaint();
         if (IsOverflowOpen()) {
             PaintOverflowPopup();
         }
+        PaintSettingsPopup();
         break;
     }
     case SettingsHitKind::RimLight: {
@@ -8606,6 +8655,7 @@ void DockApp::CloseDockSettings() noexcept {
     }
     std::vector<uint8_t>().swap(m_settingsBaseBits);
     std::vector<uint8_t>().swap(m_settingsPresentBits);
+    std::vector<uint8_t>().swap(m_settingsContentScratch);
     std::vector<uint8_t>().swap(m_settingsGlass);
     ReleaseLayerPresentDib(m_settingsLayerDib);
     m_settingsPresentSize = {};
@@ -8621,6 +8671,7 @@ void DockApp::DestroyDockSettings() noexcept {
     m_settingsHits.clear();
     std::vector<uint8_t>().swap(m_settingsBaseBits);
     std::vector<uint8_t>().swap(m_settingsPresentBits);
+    std::vector<uint8_t>().swap(m_settingsContentScratch);
     m_settingsPresentSize = {};
     m_settingsHoverPaintOnly = false;
     InvalidateSettingsGlass();
@@ -8634,6 +8685,8 @@ void DockApp::PaintSettingsPopup() {
     const UINT dpi = HostDpi();
     const float scale = static_cast<float>(dpi == 0 ? 96U : dpi) / 96.0F;
     auto P = [&](float pt) { return static_cast<LONG>(std::lround(pt * scale)); };
+    const bool macosCc = m_config.MacosControlCentreGlass();
+    const LONG shadowMargin = std::max(1L, std::lround(DOCK_SHADOW_MARGIN_PT * scale));
     // macOS 26 Control Centre grid: 291pt of content between 20pt margins, 13pt
     // gutters between modules, every module a separate glass shape.
     const LONG padding = P(20.0F);
@@ -8722,7 +8775,11 @@ void DockApp::PaintSettingsPopup() {
     };
     const LONG aiCount = static_cast<LONG>(sizeof(aiRows) / sizeof(aiRows[0]));
 
-    LONG contentY = padding + headerHeight + P(10.0F);
+    const RECT headerTitleRect{padding, padding, padding + moduleWidth - headerHeight - gutter,
+        padding + headerHeight};
+    const RECT closeBtnRect{padding + moduleWidth - headerHeight, padding, padding + moduleWidth,
+        padding + headerHeight};
+    LONG contentY = padding + headerHeight + (macosCc ? gutter : P(10.0F));
     const RECT generalRect{padding, contentY, padding + moduleWidth,
         contentY + rowHeight * (generalCount - 1L) + revealRowHeight};
     contentY = generalRect.bottom + gutter;
@@ -8735,31 +8792,47 @@ void DockApp::PaintSettingsPopup() {
     contentY = colorRect.bottom + gutter;
     const RECT checkRect{padding, contentY, padding + moduleWidth, contentY + buttonHeight};
     const LONG statusTop = checkRect.bottom + gutter;
-    contentY = statusTop + subHeight * 2L + 6L + padding;  // version, update status
-    m_settingsSize.cx = panelWidth;
-    m_settingsSize.cy = contentY;
+    const LONG statusCardHeight = subHeight * 2L + P(14.0F);
+    const RECT statusRect{padding, statusTop, padding + moduleWidth, statusTop + statusCardHeight};
+    const LONG contentHeight = macosCc ? (statusRect.bottom + padding)
+                                       : (statusTop + subHeight * 2L + 6L + padding);
+    m_settingsSize.cx = panelWidth + shadowMargin * 2L;
+    m_settingsSize.cy = contentHeight + shadowMargin * 2L;
 
-    // Glass shapes for the CC bake: shape 0 is the panel (inset so the 1px dark
-    // ring stays inside the window), then one shape per module.
+    // Glass shapes for the CC bake (window px, matching Quick Settings):
+    // legacy mode wraps modules in outer panel shape 0; macOS Control Centre
+    // liquid glass floats every module over the feathered blurred backdrop.
+    uint64_t ccHash = (1469598103934665603ULL ^ (macosCc ? 1ULL : 0ULL)) * 1099511628211ULL;
     {
-        const LONG ringInset = std::max(2L, P(2.0F));
         m_dsCcDescs.clear();
         auto addShape = [&](const RECT& bounds, float shapeRadius) {
             Renderer::CcShapeDesc desc;
-            desc.cx = 0.5F * static_cast<float>(bounds.left + bounds.right);
-            desc.cy = 0.5F * static_cast<float>(bounds.top + bounds.bottom);
+            desc.cx = 0.5F * static_cast<float>(bounds.left + bounds.right) +
+                static_cast<float>(shadowMargin);
+            desc.cy = 0.5F * static_cast<float>(bounds.top + bounds.bottom) +
+                static_cast<float>(shadowMargin);
             desc.hw = 0.5F * static_cast<float>(bounds.right - bounds.left);
             desc.hh = 0.5F * static_cast<float>(bounds.bottom - bounds.top);
             desc.radius = shapeRadius;
+            for (const float value : {desc.cx, desc.cy, desc.hw, desc.hh, desc.radius}) {
+                ccHash = (ccHash ^ static_cast<uint64_t>(std::lround(value * 4.0F))) * 1099511628211ULL;
+            }
             m_dsCcDescs.push_back(desc);
         };
-        addShape(RECT{ringInset, ringInset, panelWidth - ringInset, contentY - ringInset},
-            34.0F * scale);
+        if (macosCc) {
+            addShape(headerTitleRect, static_cast<float>(headerHeight) * 0.5F);
+            addShape(closeBtnRect, static_cast<float>(headerHeight) * 0.5F);
+        } else {
+            addShape(RECT{0, 0, panelWidth, contentHeight}, 34.0F * scale);
+        }
         addShape(generalRect, static_cast<float>(moduleRadius));
         addShape(aiRect, static_cast<float>(moduleRadius));
         addShape(glassRect, static_cast<float>(moduleRadius));
         addShape(colorRect, static_cast<float>(moduleRadius));
         addShape(checkRect, static_cast<float>(buttonHeight) * 0.5F);
+        if (macosCc) {
+            addShape(statusRect, static_cast<float>(statusCardHeight) * 0.5F);
+        }
     }
 
     // WM_CLOSE / external destroy can kill the HWND while leaving a dangling
@@ -8770,6 +8843,7 @@ void DockApp::PaintSettingsPopup() {
         m_settingsHits.clear();
         std::vector<uint8_t>().swap(m_settingsBaseBits);
         std::vector<uint8_t>().swap(m_settingsPresentBits);
+        std::vector<uint8_t>().swap(m_settingsContentScratch);
         m_settingsPresentSize = {};
         InvalidateSettingsGlass();
         ReleaseLayerPresentDib(m_settingsLayerDib);
@@ -8802,142 +8876,160 @@ void DockApp::PaintSettingsPopup() {
         return;
     }
 
-    HDC screen = GetDC(nullptr);
-    if (screen == nullptr) {
-        return;
-    }
-    HDC memory = CreateCompatibleDC(screen);
-    if (memory == nullptr) {
-        ReleaseDC(nullptr, screen);
-        return;
-    }
-
-    BITMAPV5HEADER header{};
-    header.bV5Size = sizeof(header);
-    header.bV5Width = m_settingsSize.cx;
-    header.bV5Height = -m_settingsSize.cy;
-    header.bV5Planes = 1;
-    header.bV5BitCount = 32;
-    header.bV5Compression = BI_BITFIELDS;
-    header.bV5RedMask = 0x00ff0000U;
-    header.bV5GreenMask = 0x0000ff00U;
-    header.bV5BlueMask = 0x000000ffU;
-    header.bV5AlphaMask = 0xff000000U;
-    void* bits = nullptr;
-    HBITMAP bitmap = CreateDIBSection(screen, reinterpret_cast<const BITMAPINFO*>(&header),
-        DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (bitmap == nullptr || bits == nullptr) {
-        DeleteDC(memory);
-        ReleaseDC(nullptr, screen);
-        return;
-    }
-    HGDIOBJ previousBitmap = SelectObject(memory, bitmap);
-    auto* pixels = static_cast<uint8_t*>(bits);
     const size_t pixelCount =
         static_cast<size_t>(m_settingsSize.cx) * static_cast<size_t>(m_settingsSize.cy);
-    ReleaseDC(nullptr, screen);
-    if (SettingsGlassValid(origin)) {
-        std::memcpy(pixels, m_settingsGlass.data(), m_settingsGlass.size());
-    } else {
-        std::memset(pixels, 0, pixelCount * 4U);
-        const bool gpuGlass = TryBakePopupGlass(origin, m_settingsSize.cx, m_settingsSize.cy, pixels,
-            pixelCount * 4U, true, false, m_searchWindow);
+    const size_t bytes = pixelCount * 4U;
+    if (m_settingsGlassCcHash != ccHash) {
+        m_settingsGlass.clear();
+    }
+    if (!SettingsGlassValid(origin)) {
+        m_settingsGlass.resize(bytes);
+        const bool gpuGlass = TryBakePopupGlass(origin, m_settingsSize.cx, m_settingsSize.cy,
+            m_settingsGlass.data(), bytes, true, false, m_searchWindow);
         if (!gpuGlass) {
-        screen = GetDC(nullptr);
-        if (screen == nullptr) {
+            HDC screen = GetDC(nullptr);
+            if (screen == nullptr) {
+                InvalidateSettingsGlass();
+                return;
+            }
+            HDC memory = CreateCompatibleDC(screen);
+            if (memory == nullptr) {
+                ReleaseDC(nullptr, screen);
+                InvalidateSettingsGlass();
+                return;
+            }
+            BITMAPV5HEADER header{};
+            header.bV5Size = sizeof(header);
+            header.bV5Width = m_settingsSize.cx;
+            header.bV5Height = -m_settingsSize.cy;
+            header.bV5Planes = 1;
+            header.bV5BitCount = 32;
+            header.bV5Compression = BI_BITFIELDS;
+            header.bV5RedMask = 0x00ff0000U;
+            header.bV5GreenMask = 0x0000ff00U;
+            header.bV5BlueMask = 0x000000ffU;
+            header.bV5AlphaMask = 0xff000000U;
+            void* bits = nullptr;
+            HBITMAP bitmap = CreateDIBSection(screen, reinterpret_cast<const BITMAPINFO*>(&header),
+                DIB_RGB_COLORS, &bits, nullptr, 0);
+            if (bitmap == nullptr || bits == nullptr) {
+                DeleteDC(memory);
+                ReleaseDC(nullptr, screen);
+                InvalidateSettingsGlass();
+                return;
+            }
+            HGDIOBJ previousBitmap = SelectObject(memory, bitmap);
+            BitBlt(memory, 0, 0, SaturatedInt(m_settingsSize.cx), SaturatedInt(m_settingsSize.cy),
+                screen, SaturatedInt(origin.x), SaturatedInt(origin.y), SRCCOPY);
+            ReleaseDC(nullptr, screen);
+            auto* cpuPixels = static_cast<uint8_t*>(bits);
+            // CPU fallback when GlassPS bake is unavailable.
+            const float frostAmt = (std::max)(std::clamp(m_config.FrostAmount(), 0.0F, 1.0F),
+                DOCK_TEXT_PANEL_FROST_FLOOR);
+            const int frostRadius = PopupFrostRadiusPx(frostAmt, scale);
+            BoxBlurRgb(cpuPixels, SaturatedInt(m_settingsSize.cx), SaturatedInt(m_settingsSize.cy),
+                frostRadius);
+            BoxBlurRgb(cpuPixels, SaturatedInt(m_settingsSize.cx), SaturatedInt(m_settingsSize.cy),
+                frostRadius);
+            BoxBlurRgb(cpuPixels, SaturatedInt(m_settingsSize.cx), SaturatedInt(m_settingsSize.cy),
+                frostRadius);
+
+            // Antialiased rounded-rect mask at 2x, then box-downsampled to
+            // per-pixel coverage. No caret: this panel docks beside Quick
+            // Settings rather than pointing at the dock.
+            constexpr LONG kMaskSupersample = 2;
+            const LONG maskW = m_settingsSize.cx * kMaskSupersample;
+            const LONG maskH = m_settingsSize.cy * kMaskSupersample;
+            HDC maskDc = CreateCompatibleDC(memory);
+            void* maskBits = nullptr;
+            HBITMAP maskBitmap = nullptr;
+            if (maskDc != nullptr) {
+                BITMAPV5HEADER maskHeader = header;
+                maskHeader.bV5Width = maskW;
+                maskHeader.bV5Height = -maskH;
+                maskBitmap = CreateDIBSection(maskDc,
+                    reinterpret_cast<const BITMAPINFO*>(&maskHeader), DIB_RGB_COLORS, &maskBits,
+                    nullptr, 0);
+            }
+            if (maskDc != nullptr && maskBitmap != nullptr && maskBits != nullptr) {
+                HGDIOBJ previousMask = SelectObject(maskDc, maskBitmap);
+                RECT all{0, 0, maskW, maskH};
+                FillRect(maskDc, &all, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+                HBRUSH whiteBrush = CreateSolidBrush(RGB(255, 255, 255));
+                HPEN whitePen = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
+                HGDIOBJ previousBrush = SelectObject(maskDc, whiteBrush);
+                HGDIOBJ previousPen = SelectObject(maskDc, whitePen);
+                RoundRect(maskDc,
+                    SaturatedInt(shadowMargin * kMaskSupersample),
+                    SaturatedInt(shadowMargin * kMaskSupersample),
+                    SaturatedInt((m_settingsSize.cx - shadowMargin) * kMaskSupersample),
+                    SaturatedInt((m_settingsSize.cy - shadowMargin) * kMaskSupersample),
+                    SaturatedInt(radius * 2L * kMaskSupersample),
+                    SaturatedInt(radius * 2L * kMaskSupersample));
+                SelectObject(maskDc, previousPen);
+                SelectObject(maskDc, previousBrush);
+                DeleteObject(whitePen);
+                DeleteObject(whiteBrush);
+                auto* mask = static_cast<uint8_t*>(maskBits);
+                const LONG glassW = m_settingsSize.cx;
+                const LONG glassH = m_settingsSize.cy;
+                std::vector<float> coverage(pixelCount);
+                const float kMaskSamples =
+                    static_cast<float>(kMaskSupersample * kMaskSupersample);
+                for (LONG y = 0; y < glassH; ++y) {
+                    for (LONG x = 0; x < glassW; ++x) {
+                        unsigned covered = 0;
+                        for (LONG sampleY = 0; sampleY < kMaskSupersample; ++sampleY) {
+                            const size_t maskRow = (static_cast<size_t>(y) * kMaskSupersample +
+                                static_cast<size_t>(sampleY)) *
+                                static_cast<size_t>(maskW);
+                            for (LONG sampleX = 0; sampleX < kMaskSupersample; ++sampleX) {
+                                covered += mask[(maskRow +
+                                    static_cast<size_t>(x) * kMaskSupersample +
+                                    static_cast<size_t>(sampleX)) *
+                                    4U];
+                            }
+                        }
+                        coverage[static_cast<size_t>(y) * glassW + x] =
+                            static_cast<float>(covered) / (255.0F * kMaskSamples);
+                    }
+                }
+                std::vector<float> blurredCoverage = coverage;
+                BoxBlurFloatPlane(blurredCoverage, SaturatedInt(glassW), SaturatedInt(glassH),
+                    std::max(1, static_cast<int>(std::lround(2.6F * scale))));
+                // Same liquid-glass face as the dock (calibrated tone map + rim).
+                ApplyLiquidGlassFace(cpuPixels, SaturatedInt(glassW), SaturatedInt(glassH), coverage,
+                    blurredCoverage, m_config.FrostAmount(), true,
+                    !macosCc && m_config.LightPanels());
+                ApplyPopupOuterShadow(cpuPixels, SaturatedInt(glassW), SaturatedInt(glassH),
+                    static_cast<int>(shadowMargin), static_cast<float>(radius), scale);
+                SelectObject(maskDc, previousMask);
+                DeleteObject(maskBitmap);
+                DeleteDC(maskDc);
+            }
+            std::memcpy(m_settingsGlass.data(), cpuPixels, bytes);
             SelectObject(memory, previousBitmap);
             DeleteObject(bitmap);
             DeleteDC(memory);
-            return;
         }
-        BitBlt(memory, 0, 0, SaturatedInt(m_settingsSize.cx), SaturatedInt(m_settingsSize.cy),
-            screen, SaturatedInt(origin.x), SaturatedInt(origin.y), SRCCOPY);
-        ReleaseDC(nullptr, screen);
-        // CPU fallback when GlassPS bake is unavailable.
-        const float frostAmt = (std::max)(std::clamp(m_config.FrostAmount(), 0.0F, 1.0F),
-            DOCK_TEXT_PANEL_FROST_FLOOR);
-        const int frostRadius = PopupFrostRadiusPx(frostAmt, scale);
-        BoxBlurRgb(pixels, SaturatedInt(m_settingsSize.cx), SaturatedInt(m_settingsSize.cy),
-            frostRadius);
-        BoxBlurRgb(pixels, SaturatedInt(m_settingsSize.cx), SaturatedInt(m_settingsSize.cy),
-            frostRadius);
-        BoxBlurRgb(pixels, SaturatedInt(m_settingsSize.cx), SaturatedInt(m_settingsSize.cy),
-            frostRadius);
 
-        // Antialiased rounded-rect mask at 2x, then box-downsampled to
-        // per-pixel coverage. No caret: this panel docks beside Quick
-        // Settings rather than pointing at the dock.
-        constexpr LONG kMaskSupersample = 2;
-        const LONG maskW = m_settingsSize.cx * kMaskSupersample;
-        const LONG maskH = m_settingsSize.cy * kMaskSupersample;
-        HDC maskDc = CreateCompatibleDC(memory);
-        void* maskBits = nullptr;
-        HBITMAP maskBitmap = nullptr;
-        if (maskDc != nullptr) {
-            BITMAPV5HEADER maskHeader = header;
-            maskHeader.bV5Width = maskW;
-            maskHeader.bV5Height = -maskH;
-            maskBitmap = CreateDIBSection(maskDc, reinterpret_cast<const BITMAPINFO*>(&maskHeader),
-                DIB_RGB_COLORS, &maskBits, nullptr, 0);
-        }
-        if (maskDc != nullptr && maskBitmap != nullptr && maskBits != nullptr) {
-            HGDIOBJ previousMask = SelectObject(maskDc, maskBitmap);
-            RECT all{0, 0, maskW, maskH};
-            FillRect(maskDc, &all, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-            HBRUSH whiteBrush = CreateSolidBrush(RGB(255, 255, 255));
-            HPEN whitePen = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
-            HGDIOBJ previousBrush = SelectObject(maskDc, whiteBrush);
-            HGDIOBJ previousPen = SelectObject(maskDc, whitePen);
-            RoundRect(maskDc, 0, 0, maskW, maskH,
-                SaturatedInt(radius * 2L * kMaskSupersample),
-                SaturatedInt(radius * 2L * kMaskSupersample));
-            SelectObject(maskDc, previousPen);
-            SelectObject(maskDc, previousBrush);
-            DeleteObject(whitePen);
-            DeleteObject(whiteBrush);
-            auto* mask = static_cast<uint8_t*>(maskBits);
-            const LONG glassW = m_settingsSize.cx;
-            const LONG glassH = m_settingsSize.cy;
-            std::vector<float> coverage(pixelCount);
-            const float kMaskSamples =
-                static_cast<float>(kMaskSupersample * kMaskSupersample);
-            for (LONG y = 0; y < glassH; ++y) {
-                for (LONG x = 0; x < glassW; ++x) {
-                    unsigned covered = 0;
-                    for (LONG sampleY = 0; sampleY < kMaskSupersample; ++sampleY) {
-                        const size_t maskRow = (static_cast<size_t>(y) * kMaskSupersample +
-                            static_cast<size_t>(sampleY)) *
-                            static_cast<size_t>(maskW);
-                        for (LONG sampleX = 0; sampleX < kMaskSupersample; ++sampleX) {
-                            covered += mask[(maskRow + static_cast<size_t>(x) * kMaskSupersample +
-                                static_cast<size_t>(sampleX)) *
-                                4U];
-                        }
-                    }
-                    coverage[static_cast<size_t>(y) * glassW + x] =
-                        static_cast<float>(covered) / (255.0F * kMaskSamples);
-                }
-            }
-            std::vector<float> blurredCoverage = coverage;
-            BoxBlurFloatPlane(blurredCoverage, SaturatedInt(glassW), SaturatedInt(glassH),
-                std::max(1, static_cast<int>(std::lround(2.6F * scale))));
-            // Same liquid-glass face as the dock (calibrated tone map + rim).
-            ApplyLiquidGlassFace(pixels, SaturatedInt(glassW), SaturatedInt(glassH), coverage,
-                blurredCoverage, m_config.FrostAmount(), true, m_config.LightPanels());
-            SelectObject(maskDc, previousMask);
-            DeleteObject(maskBitmap);
-            DeleteDC(maskDc);
-        }
-        } // !gpuGlass
-
-        m_settingsGlass.assign(pixels, pixels + pixelCount * 4U);
         m_settingsGlassSize = m_settingsSize;
         m_settingsGlassOrigin = origin;
         m_settingsGlassFrost = m_config.FrostAmount();
+        m_settingsGlassCcHash = ccHash;
     }
 
     const int width = SaturatedInt(m_settingsSize.cx);
     const int height = SaturatedInt(m_settingsSize.cy);
+    m_settingsBaseBits.resize(bytes);
+    std::memcpy(m_settingsBaseBits.data(), m_settingsGlass.data(), bytes);
+    uint8_t* pixels = m_settingsBaseBits.data();
+    const int contentWidth = SaturatedInt(panelWidth);
+    const int contentHeightInt = SaturatedInt(contentHeight);
+    m_settingsContentScratch.assign(
+        static_cast<size_t>(contentWidth) * static_cast<size_t>(contentHeightInt) * 4U, 0);
+    uint8_t* content = m_settingsContentScratch.data();
+
     EnsureOverflowFonts(scale);
     HFONT titleFont = m_overflowTitleFont;
     HFONT labelFont = m_overflowLabelFont;
@@ -8947,7 +9039,6 @@ void DockApp::PaintSettingsPopup() {
     // the Quick Settings and context menu fast paths).
     const int pendingHover = m_settingsHover;
     m_settingsHits.clear();
-
     auto pushHit = [this](SettingsHitKind kind, RECT bounds, int index = -1) {
         SettingsHit hit;
         hit.kind = kind;
@@ -8956,30 +9047,41 @@ void DockApp::PaintSettingsPopup() {
         m_settingsHits.push_back(hit);
     };
 
-    // Fixed Control Centre face: identical dark ink in dark and light mode.
-    constexpr uint8_t inkR = 33;
-    constexpr uint8_t inkG = 34;
-    constexpr uint8_t inkB = 36;
+    // Match Quick Settings ink and accent palette: smoked dark liquid glass
+    // uses crisp light ink + macOS blue accent; legacy CC uses dark ink + custom accent.
+    SetQsAccent(m_config.QsIconColor());
+    const CcAccents pal = ResolveCcAccents(macosCc);
+    const uint8_t inkR = macosCc ? DOCK_CHROME_INK_R : DOCK_INK_R;
+    const uint8_t inkG = macosCc ? DOCK_CHROME_INK_G : DOCK_INK_G;
+    const uint8_t inkB = macosCc ? DOCK_CHROME_INK_B : DOCK_INK_B;
     SetFlyoutChromeInk(inkR, inkG, inkB);
     g_flyoutTextHalo = false;  // text sits on the CC glass face
-    // Switches, sliders and active capsules follow the colour picker accent.
-    const unsigned accentRgb = m_config.QsIconColor();
-    const uint8_t accentR = static_cast<uint8_t>((accentRgb >> 16) & 0xFFU);
-    const uint8_t accentG = static_cast<uint8_t>((accentRgb >> 8) & 0xFFU);
-    const uint8_t accentB = static_cast<uint8_t>(accentRgb & 0xFFU);
-
-    LONG y = padding;
-    RECT titleBounds{padding, y, panelWidth - padding - closeExtent - 8, y + headerHeight};
-    DrawFlyoutText(pixels, width, height, titleBounds, titleFont, L"Dock Settings",
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE, 255);
-    RECT closeBounds{panelWidth - padding - closeExtent, y + (headerHeight - closeExtent) / 2L,
-        panelWidth - padding, y + (headerHeight - closeExtent) / 2L + closeExtent};
-    DrawFlyoutText(pixels, width, height, closeBounds, titleFont, L"\u00D7",
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE, 255);
-    pushHit(SettingsHitKind::Close, {closeBounds.left - 6, y, panelWidth - padding + 4,
-        y + headerHeight});
+    const uint8_t accentR = pal.accentR;
+    const uint8_t accentG = pal.accentG;
+    const uint8_t accentB = pal.accentB;
 
     const LONG insetX = P(18.0F);
+    if (macosCc) {
+        RECT titleBounds{headerTitleRect.left + insetX, headerTitleRect.top,
+            headerTitleRect.right - insetX, headerTitleRect.bottom};
+        DrawFlyoutText(content, contentWidth, contentHeightInt, titleBounds, titleFont,
+            L"Dock Settings", DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, 255);
+        DrawFlyoutText(content, contentWidth, contentHeightInt, closeBtnRect, titleFont,
+            L"\u00D7", DT_CENTER | DT_VCENTER | DT_SINGLELINE, 255);
+        pushHit(SettingsHitKind::Close, closeBtnRect);
+    } else {
+        const LONG y = padding;
+        RECT titleBounds{padding, y, panelWidth - padding - closeExtent - 8, y + headerHeight};
+        DrawFlyoutText(content, contentWidth, contentHeightInt, titleBounds, titleFont,
+            L"Dock Settings", DT_LEFT | DT_VCENTER | DT_SINGLELINE, 255);
+        RECT closeBounds{panelWidth - padding - closeExtent, y + (headerHeight - closeExtent) / 2L,
+            panelWidth - padding, y + (headerHeight - closeExtent) / 2L + closeExtent};
+        DrawFlyoutText(content, contentWidth, contentHeightInt, closeBounds, titleFont,
+            L"\u00D7", DT_CENTER | DT_VCENTER | DT_SINGLELINE, 255);
+        pushHit(SettingsHitKind::Close, {closeBounds.left - 6, y, panelWidth - padding + 4,
+            y + headerHeight});
+    }
+
     auto drawRows = [&](const RECT& module, const SettingsRow* list, LONG count) {
         LONG rowTop = module.top;
         for (LONG i = 0; i < count; ++i) {
@@ -8996,22 +9098,22 @@ void DockApp::PaintSettingsPopup() {
                     rowTop + P(6.0F) + labelHeight};
                 const RECT subBounds{textLeft, labelBounds.bottom, textRight,
                     labelBounds.bottom + subHeight};
-                DrawFlyoutText(pixels, width, height, labelBounds, labelFont, row.label,
-                    DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS, 255);
-                FillSquirclePremul(pixels, width, height, chipBounds,
-                    ContentSquircleRadius(chipBounds, scale), 0.07F);
+                DrawFlyoutText(content, contentWidth, contentHeightInt, labelBounds, labelFont,
+                    row.label, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS, 255);
+                FillSquirclePremul(content, contentWidth, contentHeightInt, chipBounds,
+                    ContentSquircleRadius(chipBounds, scale), macosCc ? 0.12F : 0.07F);
                 const std::wstring valueLabel =
                     dockconfig::FormatRevealDurationLabel(m_config.RevealDurationMs()) + L" \u203A";
-                DrawFlyoutText(pixels, width, height, chipBounds, statusFont, valueLabel,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, 230);
+                DrawFlyoutText(content, contentWidth, contentHeightInt, chipBounds, statusFont,
+                    valueLabel, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, 230);
                 pushHit(SettingsHitKind::RevealSpeedOverride, {chipBounds.left - P(3.0F),
                     chipBounds.top - P(3.0F), chipBounds.right + P(3.0F), chipBounds.bottom + P(3.0F)});
-                DrawFlyoutText(pixels, width, height, subBounds, statusFont, row.sublabel,
-                    DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS, 190);
+                DrawFlyoutText(content, contentWidth, contentHeightInt, subBounds, statusFont,
+                    row.sublabel, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS, 190);
                 const RECT track{textLeft, rowTop + P(44.0F), textRight, rowTop + P(60.0F)};
                 LONG knobMinX = track.left;
                 LONG knobMaxX = track.right;
-                CcDrawNotchedSlider(pixels, width, height, track, row.amount,
+                CcDrawNotchedSlider(content, contentWidth, contentHeightInt, track, row.amount,
                     dockconfig::kRevealSliderNotchCount, scale, accentR, accentG, accentB,
                     inkR, inkG, inkB, knobMinX, knobMaxX);
                 m_revealSliderTrack = {knobMinX, track.top - P(8.0F), knobMaxX,
@@ -9024,16 +9126,26 @@ void DockApp::PaintSettingsPopup() {
                     rowTop + P(6.0F) + labelHeight};
                 const RECT subBounds{textLeft, labelBounds.bottom, textRight,
                     labelBounds.bottom + subHeight};
-                DrawFlyoutText(pixels, width, height, labelBounds, labelFont, row.label,
-                    DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS, 255);
-                DrawFlyoutText(pixels, width, height, subBounds, statusFont, row.sublabel,
-                    DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS, 190);
+                DrawFlyoutText(content, contentWidth, contentHeightInt, labelBounds, labelFont,
+                    row.label, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS, 255);
+                DrawFlyoutText(content, contentWidth, contentHeightInt, subBounds, statusFont,
+                    row.sublabel, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS, 190);
                 const RECT track{textLeft, rowTop + P(40.0F), textRight, rowTop + P(54.0F)};
-                CcDrawSlider(pixels, width, height, track, row.amount, scale, accentR,
-                    accentG, accentB, inkR, inkG, inkB);
-                const LONG cap = (track.bottom - track.top) / 2L;
-                m_frostSliderTrack = {track.left + cap, track.top - P(6.0F), track.right - cap,
-                    track.bottom + P(6.0F)};
+                if (macosCc) {
+                    const float sliderCy = 0.5F * static_cast<float>(track.top + track.bottom);
+                    const float pillR = std::max(2.0F, static_cast<float>(P(2.5F)));
+                    CcDrawWhitePillSlider(content, contentWidth, contentHeightInt, track.left,
+                        track.right, sliderCy, pillR, row.amount);
+                    const LONG cap = static_cast<LONG>(std::lround(pillR));
+                    m_frostSliderTrack = {track.left + cap, track.top - P(6.0F), track.right - cap,
+                        track.bottom + P(6.0F)};
+                } else {
+                    CcDrawSlider(content, contentWidth, contentHeightInt, track, row.amount, scale,
+                        accentR, accentG, accentB, inkR, inkG, inkB);
+                    const LONG cap = (track.bottom - track.top) / 2L;
+                    m_frostSliderTrack = {track.left + cap, track.top - P(6.0F), track.right - cap,
+                        track.bottom + P(6.0F)};
+                }
                 pushHit(row.kind, {track.left - P(4.0F), track.top - P(8.0F), track.right + P(4.0F),
                     track.bottom + P(8.0F)});
             } else {
@@ -9042,29 +9154,29 @@ void DockApp::PaintSettingsPopup() {
                 const RECT labelBounds{textLeft, blockTop, textRight, blockTop + labelHeight};
                 const RECT subBounds{textLeft, labelBounds.bottom, textRight,
                     labelBounds.bottom + subHeight};
-                DrawFlyoutText(pixels, width, height, labelBounds, labelFont, row.label,
-                    DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS, 255);
-                DrawFlyoutText(pixels, width, height, subBounds, statusFont, row.sublabel,
-                    DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS, 190);
+                DrawFlyoutText(content, contentWidth, contentHeightInt, labelBounds, labelFont,
+                    row.label, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS, 255);
+                DrawFlyoutText(content, contentWidth, contentHeightInt, subBounds, statusFont,
+                    row.sublabel, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS, 190);
                 if (row.link) {
                     const RECT chevron{module.right - P(16.0F) - switchWidth, rowTop, module.right - P(16.0F),
                         rowTop + rowH};
-                    DrawFlyoutText(pixels, width, height, chevron, titleFont, L"\u203A",
-                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE, 200);
+                    DrawFlyoutText(content, contentWidth, contentHeightInt, chevron, titleFont,
+                        L"\u203A", DT_RIGHT | DT_VCENTER | DT_SINGLELINE, 200);
                     pushHit(row.kind, {module.left, rowTop, module.right, rowTop + rowH});
                 } else {
                     const float capRadius = static_cast<float>(switchHeight) * 0.5F;
                     const float right = static_cast<float>(module.right - P(16.0F));
-                    CcDrawSwitch(pixels, width, height, right - static_cast<float>(switchWidth) + capRadius,
-                        right - capRadius, static_cast<float>(rowTop) + static_cast<float>(rowH) * 0.5F,
-                        capRadius, scale, row.enabled, accentR, accentG,
-                        accentB, inkR, inkG, inkB);
+                    CcDrawSwitch(content, contentWidth, contentHeightInt,
+                        right - static_cast<float>(switchWidth) + capRadius, right - capRadius,
+                        static_cast<float>(rowTop) + static_cast<float>(rowH) * 0.5F, capRadius,
+                        scale, row.enabled, accentR, accentG, accentB, inkR, inkG, inkB);
                     pushHit(row.kind, {module.left, rowTop, module.right, rowTop + rowH});
                 }
             }
             if (i + 1 < count) {
-                FillRectPremul(pixels, width, height, {textLeft, rowTop + rowH - 1,
-                    module.right - insetX, rowTop + rowH}, 0.10F);
+                FillRectPremul(content, contentWidth, contentHeightInt, {textLeft, rowTop + rowH - 1,
+                    module.right - insetX, rowTop + rowH}, macosCc ? 0.14F : 0.10F);
             }
             rowTop += rowH;
         }
@@ -9090,11 +9202,11 @@ void DockApp::PaintSettingsPopup() {
         const RECT titleRect{textLeft, resetBounds.top, hexBounds.left, resetBounds.bottom};
         wchar_t hexText[16]{};
         swprintf_s(hexText, L"#%06X", current & 0xFFFFFFU);
-        DrawFlyoutText(pixels, width, height, titleRect, labelFont, L"Quick Settings colour",
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, 255);
-        DrawFlyoutText(pixels, width, height, hexBounds, statusFont, hexText,
+        DrawFlyoutText(content, contentWidth, contentHeightInt, titleRect, labelFont,
+            L"Quick Settings colour", DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, 255);
+        DrawFlyoutText(content, contentWidth, contentHeightInt, hexBounds, statusFont, hexText,
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE, 190);
-        DrawFlyoutText(pixels, width, height, resetBounds, labelFont, L"Reset",
+        DrawFlyoutText(content, contentWidth, contentHeightInt, resetBounds, labelFont, L"Reset",
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE, isDefault ? 90 : 255);
         pushHit(SettingsHitKind::QsColorReset, {resetBounds.left - P(6.0F), resetBounds.top - P(4.0F),
             resetBounds.right + P(4.0F), resetBounds.bottom + P(4.0F)});
@@ -9107,12 +9219,12 @@ void DockApp::PaintSettingsPopup() {
             const unsigned rgb = kQsColorSwatches[i];
             const float cx = static_cast<float>(textLeft) + swatchR + swatchStep * static_cast<float>(i);
             if (rgb == current) {
-                FillCirclePremul(pixels, width, height, cx, swatchCy, swatchR + static_cast<float>(P(4.0F)),
-                    0.45F, true);
-                FillCirclePremul(pixels, width, height, cx, swatchCy, swatchR + static_cast<float>(P(2.5F)),
-                    0.98F, false);
+                FillPillColorPremul(content, contentWidth, contentHeightInt, cx, cx, swatchCy,
+                    swatchR + static_cast<float>(P(4.0F)), 0.45F, 36, 34, 33);
+                FillCirclePremul(content, contentWidth, contentHeightInt, cx, swatchCy,
+                    swatchR + static_cast<float>(P(2.5F)), 0.98F, false);
             }
-            FillPillColorPremul(pixels, width, height, cx, cx, swatchCy, swatchR, 0.98F,
+            FillPillColorPremul(content, contentWidth, contentHeightInt, cx, cx, swatchCy, swatchR, 0.98F,
                 static_cast<uint8_t>(rgb & 0xFFU), static_cast<uint8_t>((rgb >> 8) & 0xFFU),
                 static_cast<uint8_t>((rgb >> 16) & 0xFFU));
             pushHit(SettingsHitKind::QsColorSwatch,
@@ -9128,17 +9240,19 @@ void DockApp::PaintSettingsPopup() {
             const float trackRadius = static_cast<float>(track.bottom - track.top) * 0.5F;
             const float left = static_cast<float>(track.left) + trackRadius;
             const float rightCap = static_cast<float>(track.right) - trackRadius;
-            FillGradientPillPremul(pixels, width, height, left, rightCap, static_cast<float>(centerY),
-                trackRadius, 0.98F, colorAt);
+            FillGradientPillPremul(content, contentWidth, contentHeightInt, left, rightCap,
+                static_cast<float>(centerY), trackRadius, 0.98F, colorAt);
             const float knobX = left + (rightCap - left) * std::clamp(level, 0.0F, 1.0F);
             const float knobR = trackRadius + static_cast<float>(P(2.0F));
-            FillCirclePremul(pixels, width, height, knobX, static_cast<float>(centerY) + std::max(1.0F, 1.5F * scale),
-                knobR, 0.20F, true);
-            FillCirclePremul(pixels, width, height, knobX, static_cast<float>(centerY), knobR, 0.99F, false);
+            FillPillColorPremul(content, contentWidth, contentHeightInt, knobX, knobX,
+                static_cast<float>(centerY) + std::max(1.0F, 1.5F * scale), knobR, 0.22F, 36, 34, 33);
+            FillCirclePremul(content, contentWidth, contentHeightInt, knobX,
+                static_cast<float>(centerY), knobR, 0.99F, false);
             const unsigned knobRgb = colorAt(std::clamp(level, 0.0F, 1.0F));
-            FillPillColorPremul(pixels, width, height, knobX, knobX, static_cast<float>(centerY),
-                knobR - std::max(2.0F, 2.5F * scale), 1.0F, static_cast<uint8_t>(knobRgb & 0xFFU),
-                static_cast<uint8_t>((knobRgb >> 8) & 0xFFU), static_cast<uint8_t>((knobRgb >> 16) & 0xFFU));
+            FillPillColorPremul(content, contentWidth, contentHeightInt, knobX, knobX,
+                static_cast<float>(centerY), knobR - std::max(2.0F, 2.5F * scale), 1.0F,
+                static_cast<uint8_t>(knobRgb & 0xFFU), static_cast<uint8_t>((knobRgb >> 8) & 0xFFU),
+                static_cast<uint8_t>((knobRgb >> 16) & 0xFFU));
             m_dsColorTracks[index] = {static_cast<LONG>(std::lround(left)), track.top - P(6.0F),
                 static_cast<LONG>(std::lround(rightCap)), track.bottom + P(6.0F)};
             pushHit(kind, {track.left - P(4.0F), track.top - P(8.0F), track.right + P(4.0F),
@@ -9156,43 +9270,65 @@ void DockApp::PaintSettingsPopup() {
     }
 
     const bool checking = m_updateInFlight.load() || m_updateInstalling.load();
-    DrawFlyoutText(pixels, width, height, checkRect, labelFont,
+    DrawFlyoutText(content, contentWidth, contentHeightInt, checkRect, labelFont,
         checking ? L"Checking..." : L"Check for updates now",
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE, checking ? 150 : 255);
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE, checking ? 150 : (macosCc ? 235 : 255));
     pushHit(SettingsHitKind::CheckNow, checkRect);
 
     std::string current = Updater::CurrentVersion();
     std::wstring wideVersion(current.begin(), current.end());
-    RECT versionBounds{padding, statusTop, panelWidth - padding, statusTop + subHeight};
-    DrawFlyoutText(pixels, width, height, versionBounds, statusFont,
-        L"Hoverdock v" + wideVersion, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS, 200);
-    RECT statusBounds{padding, versionBounds.bottom + 2, panelWidth - padding,
-        versionBounds.bottom + 2 + subHeight + 4};
-    DrawFlyoutText(pixels, width, height, statusBounds, statusFont, m_updateStatus,
-        DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS, 210);
+    if (macosCc) {
+        const LONG textLeft = statusRect.left + insetX;
+        const LONG textRight = statusRect.right - insetX;
+        const LONG textBlockH = subHeight * 2L + 2L;
+        const LONG textTop = statusRect.top + (statusRect.bottom - statusRect.top - textBlockH) / 2L;
+        RECT versionBounds{textLeft, textTop, textRight, textTop + subHeight};
+        DrawFlyoutText(content, contentWidth, contentHeightInt, versionBounds, statusFont,
+            L"Hoverdock v" + wideVersion, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS, 200);
+        RECT statusBounds{textLeft, versionBounds.bottom + 2, textRight,
+            versionBounds.bottom + 2 + subHeight};
+        DrawFlyoutText(content, contentWidth, contentHeightInt, statusBounds, statusFont,
+            m_updateStatus, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS, 190);
+    } else {
+        RECT versionBounds{padding, statusTop, panelWidth - padding, statusTop + subHeight};
+        DrawFlyoutText(content, contentWidth, contentHeightInt, versionBounds, statusFont,
+            L"Hoverdock v" + wideVersion, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS, 200);
+        RECT statusBounds{padding, versionBounds.bottom + 2, panelWidth - padding,
+            versionBounds.bottom + 2 + subHeight + 4};
+        DrawFlyoutText(content, contentWidth, contentHeightInt, statusBounds, statusFont,
+            m_updateStatus, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS, 210);
+    }
+
+    CompositePremul(pixels, width, height, static_cast<int>(shadowMargin),
+        static_cast<int>(shadowMargin), content, contentWidth, contentHeightInt);
+    for (SettingsHit& hit : m_settingsHits) {
+        OffsetRect(&hit.bounds, shadowMargin, shadowMargin);
+    }
+    OffsetRect(&m_frostSliderTrack, shadowMargin, shadowMargin);
+    OffsetRect(&m_revealSliderTrack, shadowMargin, shadowMargin);
+    for (RECT& track : m_dsColorTracks) {
+        OffsetRect(&track, shadowMargin, shadowMargin);
+    }
 
     g_flyoutTextHalo = false;
-    const size_t bytes = pixelCount * 4U;
-    m_settingsBaseBits.resize(bytes);
-    std::memcpy(m_settingsBaseBits.data(), pixels, bytes);
     m_settingsPresentBits.resize(bytes);
     std::memcpy(m_settingsPresentBits.data(), pixels, bytes);
     m_settingsPresentSize = m_settingsSize;
+    m_settingsHoverDirtyValid = false;
     if (pendingHover >= 0 && static_cast<size_t>(pendingHover) < m_settingsHits.size()) {
-        ApplySettingsHoverHighlight(pixels, width, height,
-            m_settingsHits[static_cast<size_t>(pendingHover)]);
-        std::memcpy(m_settingsPresentBits.data(), pixels, bytes);
+        const SettingsHit& hit = m_settingsHits[static_cast<size_t>(pendingHover)];
+        ApplySettingsHoverHighlight(m_settingsPresentBits.data(), width, height, hit);
+        m_settingsHoverDirty = hit.bounds;
+        m_settingsHoverDirtyValid = true;
     }
-
-    POINT source{0, 0};
-    POINT destination = origin;
-    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    UpdateLayeredWindow(m_settingsWindow, nullptr, &destination, &m_settingsSize, memory, &source,
-        0, &blend, ULW_ALPHA);
-    SelectObject(memory, previousBitmap);
-    DeleteObject(bitmap);
-    DeleteDC(memory);
-    ShowWindow(m_settingsWindow, SW_SHOWNA);
+    if (!PresentLayeredBits(m_settingsWindow, origin, m_settingsPresentSize.cx,
+            m_settingsPresentSize.cy, m_settingsPresentBits.data(), m_settingsPresentBits.size(),
+            m_settingsLayerDib, nullptr, true)) {
+        return;
+    }
+    if (!IsWindowVisible(m_settingsWindow)) {
+        ShowWindow(m_settingsWindow, SW_SHOWNA);
+    }
     PositionDockSettings();
 }
 

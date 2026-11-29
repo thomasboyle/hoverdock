@@ -553,8 +553,8 @@ float3 SampleGlassAxis(Texture2D tex, float2 uvR, float2 uvG, float2 uvB,
 }
 
 // ---------------------------------------------------------------------------
-// macOS 26 Control Centre glass (Quick Settings). Shapes live in the panel
-// instance buffer, two IconInstance slots per shape:
+// macOS 26 Control Centre glass (Quick Settings & Dock Settings). Shapes live
+// in the panel instance buffer, two IconInstance slots per shape:
 //   [2i].iconRect = centre x, centre y, half w, half h (output px)
 //   [2i].iconMeta = corner radius, |A| refraction px, h bevel px, blur px
 //   [2i+1].iconRect = W, B, fill alpha, fill black(1)/white(0)

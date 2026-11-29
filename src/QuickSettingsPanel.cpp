@@ -2877,31 +2877,6 @@ int MeterBucket(float peak) noexcept {
     return static_cast<int>(std::lround(shaped * 32.0F));
 }
 
-struct QsAccents {
-    uint8_t accentR, accentG, accentB;
-    uint8_t fillR, fillG, fillB;
-};
-
-QsAccents ResolveQsAccents(bool macosCc) noexcept {
-    if (macosCc) {
-        return {0, 122, 255, 255, 255, 255};
-    }
-    return {g_qsAccentR, g_qsAccentG, g_qsAccentB, g_qsAccentR, g_qsAccentG, g_qsAccentB};
-}
-
-// macOS Control Centre flat white pill bar on a translucent white track.
-void PaintWhitePillSlider(uint8_t* pixels, int width, int height, LONG left, LONG right, float cy,
-    float radius, float level) {
-    const float x0 = static_cast<float>(left) + radius;
-    const float x1 = std::max(x0 + 1.0F, static_cast<float>(right) - radius);
-    const float clamped = std::clamp(level, 0.0F, 1.0F);
-    FillPillColorPremul(pixels, width, height, x0, x1, cy, radius, 0.22F, 255, 255, 255);
-    if (clamped > 0.01F) {
-        FillPillColorPremul(pixels, width, height, x0, std::max(x0, x0 + (x1 - x0) * clamped), cy,
-            radius, 0.98F, 255, 255, 255);
-    }
-}
-
 // Home Mic capsule meter: slim rounded track with an accent fill, confined to `meter`.
 void PaintMicPillMeter(uint8_t* pixels, int width, int height, const RECT& meter, float level,
     uint8_t inkR, uint8_t inkG, uint8_t inkB, uint8_t fillR, uint8_t fillG, uint8_t fillB) {
@@ -4157,7 +4132,7 @@ void DockApp::PaintQsLiveOverlays(uint8_t* pixels, int width, int height, float 
         return;
     }
     const bool macosCc = m_config.MacosControlCentreGlass();
-    const QsAccents pal = ResolveQsAccents(macosCc);
+    const CcAccents pal = ResolveCcAccents(macosCc);
     const uint8_t inkR = m_qsMeterInkR;
     const uint8_t inkG = m_qsMeterInkG;
     const uint8_t inkB = m_qsMeterInkB;
@@ -4392,6 +4367,26 @@ void CcDrawSlider(uint8_t* pixels, int width, int height, RECT track, float leve
         false);
 }
 
+CcAccents ResolveCcAccents(bool macosCc) noexcept {
+    if (macosCc) {
+        return {0, 122, 255, 255, 255, 255};
+    }
+    return {g_qsAccentR, g_qsAccentG, g_qsAccentB, g_qsAccentR, g_qsAccentG, g_qsAccentB};
+}
+
+// macOS Control Centre flat white pill bar on a translucent white track.
+void CcDrawWhitePillSlider(uint8_t* pixels, int width, int height, LONG left, LONG right, float cy,
+    float radius, float level) {
+    const float x0 = static_cast<float>(left) + radius;
+    const float x1 = std::max(x0 + 1.0F, static_cast<float>(right) - radius);
+    const float clamped = std::clamp(level, 0.0F, 1.0F);
+    FillPillColorPremul(pixels, width, height, x0, x1, cy, radius, 0.22F, 255, 255, 255);
+    if (clamped > 0.01F) {
+        FillPillColorPremul(pixels, width, height, x0, std::max(x0, x0 + (x1 - x0) * clamped), cy,
+            radius, 0.98F, 255, 255, 255);
+    }
+}
+
 void CcDrawNotchedSlider(uint8_t* pixels, int width, int height, RECT track, float level,
     int notchCount, float scale, uint8_t accentR, uint8_t accentG, uint8_t accentB,
     uint8_t inkR, uint8_t inkG, uint8_t inkB, LONG& outKnobMinX, LONG& outKnobMaxX) {
@@ -4590,7 +4585,7 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
     }
     SetQsAccent(m_config.QsIconColor());
     const bool macosCc = m_config.MacosControlCentreGlass();
-    const QsAccents pal = ResolveQsAccents(macosCc);
+    const CcAccents pal = ResolveCcAccents(macosCc);
     const uint8_t accentR = pal.accentR;
     const uint8_t accentG = pal.accentG;
     const uint8_t accentB = pal.accentB;
@@ -4679,7 +4674,7 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
         const float radius = std::max(3.0F, static_cast<float>(track.bottom - track.top) * 0.5F);
         const float cy = 0.5F * static_cast<float>(track.top + track.bottom);
         if (macosCc) {
-            PaintWhitePillSlider(pixels, width, height, track.left, track.right, cy, radius, level);
+            CcDrawWhitePillSlider(pixels, width, height, track.left, track.right, cy, radius, level);
             return;
         }
         level = std::clamp(level, 0.0F, 1.0F);
@@ -5009,7 +5004,7 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
                 const LONG trackL = leftX + static_cast<LONG>(leftExt) + P(10.0F);
                 const LONG trackR = std::max(trackL + P(8.0F), rightX - P(10.0F));
                 if (draw) {
-                    PaintWhitePillSlider(pixels, width, height, trackL, trackR, static_cast<float>(cy),
+                    CcDrawWhitePillSlider(pixels, width, height, trackL, trackR, static_cast<float>(cy),
                         std::max(2.0F, static_cast<float>(P(2.5F))), level);
                 }
                 track = {trackL, cy - P(10.0F), trackR, cy + P(10.0F)};
@@ -6023,7 +6018,7 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
                 row.right - static_cast<LONG>(sunLarge) - P(12.0F), cy - trackH / 2L + trackH};
             if (draw) {
                 if (macosCc) {
-                    PaintWhitePillSlider(pixels, width, height, track.left, track.right, static_cast<float>(cy),
+                    CcDrawWhitePillSlider(pixels, width, height, track.left, track.right, static_cast<float>(cy),
                         std::max(2.0F, static_cast<float>(P(2.5F))), brightness);
                 } else {
                     CcDrawSlider(pixels, width, height, track, brightness, scale, accentR, accentG, accentB,

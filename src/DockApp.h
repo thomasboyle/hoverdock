@@ -625,6 +625,7 @@ private:
     [[nodiscard]] bool ApplyLivePopupGlass(std::vector<uint8_t>& glassBits, SIZE size,
         std::vector<uint8_t>& cachedGlass, std::vector<uint8_t>& baseBits,
         std::vector<uint8_t>& presentBits, SIZE& presentSize);
+    [[nodiscard]] bool ApplySettingsLiveGlass(std::vector<uint8_t>& glassBits);
     [[nodiscard]] bool ApplyOverflowLiveGlass(std::vector<uint8_t>& glassBits);
     void BeginHide();
     void AdvanceAnimation();
@@ -1289,6 +1290,7 @@ private:
     bool m_settingsHoverPaintOnly = false;
     std::vector<uint8_t> m_settingsBaseBits;
     std::vector<uint8_t> m_settingsPresentBits;
+    std::vector<uint8_t> m_settingsContentScratch;
     LayerPresentDib m_settingsLayerDib{};
     RECT m_settingsHoverDirty{};
     bool m_settingsHoverDirtyValid = false;
@@ -1313,6 +1315,7 @@ private:
     RECT m_dsColorTracks[3]{};
     SIZE m_settingsSize{};
     std::vector<uint8_t> m_settingsGlass;
+    uint64_t m_settingsGlassCcHash = 0;
     SIZE m_settingsGlassSize{};
     POINT m_settingsGlassOrigin{};
     float m_settingsGlassFrost = -1.0F;

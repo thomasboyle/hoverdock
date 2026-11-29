@@ -239,7 +239,16 @@ namespace dock_detail {
 extern uint8_t g_qsAccentR;
 extern uint8_t g_qsAccentG;
 extern uint8_t g_qsAccentB;
+struct CcAccents {
+    uint8_t accentR;
+    uint8_t accentG;
+    uint8_t accentB;
+    uint8_t fillR;
+    uint8_t fillG;
+    uint8_t fillB;
+};
 void SetQsAccent(unsigned rgb) noexcept;
+[[nodiscard]] CcAccents ResolveCcAccents(bool macosCc) noexcept;
 // Dark or light glyph ink that stays legible on top of the given accent fill.
 void CcOnAccentInk(uint8_t accentR, uint8_t accentG, uint8_t accentB, uint8_t& r, uint8_t& g,
     uint8_t& b) noexcept;
@@ -248,6 +257,8 @@ void CcDrawSwitch(uint8_t* pixels, int width, int height, float cxLeft, float cx
     uint8_t inkR, uint8_t inkG, uint8_t inkB);
 void CcDrawSlider(uint8_t* pixels, int width, int height, RECT track, float level, float scale,
     uint8_t accentR, uint8_t accentG, uint8_t accentB, uint8_t inkR, uint8_t inkG, uint8_t inkB);
+void CcDrawWhitePillSlider(uint8_t* pixels, int width, int height, LONG left, LONG right, float cy,
+    float radius, float level);
 void CcDrawNotchedSlider(uint8_t* pixels, int width, int height, RECT track, float level,
     int notchCount, float scale, uint8_t accentR, uint8_t accentG, uint8_t accentB,
     uint8_t inkR, uint8_t inkG, uint8_t inkB, LONG& outKnobMinX, LONG& outKnobMaxX);
