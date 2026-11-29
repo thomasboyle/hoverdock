@@ -13083,7 +13083,7 @@ void DockApp::UpdateDragGhostVisual(float screenLeft, float screenTop, float opa
         return;
     }
 
-    const POINT destination{std::lround(screenLeft), std::lround(screenTop)};
+    POINT destination{std::lround(screenLeft), std::lround(screenTop)};
     const BYTE alpha = static_cast<BYTE>(
         std::clamp(std::lround(std::clamp(opacity, 0.0F, 1.0F) * 255.0F), 0L, 255L));
     if (m_dragGhostStateValid &&
