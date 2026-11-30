@@ -25,6 +25,7 @@
 
 #include <Windows.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -233,6 +234,9 @@ private:
     static constexpr UINT_PTR kDragAnimTimerId = 25;
     // One-shot timer staggering non-critical boot services off the t=0 startup path.
     static constexpr UINT_PTR kDeferredBootTimerId = 26;
+    // Fans page animation cadence (~60 Hz while Fans page is open; 0% CPU when closed).
+    static constexpr UINT_PTR kQsFansAnimTimerId = 27;
+    static constexpr UINT kQsFansAnimIntervalMs = 16;
     static constexpr UINT kDeferredBootDelayMs = 1500;
     static constexpr UINT kQsChevronFadeIntervalMs = 16;
     static constexpr float kQsChevronFadeMs = 140.0F;
@@ -349,6 +353,9 @@ private:
         FanIdentify,
         FanRescan,
         FanEnableElevated,
+        FanCurveToggle,
+        FanCurveGraph,
+        FanCurveReset,
         // System Tray page row arrow: opens the item's menu (its right-click).
         TrayIconOptions,
         // Wi-Fi page "Run Speed Test" row.
@@ -505,6 +512,13 @@ private:
     void CommitQuickSettingsMediaSeek();
     void AdjustCaptureGain(float delta);
     void ApplyQuickSettingsCommand(const TrayFlyoutHit& hit, UINT message);
+    void SyncFansAnimTimer() noexcept;
+    void StepFansAnim();
+    void ScrollFansList(int wheelDelta);
+    bool BeginFanCurveDrag(int fanIndex, const RECT& graphBounds, POINT clientPoint);
+    void UpdateFanCurveDrag(POINT clientPoint);
+    void EndFanCurveDrag(bool commit);
+    void UpdateFanCurveHover(POINT clientPoint);
     void DrainBrightnessWheel();
     void ScrollBrightness(int delta);
     void RefreshBrightnessAsync();
@@ -1537,6 +1551,30 @@ private:
     uint8_t m_qsFansStatusInkR = 0;
     uint8_t m_qsFansStatusInkG = 0;
     uint8_t m_qsFansStatusInkB = 0;
+    // Fans page smooth scrolling, per-fan Balanced curve editor & animations.
+    float m_qsFansScroll = 0.0F;
+    float m_qsFansScrollTarget = 0.0F;
+    LONG m_qsFansMaxScroll = 0;
+    RECT m_qsFansViewportRect{};
+    std::vector<uint8_t> m_qsFansListScratch;
+    int m_qsFanCurveExpanded = -1;
+    int m_qsFanCurveAnimIndex = -1;
+    float m_qsFanCurveExpand = 0.0F;
+    int m_qsFanCurveDragFan = -1;
+    int m_qsFanCurveDragPoint = -1;
+    RECT m_qsFanCurveDragGraphRect{};
+    RECT m_qsFanCurveFullGraphRect{};
+    int m_qsFanCurveHoverFan = -1;
+    int m_qsFanCurveHoverPoint = -1;
+    std::array<float, fan_policy::kCustomCurvePoints> m_qsFanCurvePointPop{};
+    bool m_qsFanCurveMorphing = false;
+    int m_qsFanCurveMorphFan = -1;
+    float m_qsFanCurveMorphT = 1.0F;
+    fan_policy::FanCurveArray m_qsFanCurveMorphFrom = fan_policy::kCurveBalanced;
+    fan_policy::FanCurveArray m_qsFanCurveMorphTo = fan_policy::kCurveBalanced;
+    std::array<float, fan_policy::kMaxFans> m_qsFanSpinAngle{};
+    float m_qsFanPulsePhase = 0.0F;
+    ULONGLONG m_qsFansAnimLastMs = 0;
     // When true, LayoutQuickSettings paints meter/scrub tracks at empty levels and
     // records their rects for PaintOverflowLiveFast.
     bool m_qsPaintUnderlayPass = false;

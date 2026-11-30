@@ -34,6 +34,9 @@ struct FanChannelSnapshot {
     int maxPercent = 100;     // Hardware maximum supported %
     int pairedTach = -1;      // Paired tachometer index (for Super I/O identification)
     int identifyDeltaRpm = 0; // Measured RPM delta from last Identify pulse
+    int currentTempC = -1;    // Live control temperature (C) driving curve evaluation
+    bool hasCustomCurve = false;
+    fan_policy::FanCurveArray customCurve = fan_policy::kCurveBalanced;
     bool controllable = false;
     bool identifying = false;
 
@@ -80,6 +83,13 @@ void SetFanChannelMode(int fanIndex, fan_policy::FanControlMode mode, int manual
 
 // Set every controllable fan to a preset mode (Auto / Quiet / Balanced / Performance).
 void SetAllFansMode(fan_policy::FanControlMode mode) noexcept;
+
+// Set a custom 5-point fan curve for a single fan (used when in Balanced mode).
+void SetFanChannelCurve(int fanIndex, const fan_policy::FanCurveArray& curve,
+    bool isCustom = true) noexcept;
+
+// Reset a single fan's Balanced curve back to the built-in default Balanced curve.
+void ResetFanChannelCurve(int fanIndex) noexcept;
 
 // Pulse a single fan to 85% for ~3.5 s so the user can physically identify it
 // and automatically pair its tachometer channel. Calling again cancels it.

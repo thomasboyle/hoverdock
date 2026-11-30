@@ -2,6 +2,7 @@
 // macOS/Linux clang++ and Windows MSVC with -DDOCK_BUILD_TESTS=ON).
 
 #include "FanControlPolicy.h"
+#include "FanGlyph.h"
 #include "QsLayoutPolicy.h"
 
 #include <cstdio>
@@ -203,6 +204,75 @@ void TestQsLayoutOptionalFansAndEditControls() {
     EXPECT(singleton.size() == 1U);
 }
 
+void TestCustomPerFanCurvesAndPersistence() {
+    using namespace fan_policy;
+
+    // Out-of-order / out-of-range curve normalizes cleanly with minimum temp separation.
+    FanCurveArray custom = {{{95, 110}, {10, 5}, {50, 40}, {51, 55}, {94, 95}}};
+    NormalizeFanCurve(custom, 15, 95);
+    EXPECT(custom[0].tempC >= kCurveMinTempC && custom[0].percent >= 15);
+    EXPECT(custom[4].tempC <= kCurveMaxTempC && custom[4].percent <= 95);
+    for (size_t i = 1; i < custom.size(); ++i) {
+        EXPECT(custom[i].tempC >= custom[i - 1].tempC + kCurveMinPointGapC);
+    }
+
+    // Custom curve applies ONLY in Balanced mode; other presets ignore it.
+    FanCurveArray userCurve = {{{30, 20}, {45, 50}, {60, 75}, {75, 90}, {85, 100}}};
+    EXPECT(!IsDefaultBalancedCurve(userCurve));
+    EXPECT(IsDefaultBalancedCurve(kCurveBalanced));
+    EXPECT(EvaluateFanCurveForChannel(FanControlMode::Balanced, true, userCurve, 45) == 50);
+    EXPECT(EvaluateFanCurveForChannel(FanControlMode::Balanced, false, userCurve, 45) ==
+        EvaluatePresetCurve(FanControlMode::Balanced, 45));
+    EXPECT(EvaluateFanCurveForChannel(FanControlMode::Quiet, true, userCurve, 45) ==
+        EvaluatePresetCurve(FanControlMode::Quiet, 45));
+
+    // INI round-trip preserves individual custom curves alongside legacy rules and tach pairings.
+    std::vector<SavedFanRule> rules;
+    SavedFanRule r1;
+    r1.id = L"sio:1";
+    r1.mode = FanControlMode::Balanced;
+    r1.pairedTach = 2;
+    r1.hasCustomCurve = true;
+    r1.customCurve = userCurve;
+    SavedFanRule r2;
+    r2.id = L"nvapi:0:0";
+    r2.mode = FanControlMode::Auto;
+    r2.hasCustomCurve = true;  // Retained even when temporarily set back to Auto
+    r2.customCurve = {{{35, 25}, {50, 45}, {65, 65}, {78, 85}, {88, 100}}};
+    rules.push_back(r1);
+    rules.push_back(r2);
+
+    const std::wstring formatted = FormatFanRules(rules);
+    EXPECT(formatted ==
+        L"sio:1=balanced~30:20,45:50,60:75,75:90,85:100@2;"
+        L"nvapi:0:0=auto~35:25,50:45,65:65,78:85,88:100");
+    const std::vector<SavedFanRule> parsed = ParseFanRules(formatted);
+    EXPECT(parsed.size() == 2U);
+    EXPECT(parsed[0].id == L"sio:1" && parsed[0].mode == FanControlMode::Balanced &&
+        parsed[0].pairedTach == 2 && parsed[0].hasCustomCurve && parsed[0].customCurve == userCurve);
+    EXPECT(parsed[1].id == L"nvapi:0:0" && parsed[1].mode == FanControlMode::Auto &&
+        parsed[1].hasCustomCurve && parsed[1].customCurve == r2.customCurve);
+
+    // Malformed curve spec falls back gracefully without dropping the fan rule.
+    const std::vector<SavedFanRule> fallback = ParseFanRules(L"sio:0=balanced~bad,data");
+    EXPECT(fallback.size() == 1U && fallback[0].mode == FanControlMode::Balanced &&
+        !fallback[0].hasCustomCurve);
+}
+
+void TestFanGlyphRasterizer() {
+    std::vector<uint8_t> buf(48 * 48 * 4, 0);
+    fan_glyph::PaintFanGlyph(buf.data(), 48, 48, 24.0F, 24.0F, 9.5F, 255, 255, 255, 1.0F, 0.0F);
+    // Solid center hub has high alpha.
+    EXPECT(buf[(24 * 48 + 24) * 4 + 3] > 200U);
+    // Outside radius stays transparent.
+    EXPECT(buf[(4 * 48 + 4) * 4 + 3] == 0U);
+
+    // Rotated glyph produces a different blade silhouette than unrotated.
+    std::vector<uint8_t> rot(48 * 48 * 4, 0);
+    fan_glyph::PaintFanGlyph(rot.data(), 48, 48, 24.0F, 24.0F, 9.5F, 255, 255, 255, 1.0F, 0.45F);
+    EXPECT(rot != buf);
+}
+
 }  // namespace
 
 int main() {
@@ -212,6 +282,8 @@ int main() {
     TestSuperIoAndLaptopEcDecoding();
     TestFanRulesIniRoundTrip();
     TestQsLayoutOptionalFansAndEditControls();
+    TestCustomPerFanCurvesAndPersistence();
+    TestFanGlyphRasterizer();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "%d FanControlPolicy test assertion(s) failed.\n", g_failures);

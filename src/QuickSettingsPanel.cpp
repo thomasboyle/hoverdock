@@ -3181,8 +3181,183 @@ void PaintMediaGlyph(uint8_t* dest, int destWidth, int destHeight, MediaGlyph gl
 }
 
 void PaintFanGlyph(uint8_t* dest, int destWidth, int destHeight, float cx, float cy,
-    float radius, uint8_t red, uint8_t green, uint8_t blue, float alpha = 1.0F) {
-    fan_glyph::PaintFanGlyph(dest, destWidth, destHeight, cx, cy, radius, red, green, blue, alpha);
+    float radius, uint8_t red, uint8_t green, uint8_t blue, float alpha = 1.0F,
+    float angleRad = 0.0F) {
+    fan_glyph::PaintFanGlyph(dest, destWidth, destHeight, cx, cy, radius, red, green, blue, alpha,
+        angleRad);
+}
+
+inline void BlendPixelPremulFast(uint8_t* dest, int width, int height, int x, int y,
+    uint8_t red, uint8_t green, uint8_t blue, float alpha) noexcept {
+    if (x < 0 || y < 0 || x >= width || y >= height || alpha <= 0.002F) {
+        return;
+    }
+    const uint32_t cov = static_cast<uint32_t>(std::clamp(alpha, 0.0F, 1.0F) * 255.0F + 0.5F);
+    if (cov == 0U) {
+        return;
+    }
+    const uint32_t inv = 255U - cov;
+    uint8_t* dst = dest + (static_cast<size_t>(y) * static_cast<size_t>(width) +
+        static_cast<size_t>(x)) * 4U;
+    dst[0] = fan_glyph::detail::Div255Round(static_cast<uint32_t>(blue) * cov + static_cast<uint32_t>(dst[0]) * inv);
+    dst[1] = fan_glyph::detail::Div255Round(static_cast<uint32_t>(green) * cov + static_cast<uint32_t>(dst[1]) * inv);
+    dst[2] = fan_glyph::detail::Div255Round(static_cast<uint32_t>(red) * cov + static_cast<uint32_t>(dst[2]) * inv);
+    dst[3] = fan_glyph::detail::Div255Round(255U * cov + static_cast<uint32_t>(dst[3]) * inv);
+}
+
+// Crisp anti-aliased line segment with rounded caps (SDF capsule).
+void DrawAaLinePremul(uint8_t* dest, int width, int height, float x0, float y0, float x1, float y1,
+    float halfThick, uint8_t red, uint8_t green, uint8_t blue, float alpha) noexcept {
+    if (dest == nullptr || width <= 0 || height <= 0 || alpha <= 0.002F) {
+        return;
+    }
+    const float pad = halfThick + 1.5F;
+    const int minX = std::max(0, static_cast<int>(std::floor(std::min(x0, x1) - pad)));
+    const int maxX = std::min(width - 1, static_cast<int>(std::ceil(std::max(x0, x1) + pad)));
+    const int minY = std::max(0, static_cast<int>(std::floor(std::min(y0, y1) - pad)));
+    const int maxY = std::min(height - 1, static_cast<int>(std::ceil(std::max(y0, y1) + pad)));
+    const float vx = x1 - x0;
+    const float vy = y1 - y0;
+    const float vLen2 = vx * vx + vy * vy;
+    const float invLen2 = vLen2 > 1.0e-5F ? (1.0F / vLen2) : 0.0F;
+    for (int y = minY; y <= maxY; ++y) {
+        const float py = static_cast<float>(y) + 0.5F - y0;
+        for (int x = minX; x <= maxX; ++x) {
+            const float px = static_cast<float>(x) + 0.5F - x0;
+            const float t = invLen2 > 0.0F ? std::clamp((px * vx + py * vy) * invLen2, 0.0F, 1.0F) : 0.0F;
+            const float dx = px - vx * t;
+            const float dy = py - vy * t;
+            const float dist = std::sqrt(dx * dx + dy * dy);
+            const float cov = std::clamp(halfThick + 0.5F - dist, 0.0F, 1.0F);
+            if (cov > 0.002F) {
+                BlendPixelPremulFast(dest, width, height, x, y, red, green, blue, cov * alpha);
+            }
+        }
+    }
+}
+
+void DrawFilledCircleColorPremul(uint8_t* dest, int width, int height, float cx, float cy,
+    float radius, uint8_t red, uint8_t green, uint8_t blue, float alpha) noexcept {
+    if (dest == nullptr || width <= 0 || height <= 0 || radius <= 0.2F || alpha <= 0.002F) {
+        return;
+    }
+    const int minX = std::max(0, static_cast<int>(std::floor(cx - radius - 1.5F)));
+    const int maxX = std::min(width - 1, static_cast<int>(std::ceil(cx + radius + 1.5F)));
+    const int minY = std::max(0, static_cast<int>(std::floor(cy - radius - 1.5F)));
+    const int maxY = std::min(height - 1, static_cast<int>(std::ceil(cy + radius + 1.5F)));
+    for (int y = minY; y <= maxY; ++y) {
+        const float dy = static_cast<float>(y) + 0.5F - cy;
+        const float dy2 = dy * dy;
+        for (int x = minX; x <= maxX; ++x) {
+            const float dx = static_cast<float>(x) + 0.5F - cx;
+            const float dist = std::sqrt(dx * dx + dy2);
+            const float cov = std::clamp(radius + 0.5F - dist, 0.0F, 1.0F);
+            if (cov > 0.002F) {
+                BlendPixelPremulFast(dest, width, height, x, y, red, green, blue, cov * alpha);
+            }
+        }
+    }
+}
+
+void DrawRingPremul(uint8_t* dest, int width, int height, float cx, float cy,
+    float radius, float strokeHalf, uint8_t red, uint8_t green, uint8_t blue, float alpha) noexcept {
+    if (dest == nullptr || width <= 0 || height <= 0 || radius <= 0.2F || alpha <= 0.002F) {
+        return;
+    }
+    const float outer = radius + strokeHalf + 1.5F;
+    const int minX = std::max(0, static_cast<int>(std::floor(cx - outer)));
+    const int maxX = std::min(width - 1, static_cast<int>(std::ceil(cx + outer)));
+    const int minY = std::max(0, static_cast<int>(std::floor(cy - outer)));
+    const int maxY = std::min(height - 1, static_cast<int>(std::ceil(cy + outer)));
+    for (int y = minY; y <= maxY; ++y) {
+        const float dy = static_cast<float>(y) + 0.5F - cy;
+        const float dy2 = dy * dy;
+        for (int x = minX; x <= maxX; ++x) {
+            const float dx = static_cast<float>(x) + 0.5F - cx;
+            const float dist = std::sqrt(dx * dx + dy2);
+            const float ringDist = std::abs(dist - radius);
+            const float cov = std::clamp(strokeHalf + 0.5F - ringDist, 0.0F, 1.0F);
+            if (cov > 0.002F) {
+                BlendPixelPremulFast(dest, width, height, x, y, red, green, blue, cov * alpha);
+            }
+        }
+    }
+}
+
+// Smooth vertical accent gradient underneath a piecewise-linear fan curve.
+void FillCurveAreaGradientPremul(uint8_t* dest, int width, int height, const RECT& plot,
+    const float* xs, const float* ys, size_t count, uint8_t red, uint8_t green, uint8_t blue,
+    float topAlpha, float bottomAlpha) noexcept {
+    if (dest == nullptr || count == 0 || plot.right <= plot.left || plot.bottom <= plot.top) {
+        return;
+    }
+    const int x0 = std::max(0, static_cast<int>(plot.left));
+    const int x1 = std::min(width - 1, static_cast<int>(plot.right));
+    const int yTop = std::max(0, static_cast<int>(plot.top));
+    const int yBot = std::min(height - 1, static_cast<int>(plot.bottom));
+    const float invH = 1.0F / static_cast<float>(std::max(1L, plot.bottom - plot.top));
+    for (int x = x0; x <= x1; ++x) {
+        const float fx = static_cast<float>(x) + 0.5F;
+        float curveY = ys[count - 1];
+        if (fx <= xs[0]) {
+            curveY = ys[0];
+        } else if (fx < xs[count - 1]) {
+            for (size_t i = 0; i + 1 < count; ++i) {
+                if (fx <= xs[i + 1]) {
+                    const float span = xs[i + 1] - xs[i];
+                    const float u = span > 1.0e-4F ? std::clamp((fx - xs[i]) / span, 0.0F, 1.0F) : 0.0F;
+                    curveY = ys[i] + (ys[i + 1] - ys[i]) * u;
+                    break;
+                }
+            }
+        }
+        const int yStart = std::max(yTop, static_cast<int>(std::floor(curveY - 1.0F)));
+        for (int y = yStart; y <= yBot; ++y) {
+            const float fy = static_cast<float>(y) + 0.5F;
+            const float edgeCov = std::clamp(fy - curveY + 0.5F, 0.0F, 1.0F);
+            if (edgeCov <= 0.002F) {
+                continue;
+            }
+            const float gradT = std::clamp((fy - curveY) * invH, 0.0F, 1.0F);
+            const float a = (topAlpha + (bottomAlpha - topAlpha) * gradT) * edgeCov;
+            BlendPixelPremulFast(dest, width, height, x, y, red, green, blue, a);
+        }
+    }
+}
+
+// Compute inner plot coordinates inside a fan-curve graph card (leaving room
+// for micro axis labels on the left and bottom). Shared by renderer and drag hit-test.
+[[nodiscard]] RECT FanCurvePlotRect(const RECT& graphBounds, float scale) noexcept {
+    const LONG padL = static_cast<LONG>(std::lround(26.0F * scale));
+    const LONG padR = static_cast<LONG>(std::lround(10.0F * scale));
+    const LONG padT = static_cast<LONG>(std::lround(10.0F * scale));
+    const LONG padB = static_cast<LONG>(std::lround(18.0F * scale));
+    RECT plot{
+        graphBounds.left + padL,
+        graphBounds.top + padT,
+        graphBounds.right - padR,
+        graphBounds.bottom - padB,
+    };
+    if (plot.right <= plot.left + 8L) {
+        plot.right = plot.left + 8L;
+    }
+    if (plot.bottom <= plot.top + 8L) {
+        plot.bottom = plot.top + 8L;
+    }
+    return plot;
+}
+
+[[nodiscard]] float FanCurveTempToX(const RECT& plot, float tempC) noexcept {
+    const float u = std::clamp(
+        (tempC - static_cast<float>(fan_policy::kCurveMinTempC)) /
+            static_cast<float>(fan_policy::kCurveMaxTempC - fan_policy::kCurveMinTempC),
+        0.0F, 1.0F);
+    return static_cast<float>(plot.left) + u * static_cast<float>(plot.right - plot.left);
+}
+
+[[nodiscard]] float FanCurvePctToY(const RECT& plot, float pct) noexcept {
+    const float u = std::clamp(pct / 100.0F, 0.0F, 1.0F);
+    return static_cast<float>(plot.bottom) - u * static_cast<float>(plot.bottom - plot.top);
 }
 
 // Small macOS Edit Controls corner badge: circular pill with a '-' or '+' sign.
@@ -3915,8 +4090,21 @@ void DockApp::OpenQuickSettingsPage(QuickSettingsPage page) {
         RequestTrayIconsAsync();
     }
     if (page == QuickSettingsPage::Fans || previous == QuickSettingsPage::Fans) {
+        if (page == QuickSettingsPage::Fans) {
+            m_qsFansScroll = 0.0F;
+            m_qsFansScrollTarget = 0.0F;
+            m_qsFanCurveDragFan = -1;
+            m_qsFanCurveDragPoint = -1;
+            m_qsFanCurveHoverFan = -1;
+            m_qsFanCurveHoverPoint = -1;
+            m_qsFanCurveExpanded = -1;
+            m_qsFanCurveAnimIndex = -1;
+            m_qsFanCurveExpand = 0.0F;
+            m_qsFanCurveMorphing = false;
+        }
         ApplyQuickSettingsFans(m_qsCache);
         SyncFanWorkerVisibility();
+        SyncFansAnimTimer();
     }
     if (page == QuickSettingsPage::Bluetooth) {
         m_lastBluetoothUiAt = QpcSeconds();
@@ -3959,7 +4147,18 @@ void DockApp::CloseQuickSettingsPage() {
         }
     }
     if (leaving == QuickSettingsPage::Fans || back == QuickSettingsPage::Fans) {
+        if (leaving == QuickSettingsPage::Fans) {
+            m_qsFanCurveDragFan = -1;
+            m_qsFanCurveDragPoint = -1;
+            m_qsFanCurveHoverFan = -1;
+            m_qsFanCurveHoverPoint = -1;
+            m_qsFanCurveExpanded = -1;
+            m_qsFanCurveAnimIndex = -1;
+            m_qsFanCurveExpand = 0.0F;
+            m_qsFanCurveMorphing = false;
+        }
         SyncFanWorkerVisibility();
+        SyncFansAnimTimer();
     }
     // Same as OpenQuickSettingsPage: reuse glass; do not sync-paint on the
     // hook thread.
@@ -3994,6 +4193,9 @@ void DockApp::ApplyQuickSettingsSlider(TrayFlyoutHitKind kind, const RECT& track
                 const int pct = fan_policy::ClampPercent(
                     static_cast<int>(std::lround(level * 100.0F)), fan.minPercent, fan.maxPercent);
                 if (fan.mode != fan_policy::FanControlMode::Manual || fan.targetPercent != pct) {
+                    if (m_qsFanCurveExpanded == index) {
+                        m_qsFanCurveExpanded = -1;
+                    }
                     fan.mode = fan_policy::FanControlMode::Manual;
                     fan.targetPercent = pct;
                     fan.currentPercent = pct;
@@ -4112,6 +4314,12 @@ void DockApp::PaintQuickSettings(uint8_t* pixels, int width, int height, HDC mem
     }
     if (m_qsTrayStatusValid) {
         OffsetRect(&m_qsTrayStatusRect, shadowMargin, shadowMargin);
+    }
+    if (m_qsPage == QuickSettingsPage::Fans) {
+        OffsetRect(&m_qsFansViewportRect, shadowMargin, shadowMargin);
+        if (!IsRectEmpty(&m_qsFanCurveFullGraphRect)) {
+            OffsetRect(&m_qsFanCurveFullGraphRect, shadowMargin, shadowMargin);
+        }
     }
     if (m_qsFansStatusValid) {
         OffsetRect(&m_qsFansStatusRect, shadowMargin, shadowMargin);
@@ -4391,28 +4599,284 @@ std::wstring DockApp::FansTileStatusText() const {
         return snap.initialized ? (snap.needsElevatedHelper ? L"Setup needed" : L"No fans")
                                 : L"Tap to open";
     }
-    int maxRpm = -1;
-    int activePct = -1;
     fan_policy::FanControlMode activeMode = fan_policy::FanControlMode::Auto;
     for (const FanChannelSnapshot& fan : snap.fans) {
-        if (fan.rpm > maxRpm) {
-            maxRpm = fan.rpm;
-        }
-        if (fan.mode != fan_policy::FanControlMode::Auto && activeMode == fan_policy::FanControlMode::Auto) {
+        if (fan.controllable && fan.mode != fan_policy::FanControlMode::Auto) {
             activeMode = fan.mode;
-            activePct = fan.currentPercent >= 0 ? fan.currentPercent : fan.targetPercent;
+            break;
         }
     }
-    std::wstring prefix = activeMode == fan_policy::FanControlMode::Manual && activePct >= 0
-        ? (std::to_wstring(activePct) + L"%")
-        : std::wstring(fan_policy::ModeLabel(activeMode));
-    if (maxRpm > 0) {
-        return prefix + L" \u00B7 " + std::to_wstring(maxRpm) + L" RPM";
+    return std::wstring(fan_policy::ModeLabel(activeMode));
+}
+
+void DockApp::SyncFansAnimTimer() noexcept {
+    if (m_overflowWindow == nullptr) {
+        return;
     }
-    if (activePct >= 0 && activeMode != fan_policy::FanControlMode::Manual) {
-        return prefix + L" \u00B7 " + std::to_wstring(activePct) + L"%";
+    if (IsOverflowOpen() && m_qsPage == QuickSettingsPage::Fans) {
+        m_qsFansAnimLastMs = GetTickCount64();
+        SetTimer(m_overflowWindow, kQsFansAnimTimerId, kQsFansAnimIntervalMs, nullptr);
+    } else {
+        KillTimer(m_overflowWindow, kQsFansAnimTimerId);
     }
-    return prefix;
+}
+
+void DockApp::ScrollFansList(int wheelDelta) {
+    if (m_qsFansMaxScroll <= 0 || wheelDelta == 0) {
+        return;
+    }
+    const float scale = static_cast<float>(HostDpi() == 0 ? 96U : HostDpi()) / 96.0F;
+    const float step = (static_cast<float>(wheelDelta) / static_cast<float>(WHEEL_DELTA)) * 62.0F * scale;
+    m_qsFansScrollTarget = std::clamp(m_qsFansScrollTarget - step, 0.0F,
+        static_cast<float>(m_qsFansMaxScroll));
+    SyncFansAnimTimer();
+    QueueOverflowPaint(false);
+}
+
+bool DockApp::BeginFanCurveDrag(int fanIndex, const RECT& graphBounds, POINT clientPoint) {
+    if (fanIndex < 0 || static_cast<size_t>(fanIndex) >= m_qsCache.fans.fans.size()) {
+        return false;
+    }
+    const FanChannelSnapshot& fan = m_qsCache.fans.fans[static_cast<size_t>(fanIndex)];
+    if (!fan.controllable || fan.mode != fan_policy::FanControlMode::Balanced) {
+        return false;
+    }
+    const float scale = static_cast<float>(HostDpi() == 0 ? 96U : HostDpi()) / 96.0F;
+    const RECT fullGraph = !IsRectEmpty(&m_qsFanCurveFullGraphRect) ? m_qsFanCurveFullGraphRect : graphBounds;
+    const RECT plot = FanCurvePlotRect(fullGraph, scale);
+    int bestPoint = 0;
+    float bestDist2 = 1.0e12F;
+    for (size_t i = 0; i < fan.customCurve.size(); ++i) {
+        const float px = FanCurveTempToX(plot, static_cast<float>(fan.customCurve[i].tempC));
+        const float py = FanCurvePctToY(plot, static_cast<float>(fan.customCurve[i].percent));
+        const float dx = static_cast<float>(clientPoint.x) - px;
+        const float dy = static_cast<float>(clientPoint.y) - py;
+        const float d2 = dx * dx + dy * dy;
+        if (d2 < bestDist2) {
+            bestDist2 = d2;
+            bestPoint = static_cast<int>(i);
+        }
+    }
+    m_qsFanCurveMorphing = false;
+    m_qsFanCurveDragFan = fanIndex;
+    m_qsFanCurveDragPoint = bestPoint;
+    m_qsFanCurveDragGraphRect = fullGraph;
+    m_qsFanCurveHoverFan = fanIndex;
+    m_qsFanCurveHoverPoint = bestPoint;
+    UpdateFanCurveDrag(clientPoint);
+    SyncFansAnimTimer();
+    return true;
+}
+
+void DockApp::UpdateFanCurveDrag(POINT clientPoint) {
+    if (m_qsFanCurveDragFan < 0 || m_qsFanCurveDragPoint < 0 ||
+        static_cast<size_t>(m_qsFanCurveDragFan) >= m_qsCache.fans.fans.size() ||
+        static_cast<size_t>(m_qsFanCurveDragPoint) >= fan_policy::kCustomCurvePoints) {
+        return;
+    }
+    FanChannelSnapshot& fan = m_qsCache.fans.fans[static_cast<size_t>(m_qsFanCurveDragFan)];
+    const float scale = static_cast<float>(HostDpi() == 0 ? 96U : HostDpi()) / 96.0F;
+    const RECT plot = FanCurvePlotRect(m_qsFanCurveDragGraphRect, scale);
+    const float u = std::clamp(
+        static_cast<float>(clientPoint.x - plot.left) /
+            static_cast<float>(std::max(1L, plot.right - plot.left)),
+        0.0F, 1.0F);
+    const float v = std::clamp(
+        static_cast<float>(plot.bottom - clientPoint.y) /
+            static_cast<float>(std::max(1L, plot.bottom - plot.top)),
+        0.0F, 1.0F);
+
+    const size_t pt = static_cast<size_t>(m_qsFanCurveDragPoint);
+    int minTemp = fan_policy::kCurveMinTempC;
+    int maxTemp = fan_policy::kCurveMaxTempC;
+    if (pt > 0) {
+        minTemp = std::min(maxTemp, fan.customCurve[pt - 1].tempC + fan_policy::kCurveMinPointGapC);
+    }
+    if (pt + 1 < fan.customCurve.size()) {
+        maxTemp = std::max(minTemp, fan.customCurve[pt + 1].tempC - fan_policy::kCurveMinPointGapC);
+    }
+    const int tempC = std::clamp(
+        static_cast<int>(std::lround(static_cast<float>(fan_policy::kCurveMinTempC) +
+            u * static_cast<float>(fan_policy::kCurveMaxTempC - fan_policy::kCurveMinTempC))),
+        minTemp, maxTemp);
+    const int pct = fan_policy::ClampPercent(
+        static_cast<int>(std::lround(v * 100.0F)), fan.minPercent, fan.maxPercent);
+
+    if (fan.customCurve[pt].tempC != tempC || fan.customCurve[pt].percent != pct) {
+        fan.customCurve[pt].tempC = tempC;
+        fan.customCurve[pt].percent = pct;
+        fan.hasCustomCurve = !fan_policy::IsDefaultBalancedCurve(fan.customCurve);
+        QueueOverflowPaint(false);
+    }
+}
+
+void DockApp::EndFanCurveDrag(bool commit) {
+    const int fanIndex = m_qsFanCurveDragFan;
+    m_qsFanCurveDragFan = -1;
+    m_qsFanCurveDragPoint = -1;
+    if (commit && fanIndex >= 0 && static_cast<size_t>(fanIndex) < m_qsCache.fans.fans.size()) {
+        const FanChannelSnapshot& fan = m_qsCache.fans.fans[static_cast<size_t>(fanIndex)];
+        if (fan.controllable) {
+            SetFanChannelCurve(fanIndex, fan.customCurve, true);
+            SyncFanConfigToIni();
+        }
+    }
+    QueueOverflowPaint(false);
+}
+
+void DockApp::UpdateFanCurveHover(POINT clientPoint) {
+    int nextFan = -1;
+    int nextPoint = -1;
+    const float scale = static_cast<float>(HostDpi() == 0 ? 96U : HostDpi()) / 96.0F;
+    const float hitR = 14.0F * scale;
+    const float hitR2 = hitR * hitR;
+    for (const TrayFlyoutHit& h : m_overflowHits) {
+        if (h.kind != TrayFlyoutHitKind::FanCurveGraph) {
+            continue;
+        }
+        if (PtInRect(&h.bounds, clientPoint) == FALSE) {
+            continue;
+        }
+        if (h.index < 0 || static_cast<size_t>(h.index) >= m_qsCache.fans.fans.size()) {
+            continue;
+        }
+        const FanChannelSnapshot& fan = m_qsCache.fans.fans[static_cast<size_t>(h.index)];
+        const RECT fullGraph = !IsRectEmpty(&m_qsFanCurveFullGraphRect) ? m_qsFanCurveFullGraphRect : h.bounds;
+        const RECT plot = FanCurvePlotRect(fullGraph, scale);
+        float bestD2 = hitR2;
+        for (size_t i = 0; i < fan.customCurve.size(); ++i) {
+            const float px = FanCurveTempToX(plot, static_cast<float>(fan.customCurve[i].tempC));
+            const float py = FanCurvePctToY(plot, static_cast<float>(fan.customCurve[i].percent));
+            const float dx = static_cast<float>(clientPoint.x) - px;
+            const float dy = static_cast<float>(clientPoint.y) - py;
+            const float d2 = dx * dx + dy * dy;
+            if (d2 < bestD2) {
+                bestD2 = d2;
+                nextFan = h.index;
+                nextPoint = static_cast<int>(i);
+            }
+        }
+        break;
+    }
+    m_qsFanCurveHoverFan = nextFan;
+    m_qsFanCurveHoverPoint = nextPoint;
+}
+
+void DockApp::StepFansAnim() {
+    if (!IsOverflowOpen() || m_qsPage != QuickSettingsPage::Fans) {
+        if (m_overflowWindow != nullptr) {
+            KillTimer(m_overflowWindow, kQsFansAnimTimerId);
+        }
+        return;
+    }
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG elapsedMs = now >= m_qsFansAnimLastMs ? (now - m_qsFansAnimLastMs) : 16ULL;
+    const float dt = std::clamp(static_cast<float>(elapsedMs) / 1000.0F, 0.004F, 0.05F);
+
+    bool highRate = false;
+
+    // Auto-collapse curve drawer if the fan left Balanced mode (e.g. Manual slider drag).
+    if (m_qsFanCurveExpanded >= 0) {
+        if (static_cast<size_t>(m_qsFanCurveExpanded) >= m_qsCache.fans.fans.size() ||
+            m_qsCache.fans.fans[static_cast<size_t>(m_qsFanCurveExpanded)].mode !=
+                fan_policy::FanControlMode::Balanced) {
+            m_qsFanCurveExpanded = -1;
+        }
+    }
+
+    // Smooth curve drawer expand / collapse.
+    const float expandTarget = m_qsFanCurveExpanded >= 0 ? 1.0F : 0.0F;
+    if (m_qsFanCurveExpanded >= 0) {
+        m_qsFanCurveAnimIndex = m_qsFanCurveExpanded;
+    }
+    if (std::abs(m_qsFanCurveExpand - expandTarget) > 0.004F) {
+        const float k = 1.0F - std::exp(-dt * 15.5F);
+        m_qsFanCurveExpand += (expandTarget - m_qsFanCurveExpand) * k;
+        highRate = true;
+    } else if (m_qsFanCurveExpand != expandTarget) {
+        m_qsFanCurveExpand = expandTarget;
+        if (expandTarget == 0.0F) {
+            m_qsFanCurveAnimIndex = -1;
+        }
+        highRate = true;
+    }
+
+    // Smooth curve Reset morph animation.
+    if (m_qsFanCurveMorphing) {
+        m_qsFanCurveMorphT = std::min(1.0F, m_qsFanCurveMorphT + dt / 0.26F);
+        if (m_qsFanCurveMorphT >= 1.0F) {
+            m_qsFanCurveMorphing = false;
+        }
+        highRate = true;
+    }
+
+    // Smooth point hover/drag pop spring.
+    for (size_t i = 0; i < fan_policy::kCustomCurvePoints; ++i) {
+        const bool isDragged = (m_qsFanCurveDragPoint == static_cast<int>(i));
+        const bool isHovered = (m_qsFanCurveHoverPoint == static_cast<int>(i));
+        const float target = isDragged ? 1.0F : (isHovered ? 0.65F : 0.0F);
+        if (std::abs(m_qsFanCurvePointPop[i] - target) > 0.005F) {
+            m_qsFanCurvePointPop[i] += (target - m_qsFanCurvePointPop[i]) * (1.0F - std::exp(-dt * 20.0F));
+            highRate = true;
+        } else if (m_qsFanCurvePointPop[i] != target) {
+            m_qsFanCurvePointPop[i] = target;
+            highRate = true;
+        }
+    }
+
+    // Smooth scroll easing.
+    const float maxScrollF = static_cast<float>(std::max(0L, m_qsFansMaxScroll));
+    m_qsFansScrollTarget = std::clamp(m_qsFansScrollTarget, 0.0F, maxScrollF);
+    if (std::abs(m_qsFansScroll - m_qsFansScrollTarget) > 0.35F) {
+        m_qsFansScroll += (m_qsFansScrollTarget - m_qsFansScroll) * (1.0F - std::exp(-dt * 18.0F));
+        highRate = true;
+    } else if (m_qsFansScroll != m_qsFansScrollTarget) {
+        m_qsFansScroll = m_qsFansScrollTarget;
+        highRate = true;
+    }
+
+    if (m_qsFanCurveDragPoint >= 0 || m_qsCache.fans.anyIdentifyActive) {
+        highRate = true;
+    }
+
+    // Steady-state spinning fan blades + breathing live dot run at ~30fps to stay feather-light.
+    if (!highRate && elapsedMs < 32ULL) {
+        return;
+    }
+    m_qsFansAnimLastMs = now;
+
+    // Advance live spinning fan angles proportional to RPM / duty %.
+    bool anyVisualMotion = highRate;
+    const size_t fanCount = std::min(m_qsCache.fans.fans.size(), m_qsFanSpinAngle.size());
+    for (size_t i = 0; i < fanCount; ++i) {
+        const FanChannelSnapshot& fan = m_qsCache.fans.fans[i];
+        float omega = 0.0F;
+        if (fan.identifying) {
+            omega = 13.5F;
+        } else if (fan.rpm > 0) {
+            omega = std::clamp(static_cast<float>(fan.rpm) / 230.0F, 1.4F, 11.0F);
+        } else {
+            const int pct = fan.mode == fan_policy::FanControlMode::Manual
+                ? fan.targetPercent : fan.currentPercent;
+            if (pct > 0) {
+                omega = 1.4F + static_cast<float>(pct) * 0.075F;
+            } else if (fan.rpm < 0) {
+                omega = 1.6F;  // gentle ambient motion when tachometer isn't reported
+            }
+        }
+        if (omega > 0.0F) {
+            m_qsFanSpinAngle[i] = std::fmod(m_qsFanSpinAngle[i] + omega * dt, 6.2831853F);
+            anyVisualMotion = true;
+        }
+    }
+    if (m_qsFanCurveAnimIndex >= 0 && m_qsFanCurveExpand > 0.01F) {
+        m_qsFanPulsePhase = std::fmod(m_qsFanPulsePhase + dt * 2.4F, 6.2831853F);
+        anyVisualMotion = true;
+    }
+
+    if (anyVisualMotion) {
+        QueueOverflowPaint(false);
+    }
 }
 
 void DockApp::SyncFanConfigToIni() {
@@ -6309,117 +6773,502 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
             y += sectionH + P(2.0F);
         }
         if (snap.fans.empty()) {
+            m_qsFansMaxScroll = 0;
+            m_qsFansScroll = 0.0F;
+            m_qsFansScrollTarget = 0.0F;
+            m_qsFansViewportRect = {};
             menuNote(snap.scanning ? L"Probing GPU, Super I/O, and laptop controllers\u2026"
                 : (snap.statusNote.empty() ? L"No fans detected" : snap.statusNote));
         } else {
-            constexpr size_t kMaxVisibleFans = 6;
-            const size_t shown = std::min(snap.fans.size(), kMaxVisibleFans);
-            for (size_t i = 0; i < shown; ++i) {
-                const FanChannelSnapshot& fan = snap.fans[i];
-                const LONG left = padding + menuInset;
-                const LONG right = panelWidth - padding - menuInset;
-                const LONG cardTop = y;
+            // Smooth cubic ease-out for the curve drawer unfold / collapse.
+            const float expandRaw = std::clamp(m_qsFanCurveExpand, 0.0F, 1.0F);
+            const float expandEased = 1.0F - (1.0F - expandRaw) * (1.0F - expandRaw) * (1.0F - expandRaw);
+            const LONG drawerFullH = P(138.0F);
+            const LONG cardGap = P(6.0F);
+
+            auto cardHeightFor = [&](size_t idx, bool targetLayout) -> LONG {
+                const FanChannelSnapshot& f = snap.fans[idx];
                 const LONG headerH = P(22.0F);
                 const LONG subH = P(16.0F);
-                const LONG sliderAreaH = fan.controllable ? P(24.0F) : P(4.0F);
-                const LONG cardH = P(8.0F) + headerH + subH + sliderAreaH + P(6.0F);
-                const RECT fanCard{padding + P(4.0F), cardTop, panelWidth - padding - P(4.0F), cardTop + cardH};
-                if (draw) {
-                    FillSquircleColorPremul(pixels, width, height, fanCard, ContentSquircleRadius(fanCard, scale),
-                        fan.identifying ? 0.14F : 0.06F,
-                        fan.identifying ? accentB : inkB,
-                        fan.identifying ? accentG : inkG,
-                        fan.identifying ? accentR : inkR);
+                const LONG sliderAreaH = f.controllable ? P(24.0F) : P(4.0F);
+                LONG h = P(8.0F) + headerH + subH + sliderAreaH + P(6.0F);
+                if (f.controllable) {
+                    if (targetLayout) {
+                        if (m_qsFanCurveExpanded == static_cast<int>(idx) ||
+                            (m_qsFanCurveAnimIndex == static_cast<int>(idx) && expandEased > 0.005F)) {
+                            h += drawerFullH;
+                        }
+                    } else if (m_qsFanCurveAnimIndex == static_cast<int>(idx) && expandEased > 0.005F) {
+                        h += static_cast<LONG>(std::lround(static_cast<float>(drawerFullH) * expandEased));
+                    }
                 }
-                // Action pills on the top-right: [Identify] and [Mode].
-                const LONG pillH = P(20.0F);
-                const LONG idW = P(56.0F);
-                const LONG modeW = P(52.0F);
-                const LONG pillGap = P(6.0F);
-                const LONG topY = cardTop + P(7.0F);
-                LONG nameRight = right - P(4.0F);
-                if (fan.controllable) {
-                    const RECT modeRect{right - modeW, topY, right, topY + pillH};
-                    const RECT idRect{modeRect.left - pillGap - idW, topY, modeRect.left - pillGap, topY + pillH};
-                    nameRight = idRect.left - P(6.0F);
-                    if (draw) {
-                        const float pillR = static_cast<float>(pillH) * 0.5F;
-                        const bool idActive = fan.identifying;
-                        FillPillColorPremul(pixels, width, height,
-                            static_cast<float>(idRect.left) + pillR, static_cast<float>(idRect.right) - pillR,
-                            0.5F * static_cast<float>(idRect.top + idRect.bottom), pillR,
-                            idActive ? 0.92F : 0.12F,
-                            idActive ? accentB : inkB, idActive ? accentG : inkG, idActive ? accentR : inkR);
-                        const bool modeActive = fan.mode != fan_policy::FanControlMode::Auto;
-                        FillPillColorPremul(pixels, width, height,
-                            static_cast<float>(modeRect.left) + pillR, static_cast<float>(modeRect.right) - pillR,
-                            0.5F * static_cast<float>(modeRect.top + modeRect.bottom), pillR,
-                            modeActive ? 0.24F : 0.12F,
-                            modeActive ? accentB : inkB, modeActive ? accentG : inkG, modeActive ? accentR : inkR);
-                    }
-                    if (draw && fan.identifying) {
-                        SetFlyoutChromeInk(onAccentR, onAccentG, onAccentB);
-                    }
-                    text(idRect, statusFont, fan.identifying ? L"Stop" : L"Identify",
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE, 255);
-                    if (draw) {
-                        SetFlyoutChromeInk(inkR, inkG, inkB);
-                    }
-                    text(modeRect, statusFont, fan_policy::ModeLabel(fan.mode),
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE, 230);
-                    push(TrayFlyoutHitKind::FanIdentify, idRect, static_cast<int>(i));
-                    push(TrayFlyoutHitKind::FanModeCycle, modeRect, static_cast<int>(i));
-                }
-                text({left, topY, nameRight, topY + headerH}, labelFont, fan.name,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, 255);
+                return h;
+            };
 
-                // Live telemetry line: backend + RPM + duty % (or Identify delta).
-                std::wstring telem = fan_policy::BackendShortName(fan.backend);
-                if (fan.rpm >= 0) {
-                    telem += L" \u00B7 " + std::to_wstring(fan.rpm) + L" RPM";
-                }
-                const int shownPct = fan.mode == fan_policy::FanControlMode::Manual
-                    ? fan.targetPercent
-                    : fan.currentPercent;
-                if (shownPct >= 0) {
-                    telem += L" \u00B7 " + std::to_wstring(shownPct) + L"%";
-                }
-                if (fan.identifying) {
-                    telem = L"Pulsing 85%";
-                    if (fan.identifyDeltaRpm > 0) {
-                        telem += L" (+" + std::to_wstring(fan.identifyDeltaRpm) + L" RPM)";
-                    }
-                } else if (fan.identifyDeltaRpm > 0) {
-                    telem += L" \u00B7 Verified";
-                }
-                text({left, topY + headerH, right, topY + headerH + subH}, statusFont, telem,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, 175);
+            LONG totalListH = 0;
+            LONG targetTotalListH = 0;
+            for (size_t i = 0; i < snap.fans.size(); ++i) {
+                totalListH += cardHeightFor(i, false) + cardGap;
+                targetTotalListH += cardHeightFor(i, true) + cardGap;
+            }
+            if (totalListH > cardGap) {
+                totalListH -= cardGap;
+            }
+            if (targetTotalListH > cardGap) {
+                targetTotalListH -= cardGap;
+            }
 
-                if (fan.controllable) {
-                    const float level = static_cast<float>(
-                        std::clamp(shownPct >= 0 ? shownPct : fan.targetPercent, 0, 100)) / 100.0F;
-                    const LONG sliderTop = topY + headerH + subH + P(3.0F);
-                    const RECT track{left, sliderTop, right, sliderTop + P(18.0F)};
-                    if (draw) {
-                        if (macosCc) {
-                            CcDrawWhitePillSlider(pixels, width, height, track.left, track.right,
-                                0.5F * static_cast<float>(track.top + track.bottom),
-                                std::max(2.0F, static_cast<float>(P(2.5F))), level);
-                        } else {
-                            CcDrawSlider(pixels, width, height, track, level, scale,
-                                accentR, accentG, accentB, inkR, inkG, inkB);
+            const LONG maxViewportH = P(356.0F);
+            const LONG viewportH = std::max(P(64.0F), std::min(targetTotalListH, maxViewportH));
+            const LONG maxScroll = std::max(0L, totalListH - viewportH);
+            m_qsFansMaxScroll = maxScroll;
+            m_qsFansScrollTarget = std::clamp(m_qsFansScrollTarget, 0.0F, static_cast<float>(maxScroll));
+            m_qsFansScroll = std::clamp(m_qsFansScroll, 0.0F, static_cast<float>(maxScroll));
+
+            const LONG viewportTop = y;
+            const LONG viewportBottom = viewportTop + viewportH;
+            m_qsFansViewportRect = {padding, viewportTop, panelWidth - padding, viewportBottom};
+            if (draw) {
+                m_qsFanCurveFullGraphRect = {};
+            }
+
+            if (draw && viewportH > 0 && width > 0) {
+                const int listW = width;
+                const int listH = static_cast<int>(viewportH);
+                const size_t listBytes = static_cast<size_t>(listW) * static_cast<size_t>(listH) * 4U;
+                m_qsFansListScratch.assign(listBytes, 0);
+                uint8_t* listBuf = m_qsFansListScratch.data();
+
+                auto listText = [&](RECT bounds, HFONT font, const std::wstring& value, UINT format, uint8_t alpha) {
+                    if (value.empty() || font == nullptr) {
+                        return;
+                    }
+                    if (bounds.bottom <= 0 || bounds.top >= listH) {
+                        return;
+                    }
+                    DrawFlyoutText(listBuf, listW, listH, bounds, font, value, format, alpha);
+                };
+                auto pushClipped = [&](TrayFlyoutHitKind kind, RECT listRect, int index) {
+                    RECT winRect = listRect;
+                    OffsetRect(&winRect, 0, viewportTop);
+                    RECT clipped{};
+                    if (IntersectRect(&clipped, &winRect, &m_qsFansViewportRect) != FALSE) {
+                        push(kind, clipped, index);
+                    }
+                };
+
+                const LONG scrollbarRoom = maxScroll > 0 ? P(7.0F) : 0L;
+                const LONG cardLeft = padding + P(4.0F);
+                const LONG cardRight = panelWidth - padding - P(4.0F) - scrollbarRoom;
+                const LONG left = cardLeft + menuInset;
+                const LONG right = cardRight - menuInset;
+                const LONG scrollPx = static_cast<LONG>(std::lround(m_qsFansScroll));
+
+                LONG localY = -scrollPx;
+                for (size_t i = 0; i < snap.fans.size(); ++i) {
+                    const FanChannelSnapshot& fan = snap.fans[i];
+                    const LONG headerH = P(22.0F);
+                    const LONG subH = P(16.0F);
+                    const LONG sliderAreaH = fan.controllable ? P(24.0F) : P(4.0F);
+                    const bool isBalanced = fan.controllable && fan.mode == fan_policy::FanControlMode::Balanced;
+                    const bool drawerVisible = fan.controllable &&
+                        m_qsFanCurveAnimIndex == static_cast<int>(i) && expandEased > 0.005F;
+                    const LONG drawerH = drawerVisible
+                        ? static_cast<LONG>(std::lround(static_cast<float>(drawerFullH) * expandEased))
+                        : 0L;
+                    const LONG cardH = P(8.0F) + headerH + subH + sliderAreaH + P(6.0F) + drawerH;
+                    const RECT fanCard{cardLeft, localY, cardRight, localY + cardH};
+
+                    if (fanCard.bottom > 0 && fanCard.top < listH) {
+                        const bool cardHighlight = fan.identifying ||
+                            (drawerVisible && m_qsFanCurveExpanded == static_cast<int>(i));
+                        FillSquircleColorPremul(listBuf, listW, listH, fanCard,
+                            ContentSquircleRadius(fanCard, scale),
+                            fan.identifying ? 0.14F : (cardHighlight ? 0.09F : 0.06F),
+                            cardHighlight ? accentB : inkB,
+                            cardHighlight ? accentG : inkG,
+                            cardHighlight ? accentR : inkR);
+
+                        // Top-right action pills: [Identify], optional [Curve] (Balanced only), [Mode].
+                        const LONG pillH = P(20.0F);
+                        const LONG idW = P(48.0F);
+                        const LONG curveW = P(46.0F);
+                        const LONG modeW = P(52.0F);
+                        const LONG pillGap = P(4.0F);
+                        const LONG topY = localY + P(7.0F);
+                        LONG nameRight = right - P(4.0F);
+                        if (fan.controllable) {
+                            const RECT modeRect{right - modeW, topY, right, topY + pillH};
+                            RECT curveRect{};
+                            LONG nextRight = modeRect.left - pillGap;
+                            if (isBalanced) {
+                                curveRect = {nextRight - curveW, topY, nextRight, topY + pillH};
+                                nextRight = curveRect.left - pillGap;
+                            }
+                            const RECT idRect{nextRight - idW, topY, nextRight, topY + pillH};
+                            nameRight = idRect.left - P(6.0F);
+
+                            const float pillR = static_cast<float>(pillH) * 0.5F;
+                            const bool idActive = fan.identifying;
+                            FillPillColorPremul(listBuf, listW, listH,
+                                static_cast<float>(idRect.left) + pillR, static_cast<float>(idRect.right) - pillR,
+                                0.5F * static_cast<float>(idRect.top + idRect.bottom), pillR,
+                                idActive ? 0.92F : 0.12F,
+                                idActive ? accentB : inkB, idActive ? accentG : inkG, idActive ? accentR : inkR);
+                            if (idActive) {
+                                SetFlyoutChromeInk(onAccentR, onAccentG, onAccentB);
+                            }
+                            listText(idRect, statusFont, fan.identifying ? L"Stop" : L"Identify",
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE, 255);
+                            restoreInk();
+                            pushClipped(TrayFlyoutHitKind::FanIdentify, idRect, static_cast<int>(i));
+
+                            if (isBalanced) {
+                                const bool curveOpen = m_qsFanCurveExpanded == static_cast<int>(i);
+                                FillPillColorPremul(listBuf, listW, listH,
+                                    static_cast<float>(curveRect.left) + pillR,
+                                    static_cast<float>(curveRect.right) - pillR,
+                                    0.5F * static_cast<float>(curveRect.top + curveRect.bottom), pillR,
+                                    curveOpen ? 0.92F : (fan.hasCustomCurve ? 0.30F : 0.18F),
+                                    accentB, accentG, accentR);
+                                if (curveOpen) {
+                                    SetFlyoutChromeInk(onAccentR, onAccentG, onAccentB);
+                                }
+                                listText(curveRect, statusFont, L"Curve",
+                                    DT_CENTER | DT_VCENTER | DT_SINGLELINE, 255);
+                                if (fan.hasCustomCurve && !curveOpen) {
+                                    DrawFilledCircleColorPremul(listBuf, listW, listH,
+                                        static_cast<float>(curveRect.right - P(5.0F)),
+                                        static_cast<float>(curveRect.top + P(5.0F)),
+                                        std::max(1.8F, 2.0F * scale), accentR, accentG, accentB, 0.96F);
+                                }
+                                restoreInk();
+                                pushClipped(TrayFlyoutHitKind::FanCurveToggle, curveRect, static_cast<int>(i));
+                            }
+
+                            const bool modeActive = fan.mode != fan_policy::FanControlMode::Auto;
+                            FillPillColorPremul(listBuf, listW, listH,
+                                static_cast<float>(modeRect.left) + pillR, static_cast<float>(modeRect.right) - pillR,
+                                0.5F * static_cast<float>(modeRect.top + modeRect.bottom), pillR,
+                                modeActive ? 0.24F : 0.12F,
+                                modeActive ? accentB : inkB, modeActive ? accentG : inkG, modeActive ? accentR : inkR);
+                            listText(modeRect, statusFont, fan_policy::ModeLabel(fan.mode),
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE, 230);
+                            pushClipped(TrayFlyoutHitKind::FanModeCycle, modeRect, static_cast<int>(i));
+                        }
+
+                        // Spinning miniature fan icon beside the fan name.
+                        const float iconR = std::max(5.5F, static_cast<float>(P(6.5F)));
+                        const float iconCx = static_cast<float>(left) + iconR;
+                        const float iconCy = static_cast<float>(topY) + static_cast<float>(headerH) * 0.5F;
+                        const bool spinAccent = fan.identifying ||
+                            (fan.controllable && fan.mode != fan_policy::FanControlMode::Auto);
+                        const float spinAngle = i < m_qsFanSpinAngle.size() ? m_qsFanSpinAngle[i] : 0.0F;
+                        PaintFanGlyph(listBuf, listW, listH, iconCx, iconCy, iconR,
+                            spinAccent ? accentR : inkR,
+                            spinAccent ? accentG : inkG,
+                            spinAccent ? accentB : inkB,
+                            spinAccent ? 0.96F : 0.72F, spinAngle);
+                        const LONG nameLeft = left + static_cast<LONG>(std::lround(iconR * 2.0F)) + P(6.0F);
+                        listText({nameLeft, topY, nameRight, topY + headerH}, labelFont, fan.name,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, 255);
+
+                        // Live telemetry line: RPM + duty % only (backend summary stays in footer).
+                        std::wstring telem;
+                        if (fan.rpm >= 0) {
+                            telem = std::to_wstring(fan.rpm) + L" RPM";
+                        }
+                        const int shownPct = fan.mode == fan_policy::FanControlMode::Manual
+                            ? fan.targetPercent
+                            : fan.currentPercent;
+                        if (shownPct >= 0) {
+                            if (!telem.empty()) {
+                                telem += L" \u00B7 ";
+                            }
+                            telem += std::to_wstring(shownPct) + L"%";
+                        }
+                        if (fan.identifying) {
+                            telem = L"Pulsing 85%";
+                            if (fan.identifyDeltaRpm > 0) {
+                                telem += L" (+" + std::to_wstring(fan.identifyDeltaRpm) + L" RPM)";
+                            }
+                        } else if (fan.identifyDeltaRpm > 0) {
+                            if (!telem.empty()) {
+                                telem += L" \u00B7 ";
+                            }
+                            telem += L"Verified";
+                        } else if (telem.empty()) {
+                            telem = fan.controllable ? L"Ready" : L"Read-only";
+                        }
+                        listText({nameLeft, topY + headerH, right, topY + headerH + subH}, statusFont, telem,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, 175);
+
+                        if (fan.controllable) {
+                            const float level = static_cast<float>(
+                                std::clamp(shownPct >= 0 ? shownPct : fan.targetPercent, 0, 100)) / 100.0F;
+                            const LONG sliderTop = topY + headerH + subH + P(3.0F);
+                            const RECT track{left, sliderTop, right, sliderTop + P(18.0F)};
+                            if (macosCc) {
+                                CcDrawWhitePillSlider(listBuf, listW, listH, track.left, track.right,
+                                    0.5F * static_cast<float>(track.top + track.bottom),
+                                    std::max(2.0F, static_cast<float>(P(2.5F))), level);
+                            } else {
+                                CcDrawSlider(listBuf, listW, listH, track, level, scale,
+                                    accentR, accentG, accentB, inkR, inkG, inkB);
+                            }
+                            pushClipped(TrayFlyoutHitKind::FanSlider, track, static_cast<int>(i));
+                        }
+
+                        // Expandable individual Fan Curve editor (Balanced mode only).
+                        if (drawerVisible && drawerH > P(12.0F)) {
+                            const LONG drawerTop = topY + headerH + subH + sliderAreaH + P(5.0F);
+                            const float revealAlpha = std::clamp(expandEased, 0.0F, 1.0F);
+                            FillRectColorPremul(listBuf, listW, listH,
+                                {left, drawerTop, right, drawerTop + 1L}, 0.14F * revealAlpha,
+                                inkB, inkG, inkR);
+
+                            // Resolve displayed curve (supports smooth Reset morph animation).
+                            std::array<float, fan_policy::kCustomCurvePoints> dispTemp{};
+                            std::array<float, fan_policy::kCustomCurvePoints> dispPct{};
+                            const bool morphThis = m_qsFanCurveMorphing &&
+                                m_qsFanCurveMorphFan == static_cast<int>(i);
+                            const float mt = std::clamp(m_qsFanCurveMorphT, 0.0F, 1.0F);
+                            const float mEase = 1.0F - (1.0F - mt) * (1.0F - mt) * (1.0F - mt);
+                            for (size_t p = 0; p < fan_policy::kCustomCurvePoints; ++p) {
+                                if (morphThis) {
+                                    dispTemp[p] = static_cast<float>(m_qsFanCurveMorphFrom[p].tempC) +
+                                        static_cast<float>(m_qsFanCurveMorphTo[p].tempC -
+                                            m_qsFanCurveMorphFrom[p].tempC) * mEase;
+                                    dispPct[p] = static_cast<float>(m_qsFanCurveMorphFrom[p].percent) +
+                                        static_cast<float>(m_qsFanCurveMorphTo[p].percent -
+                                            m_qsFanCurveMorphFrom[p].percent) * mEase;
+                                } else {
+                                    dispTemp[p] = static_cast<float>(fan.customCurve[p].tempC);
+                                    dispPct[p] = static_cast<float>(fan.customCurve[p].percent);
+                                }
+                            }
+
+                            const LONG barTop = drawerTop + P(5.0F);
+                            const LONG barH = P(19.0F);
+                            LONG headerTextRight = right;
+                            if (fan.hasCustomCurve) {
+                                const LONG resetW = P(46.0F);
+                                const RECT resetRect{right - resetW, barTop, right, barTop + barH};
+                                const float rPill = static_cast<float>(barH) * 0.5F;
+                                FillPillColorPremul(listBuf, listW, listH,
+                                    static_cast<float>(resetRect.left) + rPill,
+                                    static_cast<float>(resetRect.right) - rPill,
+                                    0.5F * static_cast<float>(resetRect.top + resetRect.bottom), rPill,
+                                    0.14F * revealAlpha, inkB, inkG, inkR);
+                                listText(resetRect, statusFont, L"Reset",
+                                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                                    static_cast<uint8_t>(std::lround(215.0F * revealAlpha)));
+                                pushClipped(TrayFlyoutHitKind::FanCurveReset, resetRect, static_cast<int>(i));
+                                headerTextRight = resetRect.left - P(6.0F);
+                            }
+
+                            std::wstring curveTitle = fan.hasCustomCurve ? L"Custom Curve" : L"Balanced Curve";
+                            const int activePt = (m_qsFanCurveDragFan == static_cast<int>(i) &&
+                                m_qsFanCurveDragPoint >= 0)
+                                ? m_qsFanCurveDragPoint
+                                : ((m_qsFanCurveHoverFan == static_cast<int>(i) && m_qsFanCurveHoverPoint >= 0)
+                                    ? m_qsFanCurveHoverPoint
+                                    : -1);
+                            if (activePt >= 0 && static_cast<size_t>(activePt) < fan.customCurve.size()) {
+                                curveTitle += L" \u00B7 " +
+                                    std::to_wstring(fan.customCurve[static_cast<size_t>(activePt)].tempC) +
+                                    L"\u00B0C \u2192 " +
+                                    std::to_wstring(fan.customCurve[static_cast<size_t>(activePt)].percent) +
+                                    L"%";
+                            } else if (fan.currentTempC >= 0) {
+                                const int evalPct = fan_policy::EvaluateFanCurveForChannel(
+                                    fan.mode, fan.hasCustomCurve, fan.customCurve,
+                                    fan.currentTempC, fan.minPercent, fan.maxPercent);
+                                curveTitle += L" \u00B7 " + std::to_wstring(fan.currentTempC) +
+                                    L"\u00B0C \u2192 " + std::to_wstring(evalPct) + L"%";
+                            }
+                            listText({left, barTop, headerTextRight, barTop + barH}, statusFont, curveTitle,
+                                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                                static_cast<uint8_t>(std::lround(200.0F * revealAlpha)));
+
+                            const LONG graphTop = barTop + barH + P(4.0F);
+                            const LONG graphMaxH = P(104.0F);
+                            const LONG graphH = std::min(graphMaxH, std::max(0L, fanCard.bottom - P(6.0F) - graphTop));
+                            if (graphH >= P(34.0F)) {
+                                const RECT graphRect{left, graphTop, right, graphTop + graphH};
+                                FillSquircleColorPremul(listBuf, listW, listH, graphRect,
+                                    std::max(6.0F, 8.0F * scale),
+                                    (light ? 0.06F : 0.18F) * revealAlpha,
+                                    light ? inkB : static_cast<uint8_t>(10),
+                                    light ? inkG : static_cast<uint8_t>(12),
+                                    light ? inkR : static_cast<uint8_t>(16));
+
+                                const RECT plot = FanCurvePlotRect(graphRect, scale);
+                                // Subtle gridlines (25/50/75% horizontal, 40/60/80 C vertical).
+                                for (const int pctTick : {0, 25, 50, 75, 100}) {
+                                    const float gy = FanCurvePctToY(plot, static_cast<float>(pctTick));
+                                    const LONG yLine = static_cast<LONG>(std::lround(gy));
+                                    FillRectColorPremul(listBuf, listW, listH,
+                                        {plot.left, yLine, plot.right, yLine + 1L},
+                                        (pctTick == 0 || pctTick == 100 ? 0.14F : 0.08F) * revealAlpha,
+                                        inkB, inkG, inkR);
+                                }
+                                for (const int tTick : {40, 60, 80}) {
+                                    const float gx = FanCurveTempToX(plot, static_cast<float>(tTick));
+                                    const LONG xLine = static_cast<LONG>(std::lround(gx));
+                                    FillRectColorPremul(listBuf, listW, listH,
+                                        {xLine, plot.top, xLine + 1L, plot.bottom},
+                                        0.08F * revealAlpha, inkB, inkG, inkR);
+                                }
+
+                                // Micro axis labels (left: 100%, 50%, 0%; bottom: 20°, 55°, 95°).
+                                const uint8_t axisAlpha = static_cast<uint8_t>(std::lround(128.0F * revealAlpha));
+                                const LONG lblH = P(12.0F);
+                                listText({graphRect.left + P(2.0F), plot.top - lblH / 2L, plot.left - P(3.0F),
+                                    plot.top + lblH / 2L}, statusFont, L"100",
+                                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE, axisAlpha);
+                                const LONG midY = (plot.top + plot.bottom) / 2L;
+                                listText({graphRect.left + P(2.0F), midY - lblH / 2L, plot.left - P(3.0F),
+                                    midY + lblH / 2L}, statusFont, L"50",
+                                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE, axisAlpha);
+                                listText({graphRect.left + P(2.0F), plot.bottom - lblH / 2L, plot.left - P(3.0F),
+                                    plot.bottom + lblH / 2L}, statusFont, L"0",
+                                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE, axisAlpha);
+                                const LONG botLblTop = plot.bottom + P(2.0F);
+                                listText({plot.left, botLblTop, plot.left + P(28.0F), graphRect.bottom},
+                                    statusFont, L"20\u00B0", DT_LEFT | DT_VCENTER | DT_SINGLELINE, axisAlpha);
+                                listText({(plot.left + plot.right) / 2L - P(16.0F), botLblTop,
+                                    (plot.left + plot.right) / 2L + P(16.0F), graphRect.bottom},
+                                    statusFont, L"58\u00B0", DT_CENTER | DT_VCENTER | DT_SINGLELINE, axisAlpha);
+                                listText({plot.right - P(28.0F), botLblTop, plot.right, graphRect.bottom},
+                                    statusFont, L"95\u00B0", DT_RIGHT | DT_VCENTER | DT_SINGLELINE, axisAlpha);
+
+                                // Compute plotted node screen coordinates.
+                                std::array<float, fan_policy::kCustomCurvePoints> px{};
+                                std::array<float, fan_policy::kCustomCurvePoints> py{};
+                                for (size_t p = 0; p < fan_policy::kCustomCurvePoints; ++p) {
+                                    px[p] = FanCurveTempToX(plot, dispTemp[p]);
+                                    py[p] = FanCurvePctToY(plot, dispPct[p]);
+                                }
+
+                                // Smooth vertical accent gradient fill underneath the curve.
+                                FillCurveAreaGradientPremul(listBuf, listW, listH, plot,
+                                    px.data(), py.data(), fan_policy::kCustomCurvePoints,
+                                    accentR, accentG, accentB,
+                                    0.30F * revealAlpha, 0.03F * revealAlpha);
+
+                                // Soft outer glow + crisp anti-aliased curve polyline (clamped extensions + segments).
+                                const float glowHalf = std::max(2.2F, 2.8F * scale);
+                                const float lineHalf = std::max(1.0F, 1.25F * scale);
+                                auto drawSeg = [&](float x0, float y0, float x1, float y1) {
+                                    DrawAaLinePremul(listBuf, listW, listH, x0, y0, x1, y1,
+                                        glowHalf, accentR, accentG, accentB, 0.22F * revealAlpha);
+                                    DrawAaLinePremul(listBuf, listW, listH, x0, y0, x1, y1,
+                                        lineHalf, accentR, accentG, accentB, 0.96F * revealAlpha);
+                                };
+                                if (px[0] > static_cast<float>(plot.left) + 0.5F) {
+                                    drawSeg(static_cast<float>(plot.left), py[0], px[0], py[0]);
+                                }
+                                for (size_t p = 0; p + 1 < fan_policy::kCustomCurvePoints; ++p) {
+                                    drawSeg(px[p], py[p], px[p + 1], py[p + 1]);
+                                }
+                                if (px.back() < static_cast<float>(plot.right) - 0.5F) {
+                                    drawSeg(px.back(), py.back(), static_cast<float>(plot.right), py.back());
+                                }
+
+                                // Live breathing operating-point marker riding on the curve.
+                                if (fan.currentTempC >= 0) {
+                                    const int livePct = fan_policy::EvaluateFanCurve(
+                                        fan.customCurve.data(), fan.customCurve.size(),
+                                        fan.currentTempC, fan.minPercent, fan.maxPercent);
+                                    const float lx = FanCurveTempToX(plot, static_cast<float>(fan.currentTempC));
+                                    const float ly = FanCurvePctToY(plot, static_cast<float>(livePct));
+                                    const LONG liveX = static_cast<LONG>(std::lround(lx));
+                                    FillRectColorPremul(listBuf, listW, listH,
+                                        {liveX, static_cast<LONG>(std::lround(ly)), liveX + 1L, plot.bottom},
+                                        0.28F * revealAlpha, accentB, accentG, accentR);
+                                    // Breathing sonar pulse ring.
+                                    const float wave = 0.5F + 0.5F * std::sin(m_qsFanPulsePhase);
+                                    const float sonarR = (4.5F + wave * 5.0F) * scale;
+                                    DrawRingPremul(listBuf, listW, listH, lx, ly, sonarR,
+                                        std::max(0.75F, 0.9F * scale), accentR, accentG, accentB,
+                                        (0.55F - 0.42F * wave) * revealAlpha);
+                                    DrawFilledCircleColorPremul(listBuf, listW, listH, lx, ly,
+                                        std::max(2.5F, 3.0F * scale), accentR, accentG, accentB,
+                                        0.98F * revealAlpha);
+                                }
+
+                                // 5 draggable control point handles with smooth hover/drag spring pop.
+                                for (size_t p = 0; p < fan_policy::kCustomCurvePoints; ++p) {
+                                    const float pop = m_qsFanCurvePointPop[p];
+                                    const float outerR = (4.2F + pop * 2.2F) * scale;
+                                    const float innerR = (2.3F + pop * 1.1F) * scale;
+                                    if (pop > 0.02F) {
+                                        DrawFilledCircleColorPremul(listBuf, listW, listH, px[p], py[p],
+                                            outerR + (3.2F * pop) * scale, accentR, accentG, accentB,
+                                            0.28F * pop * revealAlpha);
+                                    }
+                                    DrawFilledCircleColorPremul(listBuf, listW, listH, px[p], py[p],
+                                        outerR, accentR, accentG, accentB, 0.98F * revealAlpha);
+                                    DrawFilledCircleColorPremul(listBuf, listW, listH, px[p], py[p],
+                                        innerR, 255, 255, 255, 0.98F * revealAlpha);
+                                }
+
+                                if (expandEased > 0.5F && isBalanced) {
+                                    m_qsFanCurveFullGraphRect = graphRect;
+                                    OffsetRect(&m_qsFanCurveFullGraphRect, 0, viewportTop);
+                                    pushClipped(TrayFlyoutHitKind::FanCurveGraph, graphRect, static_cast<int>(i));
+                                }
+                            }
                         }
                     }
-                    push(TrayFlyoutHitKind::FanSlider, track, static_cast<int>(i));
+                    localY += cardH + cardGap;
                 }
-                y = fanCard.bottom + P(6.0F);
+
+                // Soft top/bottom alpha edge fade when scrolled so cards vanish smoothly.
+                const int fadePx = static_cast<int>(std::min(static_cast<LONG>(P(10.0F)), viewportH / 4L));
+                if (fadePx > 1 && scrollPx > 1) {
+                    for (int row = 0; row < fadePx; ++row) {
+                        const uint32_t mul = static_cast<uint32_t>(
+                            std::lround((static_cast<float>(row + 1) / static_cast<float>(fadePx + 1)) * 255.0F));
+                        uint8_t* ptr = listBuf + static_cast<size_t>(row) * static_cast<size_t>(listW) * 4U;
+                        for (int x = 0; x < listW * 4; ++x) {
+                            ptr[x] = fan_glyph::detail::Div255Round(static_cast<uint32_t>(ptr[x]) * mul);
+                        }
+                    }
+                }
+                if (fadePx > 1 && scrollPx < maxScroll - 1) {
+                    for (int row = 0; row < fadePx; ++row) {
+                        const uint32_t mul = static_cast<uint32_t>(
+                            std::lround((static_cast<float>(fadePx - row) / static_cast<float>(fadePx + 1)) * 255.0F));
+                        const int dstRow = listH - fadePx + row;
+                        uint8_t* ptr = listBuf + static_cast<size_t>(dstRow) * static_cast<size_t>(listW) * 4U;
+                        for (int x = 0; x < listW * 4; ++x) {
+                            ptr[x] = fan_glyph::detail::Div255Round(static_cast<uint32_t>(ptr[x]) * mul);
+                        }
+                    }
+                }
+
+                CompositePremul(pixels, width, height, 0, static_cast<int>(viewportTop),
+                    listBuf, listW, listH);
+
+                // Sleek translucent macOS-style overlay scrollbar thumb when scrollable.
+                if (maxScroll > 0) {
+                    const LONG thumbW = std::max(3L, P(3.5F));
+                    const LONG thumbX = panelWidth - padding - thumbW - P(1.0F);
+                    const LONG thumbH = std::max(P(24.0F),
+                        static_cast<LONG>(static_cast<long long>(viewportH) * viewportH /
+                            std::max(1L, totalListH)));
+                    const LONG thumbTravel = std::max(1L, viewportH - thumbH);
+                    const LONG thumbTop = viewportTop +
+                        static_cast<LONG>(std::lround(
+                            static_cast<float>(thumbTravel) * (m_qsFansScroll / static_cast<float>(maxScroll))));
+                    FillSquircleColorPremul(pixels, width, height,
+                        {thumbX, thumbTop, thumbX + thumbW, thumbTop + thumbH},
+                        static_cast<float>(thumbW) * 0.5F, 0.34F, inkB, inkG, inkR);
+                }
             }
-            if (snap.fans.size() > kMaxVisibleFans) {
-                text({padding + menuInset, y, panelWidth - padding - menuInset, y + sectionH}, statusFont,
-                    L"+" + std::to_wstring(snap.fans.size() - kMaxVisibleFans) + L" more fans",
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE, 155);
-                y += sectionH;
-            }
+            y = viewportBottom + P(4.0F);
         }
         if (snap.needsElevatedHelper) {
             hairline();
@@ -6587,12 +7436,14 @@ void DockApp::ApplyQuickSettingsCommand(const TrayFlyoutHit& hit, UINT message) 
     case TrayFlyoutHitKind::QsAddModule:
     case TrayFlyoutHitKind::QsRemoveModule:
     case TrayFlyoutHitKind::FanSlider:
+    case TrayFlyoutHitKind::FanCurveGraph:
     case TrayFlyoutHitKind::TrayIconOptions:
         break;
     case TrayFlyoutHitKind::FansToggle:
         // Home Fans glyph disc: toggle between BIOS Auto and Balanced curve.
         if (m_qsCache.fans.anyActiveControl || m_qsCache.fans.anyIdentifyActive) {
             SetAllFansMode(fan_policy::FanControlMode::Auto);
+            m_qsFanCurveExpanded = -1;
         } else {
             SetAllFansMode(fan_policy::FanControlMode::Balanced);
         }
@@ -6606,8 +7457,12 @@ void DockApp::ApplyQuickSettingsCommand(const TrayFlyoutHit& hit, UINT message) 
     case TrayFlyoutHitKind::FanPreset: {
         const auto mode = static_cast<fan_policy::FanControlMode>(hit.index);
         SetAllFansMode(mode);
+        if (mode != fan_policy::FanControlMode::Balanced) {
+            m_qsFanCurveExpanded = -1;
+        }
         ApplyQuickSettingsFans(m_qsCache);
         SyncFanConfigToIni();
+        SyncFansAnimTimer();
         QueueOverflowPaint();
         break;
     }
@@ -6627,9 +7482,59 @@ void DockApp::ApplyQuickSettingsCommand(const TrayFlyoutHit& hit, UINT message) 
                     case fan_policy::FanControlMode::Manual: next = fan_policy::FanControlMode::Auto; break;
                     }
                 }
+                if (next != fan_policy::FanControlMode::Balanced && m_qsFanCurveExpanded == hit.index) {
+                    m_qsFanCurveExpanded = -1;
+                }
                 SetFanChannelMode(hit.index, next);
                 ApplyQuickSettingsFans(m_qsCache);
                 SyncFanConfigToIni();
+                SyncFansAnimTimer();
+                QueueOverflowPaint();
+            }
+        }
+        break;
+    case TrayFlyoutHitKind::FanCurveToggle:
+        if (hit.index >= 0 && static_cast<size_t>(hit.index) < m_qsCache.fans.fans.size()) {
+            const FanChannelSnapshot& fan = m_qsCache.fans.fans[static_cast<size_t>(hit.index)];
+            if (fan.controllable && fan.mode == fan_policy::FanControlMode::Balanced) {
+                if (m_qsFanCurveExpanded == hit.index) {
+                    m_qsFanCurveExpanded = -1;
+                } else {
+                    m_qsFanCurveExpanded = hit.index;
+                    m_qsFanCurveAnimIndex = hit.index;
+                    m_qsFanCurveExpand = 0.0F;
+                    // Smoothly scroll the newly expanded card into comfortable view.
+                    const float scale = static_cast<float>(HostDpi() == 0 ? 96U : HostDpi()) / 96.0F;
+                    const float approxCardH = 82.0F * scale;
+                    const float approxDrawerH = 138.0F * scale;
+                    const float approxViewportH = 356.0F * scale;
+                    const float cardTop = static_cast<float>(hit.index) * approxCardH;
+                    const float cardBottom = cardTop + approxCardH + approxDrawerH;
+                    if (cardBottom > m_qsFansScrollTarget + approxViewportH) {
+                        m_qsFansScrollTarget = std::max(0.0F, cardBottom - approxViewportH);
+                    } else if (cardTop < m_qsFansScrollTarget) {
+                        m_qsFansScrollTarget = cardTop;
+                    }
+                }
+                SyncFansAnimTimer();
+                QueueOverflowPaint();
+            }
+        }
+        break;
+    case TrayFlyoutHitKind::FanCurveReset:
+        if (hit.index >= 0 && static_cast<size_t>(hit.index) < m_qsCache.fans.fans.size()) {
+            FanChannelSnapshot& fan = m_qsCache.fans.fans[static_cast<size_t>(hit.index)];
+            if (fan.controllable) {
+                m_qsFanCurveMorphFrom = fan.customCurve;
+                m_qsFanCurveMorphTo = fan_policy::kCurveBalanced;
+                m_qsFanCurveMorphFan = hit.index;
+                m_qsFanCurveMorphT = 0.0F;
+                m_qsFanCurveMorphing = true;
+                fan.customCurve = fan_policy::kCurveBalanced;
+                fan.hasCustomCurve = false;
+                ResetFanChannelCurve(hit.index);
+                SyncFanConfigToIni();
+                SyncFansAnimTimer();
                 QueueOverflowPaint();
             }
         }

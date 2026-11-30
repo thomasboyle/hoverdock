@@ -52,7 +52,16 @@ enum class FanBackendKind : uint8_t {
 struct FanCurvePoint {
     int tempC = 0;
     int percent = 0;
+
+    constexpr bool operator==(const FanCurvePoint&) const = default;
 };
+
+inline constexpr size_t kCustomCurvePoints = 5;
+using FanCurveArray = std::array<FanCurvePoint, kCustomCurvePoints>;
+
+inline constexpr int kCurveMinTempC = 20;
+inline constexpr int kCurveMaxTempC = 95;
+inline constexpr int kCurveMinPointGapC = 3;
 
 struct FanSlewState {
     int lastAppliedPct = -1;
@@ -217,6 +226,42 @@ inline constexpr auto kLutPerformance = BuildPresetLut(kCurvePerformance);
         break;
     }
     return ClampPercent(raw, minPct, maxPct);
+}
+
+inline void NormalizeFanCurve(FanCurveArray& curve, int minPct = 0, int maxPct = 100) noexcept {
+    for (FanCurvePoint& pt : curve) {
+        pt.tempC = std::clamp(pt.tempC, kCurveMinTempC, kCurveMaxTempC);
+        pt.percent = ClampPercent(pt.percent, minPct, maxPct);
+    }
+    std::sort(curve.begin(), curve.end(), [](const FanCurvePoint& a, const FanCurvePoint& b) {
+        return a.tempC < b.tempC;
+    });
+    // Forward pass: enforce minimum temperature separation between adjacent points.
+    for (size_t i = 1; i < curve.size(); ++i) {
+        const int minTemp = curve[i - 1].tempC + kCurveMinPointGapC;
+        if (curve[i].tempC < minTemp) {
+            curve[i].tempC = std::min(kCurveMaxTempC, minTemp);
+        }
+    }
+    // Backward pass: pull earlier points left if the tail was clamped against kCurveMaxTempC.
+    for (size_t i = curve.size() - 1; i > 0; --i) {
+        const int maxPrev = curve[i].tempC - kCurveMinPointGapC;
+        if (curve[i - 1].tempC > maxPrev) {
+            curve[i - 1].tempC = std::max(kCurveMinTempC, maxPrev);
+        }
+    }
+}
+
+[[nodiscard]] inline bool IsDefaultBalancedCurve(const FanCurveArray& curve) noexcept {
+    return curve == kCurveBalanced;
+}
+
+[[nodiscard]] inline int EvaluateFanCurveForChannel(FanControlMode mode, bool hasCustomCurve,
+    const FanCurveArray& customCurve, int tempC, int minPct = 0, int maxPct = 100) noexcept {
+    if (mode == FanControlMode::Balanced && hasCustomCurve) {
+        return EvaluateFanCurve(customCurve.data(), customCurve.size(), tempC, minPct, maxPct);
+    }
+    return EvaluatePresetCurve(mode, tempC, minPct, maxPct);
 }
 
 [[nodiscard]] inline int SelectControlTempC(FanTempSource source, int cpuC, int gpuC) noexcept {
@@ -605,13 +650,15 @@ struct LaptopEcProfile {
 }
 
 // ---- Persisted fan configuration (dock.ini key: FanSettings) ---------------
-// Format: "id=mode[:manualPct][:pairedTach];id2=..."
-// Example: "nvapi:0:0=balanced;sio:1=manual:60:2"
+// Format: "id=mode[:manualPct][~t0:p0,t1:p1,t2:p2,t3:p3,t4:p4][@pairedTach];id2=..."
+// Example: "nvapi:0:0=balanced~35:25,50:40,68:65,80:88,88:100;sio:1=manual:60@2"
 struct SavedFanRule {
     std::wstring id;
     FanControlMode mode = FanControlMode::Auto;
     int manualPercent = 50;
     int pairedTach = -1;
+    bool hasCustomCurve = false;
+    FanCurveArray customCurve = kCurveBalanced;
 
     bool operator==(const SavedFanRule&) const = default;
 };
@@ -683,9 +730,9 @@ inline void AppendSmallUnsigned(std::wstring& dst, int value) {
         if (rule.id.empty()) {
             continue;
         }
-        // Omit default auto entries with no custom tachometer pairing so
-        // dock.ini stays clean and empty when everything is Auto.
-        if (rule.mode == FanControlMode::Auto && rule.pairedTach < 0) {
+        // Omit default auto entries with no custom curve or tachometer pairing
+        // so dock.ini stays clean and empty when everything is Auto.
+        if (rule.mode == FanControlMode::Auto && rule.pairedTach < 0 && !rule.hasCustomCurve) {
             continue;
         }
         const size_t beforeSep = out.size();
@@ -717,12 +764,72 @@ inline void AppendSmallUnsigned(std::wstring& dst, int value) {
             AppendSmallUnsigned(out, ClampPercent(rule.manualPercent));
             break;
         }
+        if (rule.hasCustomCurve) {
+            FanCurveArray normalized = rule.customCurve;
+            NormalizeFanCurve(normalized);
+            out.push_back(L'~');
+            for (size_t i = 0; i < normalized.size(); ++i) {
+                if (i > 0) {
+                    out.push_back(L',');
+                }
+                AppendSmallUnsigned(out, normalized[i].tempC);
+                out.push_back(L':');
+                AppendSmallUnsigned(out, normalized[i].percent);
+            }
+        }
         if (rule.pairedTach >= 0) {
             out.push_back(L'@');
             AppendSmallUnsigned(out, rule.pairedTach);
         }
     }
     return out;
+}
+
+[[nodiscard]] inline bool ParseCurveSpec(std::wstring_view spec, FanCurveArray& outCurve) noexcept {
+    FanCurveArray parsed{};
+    size_t idx = 0;
+    size_t pos = 0;
+    while (pos < spec.size() && idx < kCustomCurvePoints) {
+        size_t comma = spec.find(L',', pos);
+        if (comma == std::wstring_view::npos) {
+            comma = spec.size();
+        }
+        const std::wstring_view token = spec.substr(pos, comma - pos);
+        pos = comma + 1;
+        const size_t colon = token.find(L':');
+        if (colon == std::wstring_view::npos || colon == 0 || colon + 1 >= token.size()) {
+            return false;
+        }
+        auto parseUint = [](std::wstring_view s, int& outVal) noexcept -> bool {
+            if (s.empty()) {
+                return false;
+            }
+            int v = 0;
+            for (const wchar_t ch : s) {
+                if (ch < L'0' || ch > L'9') {
+                    return false;
+                }
+                v = v * 10 + (ch - L'0');
+                if (v > 1000) {
+                    return false;
+                }
+            }
+            outVal = v;
+            return true;
+        };
+        int tempC = 0;
+        int pct = 0;
+        if (!parseUint(token.substr(0, colon), tempC) || !parseUint(token.substr(colon + 1), pct)) {
+            return false;
+        }
+        parsed[idx++] = {tempC, pct};
+    }
+    if (idx != kCustomCurvePoints || pos < spec.size()) {
+        return false;
+    }
+    NormalizeFanCurve(parsed);
+    outCurve = parsed;
+    return true;
 }
 
 [[nodiscard]] inline std::vector<SavedFanRule> ParseFanRules(std::wstring_view text) {
@@ -773,6 +880,16 @@ inline void AppendSmallUnsigned(std::wstring& dst, int value) {
                 if (ok) {
                     pairedTach = val;
                 }
+            }
+        }
+        bool hasCustomCurve = false;
+        FanCurveArray customCurve = kCurveBalanced;
+        const size_t tilde = rhs.find(L'~');
+        if (tilde != std::wstring_view::npos) {
+            const std::wstring_view curveStr = rhs.substr(tilde + 1);
+            rhs = rhs.substr(0, tilde);
+            if (ParseCurveSpec(curveStr, customCurve)) {
+                hasCustomCurve = true;
             }
         }
         FanControlMode mode = FanControlMode::Auto;
@@ -827,6 +944,8 @@ inline void AppendSmallUnsigned(std::wstring& dst, int value) {
             existing->mode = mode;
             existing->manualPercent = manualPercent;
             existing->pairedTach = pairedTach;
+            existing->hasCustomCurve = hasCustomCurve;
+            existing->customCurve = customCurve;
         } else {
             SavedFanRule& added = out.emplace_back();
             if (alreadyClean) {
@@ -842,6 +961,8 @@ inline void AppendSmallUnsigned(std::wstring& dst, int value) {
             added.mode = mode;
             added.manualPercent = manualPercent;
             added.pairedTach = pairedTach;
+            added.hasCustomCurve = hasCustomCurve;
+            added.customCurve = customCurve;
         }
     }
     return out;

@@ -2725,7 +2725,12 @@ LRESULT CALLBACK DockApp::OverflowWindowProcedure(HWND window, UINT message, WPA
                 slider.kind == TrayFlyoutHitKind::Settings) {
                 editActionPress = true;
             }
-            if (!editing && (slider.kind == TrayFlyoutHitKind::VolumeSlider ||
+            if (!editing && slider.kind == TrayFlyoutHitKind::FanCurveGraph) {
+                if (app->BeginFanCurveDrag(slider.index, slider.bounds, downPoint)) {
+                    SetCapture(window);
+                    sliderPress = true;
+                }
+            } else if (!editing && (slider.kind == TrayFlyoutHitKind::VolumeSlider ||
                 slider.kind == TrayFlyoutHitKind::BrightnessSlider ||
                 slider.kind == TrayFlyoutHitKind::CaptureGain ||
                 slider.kind == TrayFlyoutHitKind::MediaSeek ||
@@ -2759,6 +2764,11 @@ LRESULT CALLBACK DockApp::OverflowWindowProcedure(HWND window, UINT message, WPA
         if (app == nullptr) {
             break;
         }
+        if (app->m_qsFanCurveDragPoint >= 0) {
+            const POINT dragPoint{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            app->UpdateFanCurveDrag(dragPoint);
+            return 0;
+        }
         if (app->m_qsDragging) {
             app->m_qsDragMoved = true;
             const POINT dragPoint{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -2791,6 +2801,9 @@ LRESULT CALLBACK DockApp::OverflowWindowProcedure(HWND window, UINT message, WPA
             }
         }
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        if (app->m_qsPage == QuickSettingsPage::Fans) {
+            app->UpdateFanCurveHover(point);
+        }
         const int hover = app->OverflowHitIndex(point);
         if (hover != app->m_overflowHover) {
             app->m_overflowHover = hover;
@@ -2820,6 +2833,12 @@ LRESULT CALLBACK DockApp::OverflowWindowProcedure(HWND window, UINT message, WPA
             app->m_qsPressArmed = false;
             ReleaseCapture();
         }
+        if (message == WM_LBUTTONUP && app->m_qsFanCurveDragPoint >= 0) {
+            app->UpdateFanCurveDrag(point);
+            app->EndFanCurveDrag(true);
+            ReleaseCapture();
+            return 0;
+        }
         if (message == WM_LBUTTONUP && app->m_qsDragging) {
             const bool moved = app->m_qsDragMoved;
             const TrayFlyoutHitKind dragKind = app->m_qsDragKind;
@@ -2848,6 +2867,9 @@ LRESULT CALLBACK DockApp::OverflowWindowProcedure(HWND window, UINT message, WPA
         // Lost capture mid-drag (another window took it): snap back.
         if (app != nullptr) {
             app->m_qsPressArmed = false;
+            if (app->m_qsFanCurveDragPoint >= 0) {
+                app->EndFanCurveDrag(true);
+            }
             if (app->m_qsDragging && app->m_qsDragKind == TrayFlyoutHitKind::MediaSeek) {
                 app->m_qsDragging = false;
                 app->m_qsDragMoved = false;
@@ -2871,6 +2893,10 @@ LRESULT CALLBACK DockApp::OverflowWindowProcedure(HWND window, UINT message, WPA
     case WM_MOUSELEAVE:
         // Leaving the popup only clears hover. Drill-ins resize away from the
         // cursor; closing here would hide the new page before the pointer enters.
+        if (app != nullptr && app->m_qsFanCurveHoverPoint >= 0) {
+            app->m_qsFanCurveHoverPoint = -1;
+            app->m_qsFanCurveHoverFan = -1;
+        }
         if (app != nullptr && app->m_overflowHover >= 0) {
             app->m_overflowHover = -1;
             app->QueueOverflowPaint(true);
@@ -2936,7 +2962,26 @@ LRESULT CALLBACK DockApp::OverflowWindowProcedure(HWND window, UINT message, WPA
         if (app != nullptr) {
             const bool prevActive = app->m_qsCache.fans.anyActiveControl ||
                 app->m_qsCache.fans.anyIdentifyActive;
+            // Preserve the user's in-flight curve edit if a background RPM tick arrives mid-drag.
+            const bool preserveDrag = app->m_qsFanCurveDragPoint >= 0 &&
+                app->m_qsFanCurveDragFan >= 0 &&
+                static_cast<size_t>(app->m_qsFanCurveDragFan) < app->m_qsCache.fans.fans.size();
+            fan_policy::FanCurveArray savedCurve{};
+            bool savedCustom = false;
+            if (preserveDrag) {
+                const FanChannelSnapshot& dragged =
+                    app->m_qsCache.fans.fans[static_cast<size_t>(app->m_qsFanCurveDragFan)];
+                savedCurve = dragged.customCurve;
+                savedCustom = dragged.hasCustomCurve;
+            }
             if (ApplyQuickSettingsFans(app->m_qsCache)) {
+                if (preserveDrag &&
+                    static_cast<size_t>(app->m_qsFanCurveDragFan) < app->m_qsCache.fans.fans.size()) {
+                    FanChannelSnapshot& dragged =
+                        app->m_qsCache.fans.fans[static_cast<size_t>(app->m_qsFanCurveDragFan)];
+                    dragged.customCurve = savedCurve;
+                    dragged.hasCustomCurve = savedCustom;
+                }
                 app->SyncFanConfigToIni();
                 if (app->IsOverflowOpen()) {
                     if (app->m_qsPage == QuickSettingsPage::Fans) {
@@ -2957,6 +3002,10 @@ LRESULT CALLBACK DockApp::OverflowWindowProcedure(HWND window, UINT message, WPA
         return 0;
 
     case WM_TIMER:
+        if (wParam == kQsFansAnimTimerId && app != nullptr) {
+            app->StepFansAnim();
+            return 0;
+        }
         if (wParam == kQsChevronFadeTimerId && app != nullptr) {
             app->StepQsChevronFade();
             return 0;
@@ -3139,6 +3188,14 @@ LRESULT CALLBACK DockApp::MouseHook(int code, WPARAM wParam, LPARAM lParam) {
             s_instance->m_overflowWindow != nullptr) {
             // Wheel events go to the focus window, not the cursor window, so a
             // NOACTIVATE popup would never see them. Intercept here instead.
+            if (s_instance->m_qsPage == QuickSettingsPage::Fans &&
+                s_instance->m_qsFansMaxScroll > 0) {
+                PostMessageW(s_instance->m_window, kOverflowWheelMessage,
+                    static_cast<WPARAM>(static_cast<INT_PTR>(
+                        GET_WHEEL_DELTA_WPARAM(mouse->mouseData))),
+                    0);
+                return 1;
+            }
             POINT client = mouse->pt;
             if (ScreenToClient(s_instance->m_overflowWindow, &client) != FALSE) {
                 const int hit = s_instance->OverflowHitIndex(client);
@@ -3762,6 +3819,10 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
         POINT cursor{};
         GetCursorPos(&cursor);
         if (!IsCursorOverOverflow(cursor)) {
+            return 0;
+        }
+        if (m_qsPage == QuickSettingsPage::Fans && m_qsFansMaxScroll > 0) {
+            ScrollFansList(static_cast<int>(static_cast<INT_PTR>(wParam)));
             return 0;
         }
         POINT client = cursor;
@@ -6923,6 +6984,7 @@ void DockApp::FinishOverflowHide() noexcept {
         KillTimer(m_overflowWindow, kEnergySampleTimerId);
         KillTimer(m_overflowWindow, kQsLiveTimerId);
         KillTimer(m_overflowWindow, kQsTempsTimerId);
+        KillTimer(m_overflowWindow, kQsFansAnimTimerId);
         ShowWindow(m_overflowWindow, SW_HIDE);
     }
     m_overflowVisibility = VisibilityState::Hidden;
@@ -6936,6 +6998,17 @@ void DockApp::FinishOverflowHide() noexcept {
     m_qsPage = QuickSettingsPage::Home;
     m_qsReturn = QuickSettingsPage::Home;
     m_qsDragging = false;
+    m_qsFanCurveDragFan = -1;
+    m_qsFanCurveDragPoint = -1;
+    m_qsFanCurveHoverFan = -1;
+    m_qsFanCurveHoverPoint = -1;
+    m_qsFanCurveExpanded = -1;
+    m_qsFanCurveAnimIndex = -1;
+    m_qsFanCurveExpand = 0.0F;
+    m_qsFanCurveMorphing = false;
+    m_qsFansScroll = 0.0F;
+    m_qsFansScrollTarget = 0.0F;
+    m_qsFansMaxScroll = 0;
     m_qsCache.mediaScrubPreview = -1.0F;
     ResetQsChevronFade();
     std::vector<uint8_t>().swap(m_overflowPresentBits);
@@ -6943,6 +7016,7 @@ void DockApp::FinishOverflowHide() noexcept {
     std::vector<uint8_t>().swap(m_overflowUnderlayBits);
     std::vector<uint8_t>().swap(m_overflowGlass);
     std::vector<uint8_t>().swap(m_qsContentScratch);
+    std::vector<uint8_t>().swap(m_qsFansListScratch);
     std::vector<uint8_t>().swap(m_qsChevronScratch);
     std::vector<uint8_t>().swap(m_qsTrayArrowScratch);
     InvalidateOverflowGlass();
@@ -9866,7 +9940,11 @@ void DockApp::HandleOverflowClick(const TrayFlyoutHit& hit, UINT message) {
     case TrayFlyoutHitKind::FanIdentify:
     case TrayFlyoutHitKind::FanRescan:
     case TrayFlyoutHitKind::FanEnableElevated:
+    case TrayFlyoutHitKind::FanCurveToggle:
+    case TrayFlyoutHitKind::FanCurveReset:
         ApplyQuickSettingsCommand(hit, message);
+        break;
+    case TrayFlyoutHitKind::FanCurveGraph:
         break;
     case TrayFlyoutHitKind::TrayIconOptions:
         // Row arrow: the item's own menu (what right-click on the tray shows).
@@ -10040,7 +10118,9 @@ void DockApp::ApplyOverflowHoverHighlight(uint8_t* pixels, int width, int height
     case TrayFlyoutHitKind::FanModeCycle:
     case TrayFlyoutHitKind::FanIdentify:
     case TrayFlyoutHitKind::FanRescan:
-    case TrayFlyoutHitKind::FanEnableElevated: {
+    case TrayFlyoutHitKind::FanEnableElevated:
+    case TrayFlyoutHitKind::FanCurveToggle:
+    case TrayFlyoutHitKind::FanCurveReset: {
         const float scale = static_cast<float>(HostDpi() == 0 ? 96U : HostDpi()) / 96.0F;
         FillSquirclePremul(pixels, width, height, hit.bounds, ContentSquircleRadius(hit.bounds, scale),
             0.10F);
@@ -10115,6 +10195,7 @@ void DockApp::ApplyOverflowHoverHighlight(uint8_t* pixels, int width, int height
     case TrayFlyoutHitKind::AudioInput:
     case TrayFlyoutHitKind::VpnEntry:
     case TrayFlyoutHitKind::MediaSeek:
+    case TrayFlyoutHitKind::FanCurveGraph:
         break;
     case TrayFlyoutHitKind::MediaTransport: {
         // Hit rects are wide thirds of the module; the plate is a disc on the glyph.

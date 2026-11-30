@@ -2576,11 +2576,13 @@ struct FanEngineBridge {
 
     // Queued UI commands (processed immediately on the worker thread).
     struct PendingCmd {
-        enum class Kind : uint8_t { SetChannel, SetAll, ToggleIdentify };
+        enum class Kind : uint8_t { SetChannel, SetAll, ToggleIdentify, SetCurve, ResetCurve };
         Kind kind = Kind::SetAll;
         int index = -1;
         FanControlMode mode = FanControlMode::Auto;
         int manualPercent = -1;
+        FanCurveArray curve = kCurveBalanced;
+        bool isCustom = true;
     };
     std::vector<PendingCmd> commands;
 };
@@ -2812,6 +2814,11 @@ struct FanEngineWorker {
                         mf.snap.mode = rule.mode;
                         mf.snap.targetPercent = ClampPercent(rule.manualPercent,
                             mf.snap.minPercent, mf.snap.maxPercent);
+                        if (rule.hasCustomCurve) {
+                            mf.snap.customCurve = rule.customCurve;
+                            NormalizeFanCurve(mf.snap.customCurve, mf.snap.minPercent, mf.snap.maxPercent);
+                            mf.snap.hasCustomCurve = !IsDefaultBalancedCurve(mf.snap.customCurve);
+                        }
                     }
                     break;
                 }
@@ -2973,7 +2980,7 @@ struct FanEngineWorker {
         }
     }
 
-    void StepControlLoop(ULONGLONG now) {
+    void StepControlLoop(ULONGLONG now, bool pageOpen) {
         bool anyCurve = false;
         for (const ManagedFan& fan : fans) {
             if (!fan.identifying && fan.snap.controllable &&
@@ -2987,7 +2994,7 @@ struct FanEngineWorker {
 
         int cpuC = -1;
         int gpuC = -1;
-        if (anyCurve) {
+        if (anyCurve || pageOpen) {
             SystemTempsReading temps{};
             const bool haveTemps = LatestSystemTemps(temps);
             if (!haveTemps || now - temps.stamp > 3000ULL) {
@@ -3003,6 +3010,9 @@ struct FanEngineWorker {
 
         for (size_t i = 0; i < fans.size(); ++i) {
             ManagedFan& fan = fans[i];
+            if (anyCurve || pageOpen) {
+                fan.snap.currentTempC = SelectControlTempC(fan.snap.tempSource, cpuC, gpuC);
+            }
             if (fan.identifying) {
                 for (size_t j = 0; j < fans.size() && j < fan.peakRpms.size(); ++j) {
                     if (fans[j].snap.rpm > fan.peakRpms[j]) {
@@ -3028,8 +3038,8 @@ struct FanEngineWorker {
                     continue;  // Wait for valid sensor reading rather than guessing
                 }
                 emergency = IsThermalEmergency(fan.snap.tempSource, cpuC, gpuC);
-                desiredPct = EvaluatePresetCurve(fan.snap.mode, controlTemp,
-                    fan.snap.minPercent, fan.snap.maxPercent);
+                desiredPct = EvaluateFanCurveForChannel(fan.snap.mode, fan.snap.hasCustomCurve,
+                    fan.snap.customCurve, controlTemp, fan.snap.minPercent, fan.snap.maxPercent);
             }
             int nextPct = desiredPct;
             const bool write = ComputeNextFanPercent(desiredPct, emergency,
@@ -3114,6 +3124,9 @@ struct FanEngineWorker {
             out.maxPercent = src.maxPercent;
             out.pairedTach = src.pairedTach;
             out.identifyDeltaRpm = src.identifyDeltaRpm;
+            out.currentTempC = src.currentTempC;
+            out.hasCustomCurve = src.hasCustomCurve;
+            out.customCurve = src.customCurve;
             out.controllable = src.controllable;
             out.identifying = src.identifying;
         }
@@ -3129,6 +3142,8 @@ struct FanEngineWorker {
             r.mode = mf.identifying ? mf.preIdentifyMode : mf.snap.mode;
             r.manualPercent = mf.identifying ? mf.preIdentifyManualPct : mf.snap.targetPercent;
             r.pairedTach = mf.snap.pairedTach;
+            r.hasCustomCurve = mf.snap.hasCustomCurve;
+            r.customCurve = mf.snap.customCurve;
             rules.push_back(std::move(r));
         }
         return rules;
@@ -3250,11 +3265,37 @@ void FanWorkerMain() {
                     }
                 }
                 break;
+            case FanEngineBridge::PendingCmd::Kind::SetCurve:
+                if (cmd.index >= 0 && static_cast<size_t>(cmd.index) < worker.fans.size()) {
+                    ManagedFan& fan = worker.fans[static_cast<size_t>(cmd.index)];
+                    if (!fan.snap.controllable) {
+                        break;
+                    }
+                    FanCurveArray normalized = cmd.curve;
+                    NormalizeFanCurve(normalized, fan.snap.minPercent, fan.snap.maxPercent);
+                    fan.snap.customCurve = normalized;
+                    fan.snap.hasCustomCurve = cmd.isCustom && !IsDefaultBalancedCurve(normalized);
+                    fan.slew = {};
+                    worker.rulesDirty = true;
+                }
+                break;
+            case FanEngineBridge::PendingCmd::Kind::ResetCurve:
+                if (cmd.index >= 0 && static_cast<size_t>(cmd.index) < worker.fans.size()) {
+                    ManagedFan& fan = worker.fans[static_cast<size_t>(cmd.index)];
+                    if (!fan.snap.controllable) {
+                        break;
+                    }
+                    fan.snap.customCurve = kCurveBalanced;
+                    fan.snap.hasCustomCurve = false;
+                    fan.slew = {};
+                    worker.rulesDirty = true;
+                }
+                break;
             }
         }
 
         worker.PollSensors();
-        worker.StepControlLoop(now);
+        worker.StepControlLoop(now, pageOpen);
         std::vector<SavedFanRule> exported;
         const bool updateRules = worker.rulesDirty;
         if (updateRules) {
@@ -3387,6 +3428,46 @@ void SetAllFansMode(FanControlMode mode) noexcept {
     for (FanChannelSnapshot& ch : bridge.published.fans) {
         if (ch.controllable) {
             ch.mode = mode;
+        }
+    }
+    bridge.wake.notify_one();
+}
+
+void SetFanChannelCurve(int fanIndex, const FanCurveArray& curve, bool isCustom) noexcept {
+    FanEngineBridge& bridge = EngineBridge();
+    std::lock_guard<std::mutex> lock(bridge.mutex);
+    EnsureFanWorkerStartedLocked(bridge);
+    FanEngineBridge::PendingCmd cmd{};
+    cmd.kind = FanEngineBridge::PendingCmd::Kind::SetCurve;
+    cmd.index = fanIndex;
+    cmd.curve = curve;
+    cmd.isCustom = isCustom;
+    bridge.commands.push_back(cmd);
+    if (fanIndex >= 0 && static_cast<size_t>(fanIndex) < bridge.published.fans.size()) {
+        FanChannelSnapshot& ch = bridge.published.fans[static_cast<size_t>(fanIndex)];
+        if (ch.controllable) {
+            FanCurveArray normalized = curve;
+            NormalizeFanCurve(normalized, ch.minPercent, ch.maxPercent);
+            ch.customCurve = normalized;
+            ch.hasCustomCurve = isCustom && !IsDefaultBalancedCurve(normalized);
+        }
+    }
+    bridge.wake.notify_one();
+}
+
+void ResetFanChannelCurve(int fanIndex) noexcept {
+    FanEngineBridge& bridge = EngineBridge();
+    std::lock_guard<std::mutex> lock(bridge.mutex);
+    EnsureFanWorkerStartedLocked(bridge);
+    FanEngineBridge::PendingCmd cmd{};
+    cmd.kind = FanEngineBridge::PendingCmd::Kind::ResetCurve;
+    cmd.index = fanIndex;
+    bridge.commands.push_back(cmd);
+    if (fanIndex >= 0 && static_cast<size_t>(fanIndex) < bridge.published.fans.size()) {
+        FanChannelSnapshot& ch = bridge.published.fans[static_cast<size_t>(fanIndex)];
+        if (ch.controllable) {
+            ch.customCurve = kCurveBalanced;
+            ch.hasCustomCurve = false;
         }
     }
     bridge.wake.notify_one();
