@@ -2340,6 +2340,7 @@ enum class FanPipeCmd : uint32_t {
     SetDuty = 3,
     SetAuto = 4,
     RestoreAll = 5,
+    Shutdown = 6,
 };
 
 #pragma pack(push, 1)
@@ -2509,6 +2510,13 @@ void PipeServerLoop() {
                     }
                     resp.status = 0;
                     break;
+                case FanPipeCmd::Shutdown:
+                    if (st.discovered) {
+                        st.hw.RestoreAll();
+                    }
+                    st.stop.store(true, std::memory_order_release);
+                    resp.status = 0;
+                    break;
                 default:
                     resp.status = 3;
                     break;
@@ -2520,6 +2528,14 @@ void PipeServerLoop() {
         }
         DisconnectNamedPipe(pipe);
         CloseHandle(pipe);
+        if (st.stop.load(std::memory_order_acquire)) {
+            HANDLE shutdownEvent = OpenEventW(EVENT_MODIFY_STATE, FALSE,
+                L"Local\\HoverDockCpuSensor.Shutdown");
+            if (shutdownEvent != nullptr) {
+                SetEvent(shutdownEvent);
+                CloseHandle(shutdownEvent);
+            }
+        }
     }
     if (sd != nullptr) {
         LocalFree(sd);
@@ -2764,7 +2780,22 @@ struct FanEngineWorker {
             FanPipeRequest req{};
             req.cmd = static_cast<uint32_t>(FanPipeCmd::Discover);
             FanPipeResponse resp{};
-            if (SendElevatedPipeRequest(req, resp)) {
+            bool pipeConnected = SendElevatedPipeRequest(req, resp);
+            if (!pipeConnected && TryStartCpuSensorTask()) {
+                // The elevated task exists (e.g. stopped during an in-place
+                // update) and was just launched; give it a moment to bind its pipe.
+                for (int attempt = 0; attempt < 10 && !pipeConnected; ++attempt) {
+                    {
+                        std::lock_guard<std::mutex> lock(EngineBridge().mutex);
+                        if (EngineBridge().shutdownRequested) {
+                            break;
+                        }
+                    }
+                    Sleep(250);
+                    pipeConnected = SendElevatedPipeRequest(req, resp);
+                }
+            }
+            if (pipeConnected) {
                 usePipeElevated = resp.count > 0;
                 elevatedAccessNeeded = (resp.status == 1);
                 pawnIoMissing = (resp.status == 2);
@@ -3523,4 +3554,11 @@ void StopElevatedFanPipeServer() noexcept {
     if (st.discovered) {
         st.hw.RestoreAll();
     }
+}
+
+bool RequestElevatedFanPipeShutdown() noexcept {
+    FanPipeRequest req{};
+    req.cmd = static_cast<uint32_t>(FanPipeCmd::Shutdown);
+    FanPipeResponse resp{};
+    return SendElevatedPipeRequest(req, resp) && resp.status == 0;
 }

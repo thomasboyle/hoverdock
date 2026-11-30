@@ -8,6 +8,7 @@
 #include "RecycleBin.h"
 #include "Startup.h"
 #include "Updater.h"
+#include "SystemTemps.h"
 #include "Version.h"
 
 #include <ShellScalingApi.h>
@@ -5582,7 +5583,13 @@ void DockApp::EnsureDeferredBootServicesStarted() {
     }
     RefreshBrightnessAsync();
     // Earlier versions ran Automatic on a custom "Hoverdock Automatic" plan.
-    std::thread(RemoveLegacyAutomaticPowerPlan).detach();
+    // Also clean up any rename-aside update backups and restart HoverDockCpuSensor
+    // if an in-place update just stopped it to replace Dock.exe.
+    std::thread([] {
+        RemoveLegacyAutomaticPowerPlan();
+        Updater::CleanupStaleUpdateBackups();
+        RestartCpuSensorIfStopped();
+    }).detach();
     // Startup transient allocations stay committed in the CRT heap; hand
     // fully-free pages back to the OS once.
     static_cast<void>(_heapmin());
@@ -7750,6 +7757,10 @@ void DockApp::ApplyUpdateResult(const UpdateReply& reply) {
         if (launched) {
             SetUpdateStatus(L"Restarting into v" + wide + L"...");
             Log(L"Update installer launched; exiting for replace.");
+            // Stop fan control and any elevated Dock.exe --cpu-sensor sibling so
+            // no second instance keeps Dock.exe mapped when Setup / mover runs.
+            ShutdownFanControl();
+            static_cast<void>(RequestCpuSensorShutdown(2500));
             // Give the status paint a beat, then exit cleanly so the
             // installer / mover can replace Dock.exe and reopen the build.
             if (m_window != nullptr) {

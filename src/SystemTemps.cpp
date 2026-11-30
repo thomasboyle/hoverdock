@@ -24,6 +24,7 @@
 
 #include <Shellapi.h>
 #include <ShlObj.h>
+#include <sddl.h>
 #include <fstream>
 #include <cstring>
 
@@ -985,6 +986,51 @@ constexpr ULONGLONG kHelperEnsureIntervalMs = 8000;
 constexpr wchar_t kCpuSensorTaskName[] = L"HoverDockCpuSensor";
 constexpr wchar_t kLegacyCpuTempTaskName[] = L"HoverDockCpuTemp";
 constexpr wchar_t kCpuSensorSingleton[] = L"Global\\HoverDockCpuSensor.Singleton";
+constexpr wchar_t kCpuSensorShutdownEvent[] = L"Local\\HoverDockCpuSensor.Shutdown";
+
+// Explicit DACL granting SYSTEM + Administrators full control and the current
+// user SID the specified rights (e.g. SYNCHRONIZE / EVENT_MODIFY_STATE) so the
+// unelevated Dock / NSIS installer can coordinate shutdown with the elevated
+// --cpu-sensor worker without weakening security to Everyone.
+bool BuildCurrentUserObjectSecurity(SECURITY_ATTRIBUTES& sa, PSECURITY_DESCRIPTOR& outSd,
+    const wchar_t* userRights) {
+    outSd = nullptr;
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        return false;
+    }
+    DWORD needed = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+    if (needed == 0) {
+        CloseHandle(token);
+        return false;
+    }
+    std::vector<unsigned char> buf(needed);
+    if (!GetTokenInformation(token, TokenUser, buf.data(), needed, &needed)) {
+        CloseHandle(token);
+        return false;
+    }
+    CloseHandle(token);
+    const auto* user = reinterpret_cast<const TOKEN_USER*>(buf.data());
+    LPWSTR sidStr = nullptr;
+    if (!ConvertSidToStringSidW(user->User.Sid, &sidStr) || sidStr == nullptr) {
+        return false;
+    }
+    std::wstring sddl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;";
+    sddl += userRights;
+    sddl += L";;;";
+    sddl += sidStr;
+    sddl += L")";
+    LocalFree(sidStr);
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1,
+            &outSd, nullptr)) {
+        return false;
+    }
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = outSd;
+    sa.bInheritHandle = FALSE;
+    return true;
+}
 
 constexpr DWORD kPawnDeviceType = 41394u << 16;
 constexpr DWORD kIoctlLoadBinary = kPawnDeviceType | (0x821u << 2);
@@ -2315,11 +2361,20 @@ void WorkerMain() {
 }
 
 int RunCpuSensorWorkerImpl() {
-    HANDLE singleton = CreateMutexW(nullptr, FALSE, kCpuSensorSingleton);
+    SECURITY_ATTRIBUTES singletonSa{};
+    PSECURITY_DESCRIPTOR singletonSd = nullptr;
+    const bool hasSingletonSec = BuildCurrentUserObjectSecurity(singletonSa, singletonSd,
+        L"0x00100000");  // SYNCHRONIZE
+    HANDLE singleton = CreateMutexW(hasSingletonSec ? &singletonSa : nullptr, FALSE,
+        kCpuSensorSingleton);
+    const DWORD singletonErr = GetLastError();
+    if (singletonSd != nullptr) {
+        LocalFree(singletonSd);
+    }
     if (singleton == nullptr) {
         return 1;
     }
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    if (singletonErr == ERROR_ALREADY_EXISTS) {
         CloseHandle(singleton);
         return 0;
     }
@@ -2339,6 +2394,28 @@ int RunCpuSensorWorkerImpl() {
         CloseHandle(singleton);
         return 1;
     }
+
+    // Manual-reset shutdown event signalable by the unelevated Dock or NSIS
+    // installer (same user SID) so in-place updates can cleanly unlock Dock.exe.
+    SECURITY_ATTRIBUTES eventSa{};
+    PSECURITY_DESCRIPTOR eventSd = nullptr;
+    const bool hasEventSec = BuildCurrentUserObjectSecurity(eventSa, eventSd,
+        L"0x00100002");  // SYNCHRONIZE | EVENT_MODIFY_STATE
+    HANDLE shutdownEvent = CreateEventW(hasEventSec ? &eventSa : nullptr, TRUE, FALSE,
+        kCpuSensorShutdownEvent);
+    if (eventSd != nullptr) {
+        LocalFree(eventSd);
+    }
+    if (shutdownEvent != nullptr) {
+        ResetEvent(shutdownEvent);
+    }
+    auto waitOrShutdown = [shutdownEvent](DWORD ms) -> bool {
+        if (shutdownEvent != nullptr) {
+            return WaitForSingleObject(shutdownEvent, ms) != WAIT_TIMEOUT;
+        }
+        Sleep(ms);
+        return false;
+    };
 
     // Start the zero-idle-CPU named-pipe server for desktop Super I/O, Dell SMM,
     // and laptop ACPI EC fan control (only touches PawnIO if the user adds Fan Control).
@@ -2367,11 +2444,19 @@ int RunCpuSensorWorkerImpl() {
             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (pawnProbe != INVALID_HANDLE_VALUE) {
             CloseHandle(pawnProbe);
-            for (;;) {
-                Sleep(60000);
+            while (!waitOrShutdown(60000)) {
             }
+            StopElevatedFanPipeServer();
+            if (shutdownEvent != nullptr) {
+                CloseHandle(shutdownEvent);
+            }
+            CloseHandle(singleton);
+            return 0;
         }
         StopElevatedFanPipeServer();
+        if (shutdownEvent != nullptr) {
+            CloseHandle(shutdownEvent);
+        }
         CloseHandle(singleton);
         return 2;
     }
@@ -2409,8 +2494,16 @@ int RunCpuSensorWorkerImpl() {
                 publishedAt = 0;
             }
         }
-        Sleep(500);
+        if (waitOrShutdown(500)) {
+            break;
+        }
     }
+    StopElevatedFanPipeServer();
+    if (shutdownEvent != nullptr) {
+        CloseHandle(shutdownEvent);
+    }
+    CloseHandle(singleton);
+    return 0;
 }
 
 int InstallCpuSensorTaskImpl() {
@@ -2466,6 +2559,13 @@ int InstallCpuSensorTaskImpl() {
         }
     }
 
+    // Stop any previously running worker so the newly registered binary takes over.
+    static_cast<void>(RequestCpuSensorShutdown(2000));
+    std::wstring endTask = L"/End /TN \"";
+    endTask += kCpuSensorTaskName;
+    endTask += L"\"";
+    RunSchtasks(endTask.c_str());
+
     std::wstring del = L"/Delete /F /TN \"";
     del += kCpuSensorTaskName;
     del += L"\"";
@@ -2493,6 +2593,70 @@ int RunCpuSensorWorker() noexcept {
 
 int InstallCpuSensorTask() noexcept {
     return InstallCpuSensorTaskImpl();
+}
+
+bool IsCpuSensorWorkerRunning() noexcept {
+    HANDLE mutex = OpenMutexW(SYNCHRONIZE, FALSE, kCpuSensorSingleton);
+    if (mutex != nullptr) {
+        CloseHandle(mutex);
+        return true;
+    }
+    // Older --cpu-sensor builds created the mutex with default elevated DACL,
+    // so OpenMutexW from medium IL returns ERROR_ACCESS_DENIED while the mutex
+    // still exists and ERROR_FILE_NOT_FOUND once the worker has exited.
+    return GetLastError() == ERROR_ACCESS_DENIED;
+}
+
+bool RequestCpuSensorShutdown(DWORD waitMs) noexcept {
+    if (!IsCpuSensorWorkerRunning()) {
+        return true;
+    }
+    static_cast<void>(RequestElevatedFanPipeShutdown());
+    HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, kCpuSensorShutdownEvent);
+    if (ev != nullptr) {
+        SetEvent(ev);
+        CloseHandle(ev);
+    }
+    const ULONGLONG deadline = GetTickCount64() + waitMs;
+    while (IsCpuSensorWorkerRunning()) {
+        if (GetTickCount64() >= deadline) {
+            return false;
+        }
+        Sleep(50);
+    }
+    return true;
+}
+
+bool TryStartCpuSensorTask() noexcept {
+    try {
+        if (IsCpuSensorWorkerRunning()) {
+            return true;
+        }
+        if (!TaskExists(kCpuSensorTaskName)) {
+            return false;
+        }
+        std::wstring args = L"/Run /TN \"";
+        args += kCpuSensorTaskName;
+        args += L"\"";
+        RunSchtasks(args.c_str());
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void RestartCpuSensorIfStopped() noexcept {
+    if (IsCpuSensorWorkerRunning()) {
+        return;
+    }
+    try {
+        const std::wstring& payload = CpuTempPayloadPath();
+        if (payload.empty() || GetFileAttributesW(payload.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            return;
+        }
+        static_cast<void>(TryStartCpuSensorTask());
+    } catch (...) {
+    }
 }
 
 void RequestSystemTemps(HWND notifyHwnd, UINT notifyMsg) noexcept {

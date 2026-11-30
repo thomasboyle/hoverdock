@@ -96,3 +96,21 @@ int RunCpuSensorWorker() noexcept;
 // Creates scheduled task HoverDockCpuSensor (ONLOGON /RL HIGHEST /IT) and runs it.
 // Removes the legacy HoverDockCpuTemp / DockCpuTemp.exe task if present.
 int InstallCpuSensorTask() noexcept;
+
+// True when an elevated Dock.exe --cpu-sensor instance currently holds its
+// singleton mutex. Fast single-syscall check (no process spawning).
+bool IsCpuSensorWorkerRunning() noexcept;
+
+// Signal a running elevated Dock.exe --cpu-sensor instance to restore fans and
+// exit cleanly, waiting up to `waitMs` for its singleton mutex to close.
+// Returns true when no worker is running afterwards.
+bool RequestCpuSensorShutdown(DWORD waitMs = 3000) noexcept;
+
+// If the HoverDockCpuSensor scheduled task exists and no worker is running,
+// start it via Task Scheduler (no UAC prompt). Returns true if running/started.
+bool TryStartCpuSensorTask() noexcept;
+
+// Deferred-boot helper: if HoverDockCpuSensor previously ran on this machine
+// (cpu-temp.bin exists) but is currently stopped (e.g. after an in-place
+// update), restart the scheduled task without prompting UAC.
+void RestartCpuSensorIfStopped() noexcept;

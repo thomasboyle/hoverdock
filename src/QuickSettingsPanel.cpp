@@ -1598,6 +1598,10 @@ float PeakOfFrames(const BYTE* data, UINT32 frames, const WAVEFORMATEX* format) 
 }
 
 struct CaptureMeter {
+    ~CaptureMeter() {
+        Close();
+    }
+
     IAudioClient* client = nullptr;
     IAudioCaptureClient* capture = nullptr;
     WAVEFORMATEX* format = nullptr;

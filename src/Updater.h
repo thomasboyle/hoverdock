@@ -66,4 +66,7 @@ public:
     // short-lived batch file, relaunches, and returns true if the caller
     // should now exit.
     [[nodiscard]] static bool StagePortableUpdateAndRestart(const std::wstring& downloadedExe);
+    // Deletes leftover Dock.exe*.old backups created by rename-aside updates
+    // once no process maps them anymore.
+    static void CleanupStaleUpdateBackups() noexcept;
 };

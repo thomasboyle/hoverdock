@@ -54,33 +54,89 @@ SetCompressor /SOLID lzma
 
 ; --- Close a running dock so the exe can be replaced -----------------------
 ; The dock restores the native taskbar on WM_CLOSE / normal exit, so closing
-; it here is also the taskbar failsafe. Falls back to taskkill for hangs.
+; it here is also the taskbar failsafe. Also signals any elevated
+; `Dock.exe --cpu-sensor` sibling to restore fans and exit cleanly, waits on
+; the exact owning PID of LiquidGlassDockWindow (never blanket taskkill /IM
+; Dock.exe: F7), and waits until Dock.exe is unlocked on disk.
 ; Duplicated for the uninstaller: NSIS uninstaller functions must live in the
 ; `un.` namespace and cannot Call installer functions.
 !macro CloseDockBody
   Push $0
   Push $1
-  FindWindow $0 "LiquidGlassDockWindow" ""
-  ${If} $0 != 0
-    SendMessage $0 16 0 0 ; WM_CLOSE
-    IntOp $1 0 + 0
-    loop_window:
-      Sleep 200
-      IntOp $1 $1 + 1
-      FindWindow $0 "LiquidGlassDockWindow" ""
-      ${If} $0 == 0
-        Goto after_window
-      ${EndIf}
-      ${If} $1 >= 25 ; ~5 s grace, then give up (do not taskkill by image name)
-        Goto after_window
-      ${EndIf}
-      Goto loop_window
+  Push $2
+  Push $3
+  Push $4
+  StrCpy $4 0
+
+  ; 1) Signal any elevated Dock.exe --cpu-sensor worker for this user session
+  ;    to restore fans to BIOS Auto and exit cleanly so Dock.exe is unlocked.
+  ;    EVENT_MODIFY_STATE = 0x0002.
+  System::Call 'kernel32::OpenEventW(i 0x0002, i 0, w "Local\HoverDockCpuSensor.Shutdown") p .r0'
+  ${If} $0 <> 0
+    System::Call 'kernel32::SetEvent(p r0)'
+    System::Call 'kernel32::CloseHandle(p r0)'
+    StrCpy $4 1
   ${EndIf}
-  after_window:
-  ; Ensure Dock.exe has exited so File can replace it before Version is written.
-  ; (Do not use a blanket taskkill /IM Dock.exe: it can terminate unrelated
-  ; processes that happen to share the image name.)
-  Sleep 800
+
+  ; 2) Close the interactive dock cleanly via WM_CLOSE and wait on its exact
+  ;    owning PID (never blanket-kill unrelated processes by image name).
+  FindWindow $0 "LiquidGlassDockWindow" ""
+  ${If} $0 <> 0
+    StrCpy $2 0
+    System::Call 'user32::GetWindowThreadProcessId(p r0, *i .r2)'
+    StrCpy $3 0
+    ${If} $2 <> 0
+      ; SYNCHRONIZE (0x00100000) | PROCESS_TERMINATE (0x0001)
+      System::Call 'kernel32::OpenProcess(i 0x00100001, i 0, i r2) p .r3'
+    ${EndIf}
+    System::Call 'user32::PostMessageW(p r0, i 16, p 0, p 0)' ; WM_CLOSE
+    ${If} $3 <> 0
+      System::Call 'kernel32::WaitForSingleObject(p r3, i 10000) i .r1'
+      ${If} $1 <> 0 ; not WAIT_OBJECT_0: force-terminate only this exact PID
+        System::Call 'kernel32::TerminateProcess(p r3, i 0)'
+        System::Call 'kernel32::WaitForSingleObject(p r3, i 3000)'
+      ${EndIf}
+      System::Call 'kernel32::CloseHandle(p r3)'
+    ${Else}
+      IntOp $1 0 + 0
+      ${DoWhile} $1 < 50
+        Sleep 200
+        IntOp $1 $1 + 1
+        FindWindow $0 "LiquidGlassDockWindow" ""
+        ${If} $0 = 0
+          ${ExitDo}
+        ${EndIf}
+      ${Loop}
+      Sleep 800
+    ${EndIf}
+  ${EndIf}
+
+  ; 3) Wait until $INSTDIR\Dock.exe is writable (covers final image unmap and
+  ;    --cpu-sensor exiting after SetEvent).
+  ${If} $4 = 1
+    StrCpy $3 30 ; up to 3 s when --cpu-sensor was signaled
+  ${Else}
+    StrCpy $3 10 ; up to 1 s otherwise
+  ${EndIf}
+  IntOp $1 0 + 0
+  ${DoWhile} $1 < $3
+    ${IfNot} ${FileExists} "$INSTDIR\${APPEXE}"
+      ${ExitDo}
+    ${EndIf}
+    ; GENERIC_WRITE (0x40000000), share=0, OPEN_EXISTING (3), NORMAL (0x80)
+    System::Call 'kernel32::CreateFileW(w "$INSTDIR\${APPEXE}", i 0x40000000, i 0, p 0, i 3, i 0x80, p 0) p .r0'
+    ${If} $0 <> -1
+    ${AndIf} $0 <> 0
+      System::Call 'kernel32::CloseHandle(p r0)'
+      ${ExitDo}
+    ${EndIf}
+    Sleep 100
+    IntOp $1 $1 + 1
+  ${Loop}
+
+  Pop $4
+  Pop $3
+  Pop $2
   Pop $1
   Pop $0
 !macroend
@@ -96,11 +152,30 @@ FunctionEnd
 Section "Install"
   SetOutPath "$INSTDIR"
   Call CloseRunningDock
+  ; Remove any leftover backups from earlier rename-aside updates.
+  Delete "$INSTDIR\${APPEXE}.*.old"
+  Delete "$INSTDIR\${APPEXE}.old"
   ClearErrors
   File "${SRCBIN}"
-  IfErrors 0 +3
+  IfErrors 0 exe_replaced
+    ; Dock.exe is still mapped (e.g. an older elevated --cpu-sensor worker that
+    ; predates the shutdown event). Windows allows renaming a running image in
+    ; the same directory so the new binary can take its place cleanly.
+    System::Call 'kernel32::GetTickCount64() l .r0'
+    StrCpy $1 "$INSTDIR\${APPEXE}.$0.old"
+    ClearErrors
+    Rename "$INSTDIR\${APPEXE}" "$1"
+    IfErrors replace_failed
+      Delete /REBOOTOK "$1"
+      ClearErrors
+      File "${SRCBIN}"
+      IfErrors 0 exe_replaced
+        Rename "$1" "$INSTDIR\${APPEXE}"
+        Goto replace_failed
+  replace_failed:
     DetailPrint "Failed to replace ${APPEXE} (file in use?). Aborting without changing Version."
     Abort
+  exe_replaced:
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
   ; Install location + Add/Remove Programs entry (per-user hive, no admin).
@@ -149,6 +224,8 @@ Section "Uninstall"
   Call un.CloseRunningDock
   ExecWait '"$SYSDIR\schtasks.exe" /Delete /TN "${RUNVALUE}" /F' $0
   Delete "$INSTDIR\${APPEXE}"
+  Delete "$INSTDIR\${APPEXE}.*.old"
+  Delete "$INSTDIR\${APPEXE}.old"
   RMDir /r "$INSTDIR\cpu-temp"
   ; Stop elevated CPU sensor (Dock.exe --cpu-sensor) and legacy .NET helper.
   ExecWait '"$SYSDIR\schtasks.exe" /End /TN "HoverDockCpuSensor"' $0

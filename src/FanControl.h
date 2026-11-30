@@ -111,3 +111,7 @@ void StartElevatedFanPipeServer() noexcept;
 
 // Restores any elevated-side modified fans back to BIOS Auto control on exit.
 void StopElevatedFanPipeServer() noexcept;
+
+// Ask a running elevated Dock.exe --cpu-sensor pipe server to restore BIOS Auto
+// and shut down cleanly (used before in-place updates replace Dock.exe).
+bool RequestElevatedFanPipeShutdown() noexcept;

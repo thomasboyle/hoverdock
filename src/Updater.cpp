@@ -1134,16 +1134,23 @@ bool Updater::LaunchInstallerAndExit(const std::wstring& installerPath) {
         }
         return true;
     };
+    if (!isBatchSafe(installerPath)) {
+        return false;
+    }
     const DWORD pid = GetCurrentProcessId();
-    const std::wstring batch = TempDirectory() + L"\\hoverdock-setup-update-" + std::to_wstring(GetTickCount64()) + L".bat";
+    const std::wstring tick = std::to_wstring(GetTickCount64());
+    const std::wstring batch = TempDirectory() + L"\\hoverdock-setup-update-" + tick + L".bat";
+    // Use `ping -n 2 127.0.0.1` instead of `timeout`: `timeout` exits
+    // immediately with an input-redirection error when Dock.exe was launched
+    // without a console (e.g. from Task Scheduler at logon).
     std::wstring script =
         L"@echo off\r\n"
         L"for /L %%i in (1,1,30) do (\r\n"
-        L"  tasklist /FI \"PID eq " +
-        std::to_wstring(pid) + L"\" | find \"" + std::to_wstring(pid) +
+        L"  tasklist /NH /FI \"PID eq " +
+        std::to_wstring(pid) + L"\" 2>nul | find \"" + std::to_wstring(pid) +
         L"\" >nul\r\n"
         L"  if errorlevel 1 goto runsetup\r\n"
-        L"  timeout /t 1 /nobreak >nul\r\n"
+        L"  ping -n 2 127.0.0.1 >nul\r\n"
         L")\r\n"
         L":runsetup\r\n"
         L"start \"\" /wait \"" + installerPath +
@@ -1206,22 +1213,30 @@ bool Updater::StagePortableUpdateAndRestart(const std::wstring& downloadedExe) {
     if (!isBatchSafe(downloadedExe) || !isBatchSafe(currentPath)) {
         return false;
     }
-    const std::wstring batch = TempDirectory() + L"\\hoverdock-update-" + std::to_wstring(GetTickCount64()) + L".bat";
-    // Wait for the dock PID to exit, then replace and relaunch.
+    const std::wstring tick = std::to_wstring(GetTickCount64());
+    const std::wstring batch = TempDirectory() + L"\\hoverdock-update-" + tick + L".bat";
+    const std::wstring backupPath = currentPath + L"." + tick + L".old";
+    // Wait for the dock PID to exit, then replace and relaunch. If another
+    // process (e.g. an older elevated --cpu-sensor worker) still maps the exe,
+    // rename the running image aside first so the new binary can take its place.
     const DWORD pid = GetCurrentProcessId();
     std::wstring script =
         L"@echo off\r\n"
-        L"for /L %%i in (1,1,20) do (\r\n"
-        L"  tasklist /FI \"PID eq " +
-        std::to_wstring(pid) + L"\" | find \"" + std::to_wstring(pid) +
+        L"for /L %%i in (1,1,30) do (\r\n"
+        L"  tasklist /NH /FI \"PID eq " +
+        std::to_wstring(pid) + L"\" 2>nul | find \"" + std::to_wstring(pid) +
         L"\" >nul\r\n"
         L"  if errorlevel 1 goto replaced\r\n"
-        L"  timeout /t 1 /nobreak >nul\r\n"
+        L"  ping -n 2 127.0.0.1 >nul\r\n"
         L")\r\n"
         L":replaced\r\n"
         L"move /y \"" +
         downloadedExe + L"\" \"" + currentPath +
-        L"\" >nul\r\n"
+        L"\" >nul 2>&1\r\n"
+        L"if exist \"" + downloadedExe + L"\" (\r\n"
+        L"  move /y \"" + currentPath + L"\" \"" + backupPath + L"\" >nul 2>&1\r\n"
+        L"  move /y \"" + downloadedExe + L"\" \"" + currentPath + L"\" >nul 2>&1\r\n"
+        L")\r\n"
         L"start \"\" \"" +
         currentPath +
         L"\"\r\n"
@@ -1241,4 +1256,30 @@ bool Updater::StagePortableUpdateAndRestart(const std::wstring& downloadedExe) {
     HINSTANCE launched = ShellExecuteW(nullptr, L"open", batch.c_str(), nullptr, nullptr,
         SW_HIDE);
     return reinterpret_cast<INT_PTR>(launched) > 32;
+}
+
+void Updater::CleanupStaleUpdateBackups() noexcept {
+    try {
+        const std::wstring exePath = CurrentExecutablePath();
+        const size_t slash = exePath.find_last_of(L"\\/");
+        if (slash == std::wstring::npos || slash + 1 >= exePath.size()) {
+            return;
+        }
+        const std::wstring dir = exePath.substr(0, slash);
+        const std::wstring exeName = exePath.substr(slash + 1);
+        const std::wstring pattern = dir + L"\\" + exeName + L"*.old";
+        WIN32_FIND_DATAW findData{};
+        HANDLE find = FindFirstFileW(pattern.c_str(), &findData);
+        if (find == INVALID_HANDLE_VALUE) {
+            return;
+        }
+        do {
+            if ((findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                const std::wstring candidate = dir + L"\\" + findData.cFileName;
+                DeleteFileW(candidate.c_str());
+            }
+        } while (FindNextFileW(find, &findData) != FALSE);
+        FindClose(find);
+    } catch (...) {
+    }
 }
