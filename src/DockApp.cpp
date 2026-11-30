@@ -2962,30 +2962,27 @@ LRESULT CALLBACK DockApp::OverflowWindowProcedure(HWND window, UINT message, WPA
         if (app != nullptr) {
             const bool prevActive = app->m_qsCache.fans.anyActiveControl ||
                 app->m_qsCache.fans.anyIdentifyActive;
-            // Preserve the user's in-flight curve edit if a background RPM tick arrives mid-drag.
-            const bool preserveDrag = app->m_qsFanCurveDragPoint >= 0 &&
-                app->m_qsFanCurveDragFan >= 0 &&
-                static_cast<size_t>(app->m_qsFanCurveDragFan) < app->m_qsCache.fans.fans.size();
-            fan_policy::FanCurveArray savedCurve{};
-            bool savedCustom = false;
-            if (preserveDrag) {
-                const FanChannelSnapshot& dragged =
-                    app->m_qsCache.fans.fans[static_cast<size_t>(app->m_qsFanCurveDragFan)];
-                savedCurve = dragged.customCurve;
-                savedCustom = dragged.hasCustomCurve;
-            }
-            if (ApplyQuickSettingsFans(app->m_qsCache)) {
-                if (preserveDrag &&
-                    static_cast<size_t>(app->m_qsFanCurveDragFan) < app->m_qsCache.fans.fans.size()) {
-                    FanChannelSnapshot& dragged =
-                        app->m_qsCache.fans.fans[static_cast<size_t>(app->m_qsFanCurveDragFan)];
-                    dragged.customCurve = savedCurve;
-                    dragged.hasCustomCurve = savedCustom;
-                }
+            const size_t prevCount = app->m_qsCache.fans.fans.size();
+            const bool prevScanning = app->m_qsCache.fans.scanning;
+            const bool prevNeedsElev = app->m_qsCache.fans.needsElevatedHelper;
+            const std::wstring prevSummary = app->m_qsCache.fans.summarySource;
+            const bool prevLoop = app->m_qsCache.fans.anyActiveControl;
+            if (app->ApplyQuickSettingsFansPreservingDrag()) {
                 app->SyncFanConfigToIni();
                 if (app->IsOverflowOpen()) {
                     if (app->m_qsPage == QuickSettingsPage::Fans) {
-                        app->QueueOverflowPaint(false);
+                        const bool structureChanged =
+                            app->m_qsCache.fans.fans.size() != prevCount ||
+                            app->m_qsCache.fans.scanning != prevScanning ||
+                            app->m_qsCache.fans.needsElevatedHelper != prevNeedsElev ||
+                            app->m_qsCache.fans.summarySource != prevSummary ||
+                            app->m_qsCache.fans.anyActiveControl != prevLoop ||
+                            !app->m_qsFansViewportValid;
+                        if (structureChanged) {
+                            app->QueueOverflowPaint(false);
+                        } else {
+                            app->PaintOverflowFansFast(-1, true);
+                        }
                     } else if (app->m_qsPage == QuickSettingsPage::Home && app->m_qsFansStatusValid) {
                         const bool nowActive = app->m_qsCache.fans.anyActiveControl ||
                             app->m_qsCache.fans.anyIdentifyActive;
@@ -7009,6 +7006,12 @@ void DockApp::FinishOverflowHide() noexcept {
     m_qsFansScroll = 0.0F;
     m_qsFansScrollTarget = 0.0F;
     m_qsFansMaxScroll = 0;
+    m_qsFansViewportValid = false;
+    m_qsFansStripDirty = true;
+    m_qsFansStripWidth = 0;
+    m_qsFansStripHeight = 0;
+    m_qsFansCardTops.clear();
+    m_qsFansCardHeights.clear();
     m_qsCache.mediaScrubPreview = -1.0F;
     ResetQsChevronFade();
     std::vector<uint8_t>().swap(m_overflowPresentBits);
@@ -7017,6 +7020,7 @@ void DockApp::FinishOverflowHide() noexcept {
     std::vector<uint8_t>().swap(m_overflowGlass);
     std::vector<uint8_t>().swap(m_qsContentScratch);
     std::vector<uint8_t>().swap(m_qsFansListScratch);
+    std::vector<uint8_t>().swap(m_qsFansStripCache);
     std::vector<uint8_t>().swap(m_qsChevronScratch);
     std::vector<uint8_t>().swap(m_qsTrayArrowScratch);
     InvalidateOverflowGlass();
@@ -11061,6 +11065,9 @@ void DockApp::PaintOverflowPopup() {
     m_overflowUnderlayBits.resize(bytes);
     std::memcpy(m_overflowUnderlayBits.data(), pixels, bytes);
     PaintQsLiveOverlays(pixels, width, height, scale);
+    if (m_qsPage == QuickSettingsPage::Fans && m_qsFansViewportValid) {
+        PaintFansViewportInto(pixels, width, height, scale, true, -1);
+    }
     QsLiveSignatures(m_qsMeterPaintedSig, m_qsScrubPaintedSig);
     m_qsMediaTimePaintedSig = QsMediaTimeSignature();
 

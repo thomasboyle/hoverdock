@@ -512,6 +512,7 @@ private:
     void CommitQuickSettingsMediaSeek();
     void AdjustCaptureGain(float delta);
     void ApplyQuickSettingsCommand(const TrayFlyoutHit& hit, UINT message);
+    bool ApplyQuickSettingsFansPreservingDrag();
     void SyncFansAnimTimer() noexcept;
     void StepFansAnim();
     void ScrollFansList(int wheelDelta);
@@ -519,6 +520,9 @@ private:
     void UpdateFanCurveDrag(POINT clientPoint);
     void EndFanCurveDrag(bool commit);
     void UpdateFanCurveHover(POINT clientPoint);
+    void PaintFansViewportInto(uint8_t* pixels, int width, int height, float scale,
+        bool rebuildStrip, int singleDirtyCard = -1);
+    void PaintOverflowFansFast(int singleDirtyCard = -1, bool rebuildStrip = false);
     void DrainBrightnessWheel();
     void ScrollBrightness(int delta);
     void RefreshBrightnessAsync();
@@ -1556,7 +1560,17 @@ private:
     float m_qsFansScrollTarget = 0.0F;
     LONG m_qsFansMaxScroll = 0;
     RECT m_qsFansViewportRect{};
+    bool m_qsFansViewportValid = false;
+    LONG m_qsFansPadding = 0;
+    LONG m_qsFansPanelWidth = 0;
+    LONG m_qsFansShadowMargin = 0;
     std::vector<uint8_t> m_qsFansListScratch;
+    std::vector<uint8_t> m_qsFansStripCache;
+    int m_qsFansStripWidth = 0;
+    int m_qsFansStripHeight = 0;
+    bool m_qsFansStripDirty = true;
+    std::vector<LONG> m_qsFansCardTops;
+    std::vector<LONG> m_qsFansCardHeights;
     int m_qsFanCurveExpanded = -1;
     int m_qsFanCurveAnimIndex = -1;
     float m_qsFanCurveExpand = 0.0F;
