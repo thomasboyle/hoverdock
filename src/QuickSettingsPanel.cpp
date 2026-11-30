@@ -96,10 +96,10 @@ constexpr int kLinkPower = 4;
 constexpr int kLinkTaskbar = 5;
 constexpr int kLinkBluetooth = 7;
 constexpr int kLinkDisplay = 8;
-constexpr int kLinkNight = 9;
-constexpr int kLinkMixer = 10;
+constexpr int kLinkNight = kQsLinkNight;
+constexpr int kLinkMixer = kQsLinkMixer;
 // Opens the in-panel Bluetooth drill-in (Airplane page row).
-constexpr int kLinkBluetoothPage = 11;
+constexpr int kLinkBluetoothPage = kQsLinkBluetoothPage;
 constexpr int kLinkStartupApps = 12;
 constexpr int kLinkDisplayAdvanced = 13;
 
@@ -4755,15 +4755,15 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
         y += sectionH;
     };
     auto footer = [&](const wchar_t* label, int link) {
-        const RECT row{padding, y, panelWidth - padding, y + listRow};
+        const LONG footerH = std::max(40L, std::lround(44.0F * scale));
+        const LONG footerInset = std::max(4L, std::lround(6.0F * scale));
+        const RECT row{padding, y, panelWidth - padding, y + footerH};
         if (draw) {
-            SetFlyoutChromeInk(accentR, accentG, accentB);
-            text(row, labelFont, std::wstring(label) + L"    \u203A",
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE, 255);
-            restoreInk();
+            text({row.left + footerInset, row.top, row.right - footerInset, row.bottom}, labelFont,
+                std::wstring(label) + L"    \u203A", DT_LEFT | DT_VCENTER | DT_SINGLELINE, 255);
         }
         push(TrayFlyoutHitKind::MoreSettings, row, link);
-        y += listRow;
+        y += footerH;
     };
 
     const TrayStatus& tray = m_tray.Status();
@@ -5351,10 +5351,8 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
     auto menuLink = [&](const wchar_t* label, int link) {
         const RECT row{padding, y, panelWidth - padding, y + menuRow};
         if (draw) {
-            SetFlyoutChromeInk(accentR, accentG, accentB);
             text({row.left + menuInset, row.top, row.right - menuInset, row.bottom}, labelFont, label,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE, 255);
-            restoreInk();
         }
         push(TrayFlyoutHitKind::MoreSettings, row, link);
         y += menuRow;
@@ -5988,6 +5986,7 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
         menuItem(L'\uE945', false, running,
             running ? std::wstring(L"Boosting\u2026") : std::wstring(run != nullptr ? L"Boost Again" : L"Boost Now"),
             running ? m_boostStatus : kNoTrailing, L'\0', TrayFlyoutHitKind::Boost, -1);
+        hairline();
         menuLink(L"Startup Apps Settings\u2026", kLinkStartupApps);
     } else {
         // macOS Control Centre Display module: brightness slider between two

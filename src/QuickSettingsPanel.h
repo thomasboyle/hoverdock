@@ -234,6 +234,13 @@ void RemoveLegacyAutomaticPowerPlan();
 // Shared macOS 26 Control Centre controls + accent, used by Quick Settings and
 // Dock Settings (defined in QuickSettingsPanel.cpp).
 namespace dock_detail {
+inline constexpr int kQsLinkNight = 9;
+inline constexpr int kQsLinkMixer = 10;
+inline constexpr int kQsLinkBluetoothPage = 11;
+[[nodiscard]] constexpr bool IsQsFooterSettingsLink(int link) noexcept {
+    return link != kQsLinkNight && link != kQsLinkMixer && link != kQsLinkBluetoothPage;
+}
+
 struct CcAccents {
     uint8_t accentR;
     uint8_t accentG;

@@ -1913,20 +1913,215 @@ void UpsertTrayIcon(std::vector<TrayNotifyIcon>& icons, TrayNotifyIcon& candidat
     }
 }
 
+void HideShellTrayIfShown(bool hideShellTray = true) noexcept {
+    if (hideShellTray) {
+        HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (tray != nullptr && IsWindowVisible(tray) != FALSE) {
+            SetWindowPos(tray, HWND_BOTTOM, 0, 0, 0, 0,
+                SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+    HWND overflow = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
+    if (overflow != nullptr && IsWindowVisible(overflow) != FALSE) {
+        ShowWindow(overflow, SW_HIDE);
+    }
+}
+
+// On Win11 with the taskbar hidden, TopLevelWindowForOverflowXamlIsland is not
+// populated until the system tray chevron has been invoked once. On Win11 XAML
+// SystemTray, the chevron is a SystemTray.NormalButton with AutomationId
+// "SystemTrayIcon" positioned before any promoted NotifyItemIcon buttons.
+bool InvokeOverflowChevron(const ShellButtonCollector& collector,
+    const std::vector<HWND>& trayBridges) {
+    if (collector.automation == nullptr || collector.buttons == nullptr) {
+        return false;
+    }
+    IUIAutomationElement* chevron = nullptr;
+    int chevronPriority = 0;
+    for (HWND trayBridge : trayBridges) {
+        IUIAutomationElement* root = nullptr;
+        if (FAILED(collector.automation->ElementFromHandle(trayBridge, &root)) || root == nullptr) {
+            continue;
+        }
+        IUIAutomationElementArray* found = nullptr;
+        if (FAILED(root->FindAll(TreeScope_Descendants, collector.buttons, &found)) ||
+            found == nullptr) {
+            root->Release();
+            continue;
+        }
+        bool seenNotifyItem = false;
+        int length = 0;
+        found->get_Length(&length);
+        for (int index = 0; index < length; ++index) {
+            IUIAutomationElement* element = nullptr;
+            if (FAILED(found->GetElement(index, &element)) || element == nullptr) {
+                continue;
+            }
+            BSTR automationId = nullptr;
+            BSTR name = nullptr;
+            element->get_CurrentAutomationId(&automationId);
+            element->get_CurrentName(&name);
+            const std::wstring_view idView =
+                automationId != nullptr ? std::wstring_view(automationId) : std::wstring_view();
+            const std::wstring nameLower =
+                LowerCopy(TrimEdges(name != nullptr ? std::wstring_view(name) : std::wstring_view()));
+            const bool isNotifyItem = idView == L"NotifyItemIcon";
+            const bool isSystemTrayIcon = idView == L"SystemTrayIcon";
+            SysFreeString(automationId);
+            SysFreeString(name);
+
+            if (isNotifyItem) {
+                seenNotifyItem = true;
+                element->Release();
+                continue;
+            }
+            int priority = 0;
+            if (nameLower.find(L"hidden") != std::wstring::npos ||
+                nameLower.find(L"chevron") != std::wstring::npos ||
+                nameLower.find(L"overflow") != std::wstring::npos) {
+                priority = 3;
+            } else if (isSystemTrayIcon && !seenNotifyItem) {
+                priority = 2;
+            } else if (isSystemTrayIcon) {
+                priority = 1;
+            }
+            // Use >= for priority 2 so the SystemTrayIcon immediately preceding
+            // the first NotifyItemIcon wins.
+            if (priority > chevronPriority || (priority == 2 && chevronPriority == 2)) {
+                if (chevron != nullptr) {
+                    chevron->Release();
+                }
+                chevron = element;
+                chevronPriority = priority;
+            } else {
+                element->Release();
+            }
+        }
+        found->Release();
+        root->Release();
+        if (chevronPriority == 3) {
+            break;
+        }
+    }
+    if (chevron == nullptr) {
+        return false;
+    }
+
+    bool invoked = false;
+    IUIAutomationInvokePattern* invoke = nullptr;
+    if (SUCCEEDED(chevron->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&invoke))) &&
+        invoke != nullptr) {
+        invoked = SUCCEEDED(invoke->Invoke());
+        invoke->Release();
+    } else {
+        IUIAutomationTogglePattern* toggle = nullptr;
+        if (SUCCEEDED(chevron->GetCurrentPatternAs(
+                UIA_TogglePatternId, IID_PPV_ARGS(&toggle))) &&
+            toggle != nullptr) {
+            invoked = SUCCEEDED(toggle->Toggle());
+            toggle->Release();
+        }
+    }
+    chevron->Release();
+    return invoked;
+}
+
+struct OverflowRealizeState {
+    std::mutex mutex;
+    HWND trayWindow = nullptr;
+    DWORD trayPid = 0;
+    bool realized = false;
+    ULONGLONG retryAfterMs = 0;
+};
+
+OverflowRealizeState& OverflowRealizeCache() {
+    static OverflowRealizeState state;
+    return state;
+}
+
 std::vector<TrayNotifyIcon> EnumerateShellButtons(bool assignIcons = true) {
     std::vector<TrayNotifyIcon> icons;
     ShellButtonCollector collector;
     if (!collector.Open()) {
         return icons;
     }
-    for (HWND bridge : ChildrenByClassFragment(
-             FindWindowW(L"Shell_TrayWnd", nullptr), L"DesktopWindowContentBridge")) {
+    HWND trayWindow = FindWindowW(L"Shell_TrayWnd", nullptr);
+    DWORD trayPid = 0;
+    if (trayWindow != nullptr) {
+        GetWindowThreadProcessId(trayWindow, &trayPid);
+    }
+    const std::vector<HWND> trayBridges =
+        ChildrenByClassFragment(trayWindow, L"DesktopWindowContentBridge");
+    for (HWND bridge : trayBridges) {
         collector.Collect(bridge, icons);
     }
-    for (HWND bridge : ChildrenByClassFragment(
-             FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr),
-             L"DesktopWindowContentBridge")) {
+    const size_t beforeOverflow = icons.size();
+    HWND overflowWindow = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
+    for (HWND bridge :
+        ChildrenByClassFragment(overflowWindow, L"DesktopWindowContentBridge")) {
         collector.Collect(bridge, icons);
+    }
+    if (icons.size() > beforeOverflow) {
+        if (trayWindow != nullptr && trayPid != 0) {
+            OverflowRealizeState& state = OverflowRealizeCache();
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.trayWindow = trayWindow;
+            state.trayPid = trayPid;
+            state.realized = true;
+            state.retryAfterMs = 0;
+        }
+    } else if (trayWindow != nullptr && trayPid != 0 && !trayBridges.empty()) {
+        bool shouldRealize = false;
+        const ULONGLONG now = GetTickCount64();
+        {
+            OverflowRealizeState& state = OverflowRealizeCache();
+            std::lock_guard<std::mutex> lock(state.mutex);
+            const bool sameExplorer =
+                state.trayWindow == trayWindow && state.trayPid == trayPid;
+            shouldRealize = !sameExplorer || (!state.realized && now >= state.retryAfterMs);
+        }
+        if (shouldRealize) {
+            const bool trayWasVisible = IsWindowVisible(trayWindow) != FALSE;
+            const bool overflowWasVisible =
+                overflowWindow != nullptr && IsWindowVisible(overflowWindow) != FALSE;
+            const HWND prevForeground = GetForegroundWindow();
+            if (InvokeOverflowChevron(collector, trayBridges)) {
+                for (int attempt = 0; attempt < 10; ++attempt) {
+                    Sleep(20);
+                    overflowWindow = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
+                    for (HWND bridge : ChildrenByClassFragment(
+                             overflowWindow, L"DesktopWindowContentBridge")) {
+                        collector.Collect(bridge, icons);
+                    }
+                    if (icons.size() > beforeOverflow) {
+                        break;
+                    }
+                }
+                if (!overflowWasVisible) {
+                    HideShellTrayIfShown(!trayWasVisible);
+                } else if (!trayWasVisible && IsWindowVisible(trayWindow) != FALSE) {
+                    SetWindowPos(trayWindow, HWND_BOTTOM, 0, 0, 0, 0,
+                        SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+                const HWND currentFg = GetForegroundWindow();
+                if (prevForeground != nullptr && currentFg != prevForeground &&
+                    IsWindow(prevForeground) != FALSE) {
+                    DWORD fgPid = 0;
+                    if (currentFg != nullptr) {
+                        GetWindowThreadProcessId(currentFg, &fgPid);
+                    }
+                    if (fgPid == trayPid) {
+                        SetForegroundWindow(prevForeground);
+                    }
+                }
+                OverflowRealizeState& state = OverflowRealizeCache();
+                std::lock_guard<std::mutex> lock(state.mutex);
+                state.trayWindow = trayWindow;
+                state.trayPid = trayPid;
+                state.realized = icons.size() > beforeOverflow || overflowWindow != nullptr;
+                state.retryAfterMs = state.realized ? 0ULL : (GetTickCount64() + 30000ULL);
+            }
+        }
     }
     if (assignIcons) {
         AssignShellIcons(icons);
@@ -2316,18 +2511,6 @@ bool SystemTray::OpenNotificationCenter() {
     return OpenDateTimeSettings();
 }
 
-void HideShellTrayIfShown() noexcept {
-    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
-    if (tray != nullptr && IsWindowVisible(tray) != FALSE) {
-        SetWindowPos(tray, HWND_BOTTOM, 0, 0, 0, 0,
-            SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    }
-    HWND overflow = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
-    if (overflow != nullptr && IsWindowVisible(overflow) != FALSE) {
-        ShowWindow(overflow, SW_HIDE);
-    }
-}
-
 int FindBestShellButtonInBridge(const ShellButtonCollector& collector, HWND bridge,
     const tray_policy::TrayIdentity& identity, IUIAutomationElement*& best, HWND& bestBridge,
     int& bestScore) {
@@ -2382,104 +2565,6 @@ int FindBestShellButtonInBridge(const ShellButtonCollector& collector, HWND brid
     found->Release();
     root->Release();
     return notifyItemCount;
-}
-
-// On Win11 with the taskbar hidden, TopLevelWindowForOverflowXamlIsland is not
-// populated until the system tray chevron has been invoked once. On Win11 XAML
-// SystemTray, the chevron is a SystemTray.NormalButton with AutomationId
-// "SystemTrayIcon" positioned before any promoted NotifyItemIcon buttons.
-bool InvokeOverflowChevron(const ShellButtonCollector& collector,
-    const std::vector<HWND>& trayBridges) {
-    if (collector.automation == nullptr || collector.buttons == nullptr) {
-        return false;
-    }
-    IUIAutomationElement* chevron = nullptr;
-    int chevronPriority = 0;
-    for (HWND trayBridge : trayBridges) {
-        IUIAutomationElement* root = nullptr;
-        if (FAILED(collector.automation->ElementFromHandle(trayBridge, &root)) || root == nullptr) {
-            continue;
-        }
-        IUIAutomationElementArray* found = nullptr;
-        if (FAILED(root->FindAll(TreeScope_Descendants, collector.buttons, &found)) ||
-            found == nullptr) {
-            root->Release();
-            continue;
-        }
-        bool seenNotifyItem = false;
-        int length = 0;
-        found->get_Length(&length);
-        for (int index = 0; index < length; ++index) {
-            IUIAutomationElement* element = nullptr;
-            if (FAILED(found->GetElement(index, &element)) || element == nullptr) {
-                continue;
-            }
-            BSTR automationId = nullptr;
-            BSTR name = nullptr;
-            element->get_CurrentAutomationId(&automationId);
-            element->get_CurrentName(&name);
-            const std::wstring_view idView =
-                automationId != nullptr ? std::wstring_view(automationId) : std::wstring_view();
-            const std::wstring nameLower =
-                LowerCopy(TrimEdges(name != nullptr ? std::wstring_view(name) : std::wstring_view()));
-            const bool isNotifyItem = idView == L"NotifyItemIcon";
-            const bool isSystemTrayIcon = idView == L"SystemTrayIcon";
-            SysFreeString(automationId);
-            SysFreeString(name);
-
-            if (isNotifyItem) {
-                seenNotifyItem = true;
-                element->Release();
-                continue;
-            }
-            int priority = 0;
-            if (nameLower.find(L"hidden") != std::wstring::npos ||
-                nameLower.find(L"chevron") != std::wstring::npos ||
-                nameLower.find(L"overflow") != std::wstring::npos) {
-                priority = 3;
-            } else if (isSystemTrayIcon && !seenNotifyItem) {
-                priority = 2;
-            } else if (isSystemTrayIcon) {
-                priority = 1;
-            }
-            // Use >= for priority 2 so the SystemTrayIcon immediately preceding
-            // the first NotifyItemIcon wins.
-            if (priority > chevronPriority || (priority == 2 && chevronPriority == 2)) {
-                if (chevron != nullptr) {
-                    chevron->Release();
-                }
-                chevron = element;
-                chevronPriority = priority;
-            } else {
-                element->Release();
-            }
-        }
-        found->Release();
-        root->Release();
-        if (chevronPriority == 3) {
-            break;
-        }
-    }
-    if (chevron == nullptr) {
-        return false;
-    }
-
-    bool invoked = false;
-    IUIAutomationInvokePattern* invoke = nullptr;
-    if (SUCCEEDED(chevron->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&invoke))) &&
-        invoke != nullptr) {
-        invoked = SUCCEEDED(invoke->Invoke());
-        invoke->Release();
-    } else {
-        IUIAutomationTogglePattern* toggle = nullptr;
-        if (SUCCEEDED(chevron->GetCurrentPatternAs(UIA_TogglePatternId, IID_PPV_ARGS(&toggle))) &&
-            toggle != nullptr) {
-            invoked = SUCCEEDED(toggle->Toggle());
-            toggle->Release();
-        }
-    }
-    chevron->Release();
-    return invoked;
 }
 
 bool PostRightClickToShellButton(IUIAutomationElement* button, HWND bridge) {

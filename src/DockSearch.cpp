@@ -771,9 +771,8 @@ bool DockApp::OpenSearch() {
 
     PaintSearch();
     const ULONGLONG painted = GetTickCount64();
-    if (!IsWindowVisible(m_searchWindow)) {
-        ShowWindow(m_searchWindow, SW_SHOW);
-    }
+    SetWindowPos(m_searchWindow, HWND_TOPMOST, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     const bool focused = ForceForeground(m_searchWindow);
     SetTimer(m_searchWindow, kCaretTimerId, kCaretBlinkMs, nullptr);
     SetTimer(m_searchWindow, kSearchAnimTimerId, BackdropFrameIntervalMs(), nullptr);

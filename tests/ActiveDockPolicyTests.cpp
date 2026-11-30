@@ -238,6 +238,54 @@ void TestGameAndFullscreenSuppression() {
     EXPECT(!ShouldSuppressSearchHotkeyAtCursor(normalMaximized, true));
     EXPECT(!ShouldSuppressSearchHotkeyAtCursor(normalMaximized, false));
     EXPECT(!ShouldTrackCursorMonitorForSearchHotkey(normalMaximized, 2U, true));
+
+    // Steam client (SDL_app) is a desktop launcher, not a game: Spotlight and
+    // dock remain available whether Steam is maximized or in fullscreen/Big Picture,
+    // while actual SDL_app games still suppress them.
+    using active_dock_policy::IsDesktopLauncherExecutable;
+    EXPECT(IsDesktopLauncherExecutable(L"steam.exe"));
+    EXPECT(IsDesktopLauncherExecutable(L"STEAM.EXE"));
+    EXPECT(IsDesktopLauncherExecutable(L"steamwebhelper.exe"));
+    EXPECT(IsDesktopLauncherExecutable(L"steam"));
+    EXPECT(IsDesktopLauncherExecutable(L"steamwebhelper"));
+    EXPECT(!IsDesktopLauncherExecutable(L"cs2.exe"));
+    EXPECT(!IsDesktopLauncherExecutable(L"GameOverlayUI.exe"));
+    EXPECT(!IsDesktopLauncherExecutable(L"steamvr.exe"));
+
+    ForegroundWindowSnapshot steamFullscreen{};
+    steamFullscreen.hasForeground = true;
+    steamFullscreen.hasCaptionOrThickFrame = false;
+    steamFullscreen.isZoomed = false;
+    steamFullscreen.coversMonitor = true;
+    steamFullscreen.noChrome = true;
+    steamFullscreen.isDesktopLauncher = true;
+    steamFullscreen.d3dFullscreen = true;
+    steamFullscreen.qunsBusy = true;
+    steamFullscreen.fillsHalfMonitor = true;
+    EXPECT(!ShouldSuppressDockForForeground(steamFullscreen));
+    EXPECT(!ShouldSuppressSearchHotkeyForForeground(steamFullscreen));
+    EXPECT(!ShouldSuppressSearchHotkeyAtCursor(steamFullscreen, true));
+
+    ForegroundWindowSnapshot steamMaximized{};
+    steamMaximized.hasForeground = true;
+    steamMaximized.hasCaptionOrThickFrame = true;
+    steamMaximized.isZoomed = true;
+    steamMaximized.coversMonitor = true;
+    steamMaximized.noChrome = true;
+    steamMaximized.isDesktopLauncher = true;
+    EXPECT(!ShouldSuppressDockForForeground(steamMaximized));
+    EXPECT(!ShouldSuppressSearchHotkeyForForeground(steamMaximized));
+
+    // Real SDL_app game still suppresses both dock and Spotlight.
+    ForegroundWindowSnapshot sdlGame{};
+    sdlGame.hasForeground = true;
+    sdlGame.hasCaptionOrThickFrame = false;
+    sdlGame.coversMonitor = true;
+    sdlGame.noChrome = true;
+    sdlGame.isGameWindowClass = true;
+    sdlGame.isDesktopLauncher = false;
+    EXPECT(ShouldSuppressDockForForeground(sdlGame));
+    EXPECT(ShouldSuppressSearchHotkeyForForeground(sdlGame));
 }
 
 void TestCursorMonitorCrossingTracker() {

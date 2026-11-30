@@ -9492,7 +9492,10 @@ void DockApp::ApplyTrayIcons(std::vector<TrayNotifyIcon>&& icons) {
     bool same = m_overflowIconsLoaded && icons.size() == m_overflowIcons.size();
     for (size_t index = 0; same && index < icons.size(); ++index) {
         same = icons[index].tip == m_overflowIcons[index].tip &&
-            icons[index].executablePath == m_overflowIcons[index].executablePath;
+            icons[index].executablePath == m_overflowIcons[index].executablePath &&
+            icons[index].shellButton == m_overflowIcons[index].shellButton &&
+            icons[index].shellName == m_overflowIcons[index].shellName &&
+            (icons[index].icon != nullptr) == (m_overflowIcons[index].icon != nullptr);
     }
     m_overflowIcons = std::move(icons);
     m_overflowIconsLoaded = true;
@@ -9920,16 +9923,6 @@ void DockApp::ApplyOverflowHoverHighlight(uint8_t* pixels, int width, int height
             break;
         }
         [[fallthrough]];
-    case TrayFlyoutHitKind::MoreSettings:
-        // Only the macOS style "Wi-Fi Settings..." / "Bluetooth Settings..."
-        // menu rows get a plate; other pages keep their bare footer links.
-        if (hit.kind == TrayFlyoutHitKind::MoreSettings && m_qsPage != QuickSettingsPage::Wifi &&
-            m_qsPage != QuickSettingsPage::Bluetooth && m_qsPage != QuickSettingsPage::Boost &&
-            m_qsPage != QuickSettingsPage::Display && m_qsPage != QuickSettingsPage::RefreshRate &&
-            m_qsPage != QuickSettingsPage::Power) {
-            break;
-        }
-        [[fallthrough]];
     case TrayFlyoutHitKind::PowerMode:
     case TrayFlyoutHitKind::SpeedTest:
     case TrayFlyoutHitKind::WifiNetwork:
@@ -9942,6 +9935,29 @@ void DockApp::ApplyOverflowHoverHighlight(uint8_t* pixels, int width, int height
         const float scale = static_cast<float>(HostDpi() == 0 ? 96U : HostDpi()) / 96.0F;
         FillSquirclePremul(pixels, width, height, hit.bounds, ContentSquircleRadius(hit.bounds, scale),
             0.10F);
+        break;
+    }
+    case TrayFlyoutHitKind::MoreSettings: {
+        const float scale = static_cast<float>(HostDpi() == 0 ? 96U : HostDpi()) / 96.0F;
+        if (dock_detail::IsQsFooterSettingsLink(hit.index)) {
+            const bool light = !m_config.MacosControlCentreGlass();
+            const uint8_t inkR = light ? static_cast<uint8_t>(33) : static_cast<uint8_t>(245);
+            const uint8_t inkG = light ? static_cast<uint8_t>(34) : static_cast<uint8_t>(245);
+            const uint8_t inkB = light ? static_cast<uint8_t>(36) : static_cast<uint8_t>(247);
+            const LONG insetY = (std::max)(2L, static_cast<LONG>(std::lround(3.0F * scale)));
+            const RECT pill{hit.bounds.left, hit.bounds.top + insetY, hit.bounds.right,
+                hit.bounds.bottom - insetY};
+            const float h = static_cast<float>((std::max)(2L, pill.bottom - pill.top));
+            const float r = 0.5F * h;
+            const float leftCx = static_cast<float>(pill.left) + r;
+            const float rightCx = (std::max)(leftCx, static_cast<float>(pill.right) - r);
+            const float cy = 0.5F * static_cast<float>(pill.top + pill.bottom);
+            FillPillColorPremul(pixels, width, height, leftCx, rightCx, cy, r, 0.14F, inkB, inkG,
+                inkR);
+        } else {
+            FillSquirclePremul(pixels, width, height, hit.bounds,
+                ContentSquircleRadius(hit.bounds, scale), 0.10F);
+        }
         break;
     }
     case TrayFlyoutHitKind::QsEditControls: {
@@ -15237,6 +15253,34 @@ HWND DockApp::ForegroundAppWindow(
 
 namespace {
 
+bool IsDesktopLauncherWindow(HWND window) noexcept {
+    if (window == nullptr) {
+        return false;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (pid == 0) {
+        return false;
+    }
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (process == nullptr) {
+        return false;
+    }
+    wchar_t path[1024]{};
+    DWORD length = static_cast<DWORD>(std::size(path));
+    const BOOL ok = QueryFullProcessImageNameW(process, 0, path, &length);
+    CloseHandle(process);
+    if (ok == FALSE || length == 0) {
+        return false;
+    }
+    std::wstring_view view(path, length);
+    const size_t slash = view.find_last_of(L"\\/");
+    if (slash != std::wstring_view::npos) {
+        view.remove_prefix(slash + 1);
+    }
+    return active_dock_policy::IsDesktopLauncherExecutable(view);
+}
+
 active_dock_policy::ForegroundWindowSnapshot CaptureForegroundSnapshot(
     HWND foreground, std::wstring_view className, bool queryNotificationState, HMONITOR* monitor) noexcept {
     active_dock_policy::ForegroundWindowSnapshot s{};
@@ -15281,6 +15325,11 @@ active_dock_policy::ForegroundWindowSnapshot CaptureForegroundSnapshot(
             s.noChrome = (wr.right - wr.left) - (cr.right - cr.left) <= 8 &&
                 (wr.bottom - wr.top) - (cr.bottom - cr.top) <= 8;
         }
+    }
+    if ((s.isGameWindowClass || s.coversMonitor || s.d3dFullscreen || s.qunsBusy) &&
+        IsDesktopLauncherWindow(foreground)) {
+        s.isDesktopLauncher = true;
+        s.isGameWindowClass = false;
     }
     if (!active_dock_policy::ShouldSuppressDockForForeground(s)) {
         RECT clip{};

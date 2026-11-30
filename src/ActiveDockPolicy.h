@@ -202,6 +202,15 @@ enum class BackdropCadence : uint8_t {
     return false;
 }
 
+// Desktop launcher/store clients (e.g. Steam's SDL_app client) are desktop apps
+// rather than games even when using SDL_app or frameless/fullscreen chrome.
+[[nodiscard]] constexpr bool IsDesktopLauncherExecutable(std::wstring_view exeName) noexcept {
+    return EqualsIgnoreCaseAscii(exeName, L"steam.exe") ||
+        EqualsIgnoreCaseAscii(exeName, L"steamwebhelper.exe") ||
+        EqualsIgnoreCaseAscii(exeName, L"steam") ||
+        EqualsIgnoreCaseAscii(exeName, L"steamwebhelper");
+}
+
 [[nodiscard]] constexpr bool IsCursorClippedToWindow(const RECT& clip,
     const RECT& window, const RECT& virtualScreen) noexcept {
     constexpr long kTol = 4;
@@ -221,6 +230,7 @@ struct ForegroundWindowSnapshot {
     bool coversMonitor = false;
     bool noChrome = false;
     bool isGameWindowClass = false;
+    bool isDesktopLauncher = false;
     bool cursorClippedToWindow = false;
     bool d3dFullscreen = false;
     bool qunsBusy = false;
@@ -229,15 +239,23 @@ struct ForegroundWindowSnapshot {
 
 [[nodiscard]] constexpr bool ShouldSuppressDockForForeground(
     const ForegroundWindowSnapshot& fg) noexcept {
-    return fg.hasForeground && (
-        (!fg.hasCaptionOrThickFrame && fg.coversMonitor) ||
+    if (!fg.hasForeground) {
+        return false;
+    }
+    if (fg.isDesktopLauncher) {
+        return fg.cursorClippedToWindow;
+    }
+    return (!fg.hasCaptionOrThickFrame && fg.coversMonitor) ||
         (fg.noChrome && fg.coversMonitor) ||
         (fg.isGameWindowClass && (fg.isZoomed || fg.coversMonitor)) ||
-        fg.cursorClippedToWindow);
+        fg.cursorClippedToWindow;
 }
 
 [[nodiscard]] constexpr bool ShouldSuppressSearchHotkeyForForeground(
     const ForegroundWindowSnapshot& fg) noexcept {
+    if (fg.hasForeground && fg.isDesktopLauncher) {
+        return fg.cursorClippedToWindow;
+    }
     return fg.d3dFullscreen || (fg.hasForeground && (
         ShouldSuppressDockForForeground(fg) ||
         fg.isGameWindowClass ||
