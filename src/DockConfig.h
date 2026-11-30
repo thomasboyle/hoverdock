@@ -80,6 +80,10 @@ public:
     // means the shipped order. dock.ini key QuickSettingsLayout.
     [[nodiscard]] const std::wstring& QsLayout() const noexcept;
     void SetQsLayout(std::wstring layout);
+    // Persisted per-fan control rules (mode/manual %/tachometer pairing);
+    // empty when every fan is on BIOS/driver Auto. dock.ini key FanSettings.
+    [[nodiscard]] const std::wstring& FanSettings() const noexcept;
+    void SetFanSettings(std::wstring settings);
     // Remembers the last version whose installer/mover was actually launched,
     // with the wall-clock time of the attempt (unix seconds, 0 = none). Used
     // to break reinstall loops: if the install did not take effect (wrong
@@ -136,6 +140,7 @@ private:
     bool m_lightPanels = false;
     bool m_handsFree = true;
     std::wstring m_qsLayout;
+    std::wstring m_fanSettings;
     std::wstring m_lastInstalledVersion;
     long long m_lastInstalledTime = 0;
     int m_lastInstalledAttempts = 0;

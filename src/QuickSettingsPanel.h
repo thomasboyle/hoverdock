@@ -1,5 +1,8 @@
 #pragma once
 
+#include "FanControl.h"
+#include "QsLayoutPolicy.h"
+
 #include <Windows.h>
 
 #include <array>
@@ -23,42 +26,19 @@ enum class QuickSettingsPage : uint8_t {
     Display,
     Boost,
     RefreshRate,
+    Fans,
 };
 
-// Home Control Centre modules, in default grid order. The user can drag them
-// into a different order (dock.ini QuickSettingsLayout).
-enum class QsModule : uint8_t {
-    Wifi = 0,
-    Bluetooth,
-    Boost,
-    Power,
-    SystemTray,
-    Microphone,
-    Sound,
-    Display,
-    // CPU temperature / watts tile (2x1; dock.ini name "temps" for layouts
-    // saved when it was the combined CPU+GPU 2x2 module).
-    Temps,
-    Media,
-    Gpu,
-};
-inline constexpr size_t kQsModuleCount = 11;
-using QsModuleOrder = std::array<uint8_t, kQsModuleCount>;
-struct QsGridCell {
-    int col = 0;
-    int row = 0;
-};
-[[nodiscard]] QsModuleOrder DefaultQsModuleOrder() noexcept;
+[[nodiscard]] QsModuleOrder DefaultQsModuleOrder();
 // Grid footprint of a module in 4-column cells.
 [[nodiscard]] int QsModuleCols(size_t module) noexcept;
 [[nodiscard]] int QsModuleRows(size_t module) noexcept;
-// First-fit flow of `order` into the 4-column grid. False if order is not a
-// permutation of the modules; rows receives the grid height in cells.
+// First-fit flow of `order` into the 4-column grid. False if order is invalid;
+// rows receives the grid height in cells.
 bool PackQsModules(const QsModuleOrder& order, QsGridCell (&cells)[kQsModuleCount], int& rows) noexcept;
 // Comma-separated module names ("wifi,bluetooth,...") for dock.ini.
 [[nodiscard]] std::wstring FormatQsModuleOrder(const QsModuleOrder& order);
-// Parse dock.ini text. Unknown names are ignored, missing modules keep their
-// default relative order; false when the result does not tile the grid.
+// Parse dock.ini text. Unknown names are ignored; false when empty or invalid.
 [[nodiscard]] bool ParseQsModuleOrder(const std::wstring& text, QsModuleOrder& order);
 
 struct QsNamedId {
@@ -157,6 +137,8 @@ struct QuickSettingsCache {
     int cpuTempC = -1;
     int cpuWatts = -1;
     std::vector<QsGpuTemp> gpus;
+    // Fan Control snapshot (populated only when the Fans tile is added/opened).
+    FanControlSnapshot fans;
     // Set when WASAPI capture cannot be opened (permission, missing device).
     std::wstring inputNote;
     // Now Playing, copied from the GSMTC media worker's snapshot (no IPC on
@@ -219,6 +201,8 @@ bool ApplyEnergyAppsResult(QuickSettingsCache& cache);
 void RequestQuickSettingsTemps(HWND notifyHwnd, UINT notifyMsg) noexcept;
 // Copy the latest worker temperatures into cache. True when a value changed.
 bool ApplyQuickSettingsTemps(QuickSettingsCache& cache);
+// Copy the latest fan-control snapshot into cache. True when a value changed.
+bool ApplyQuickSettingsFans(QuickSettingsCache& cache);
 // Fill wifi/adapters/endpoints/power/HDR/night/capture on a worker. Posts
 // notifyMsg when ready; never blocks the UI thread. First paint should use
 // whatever is already in cache (possibly stale).

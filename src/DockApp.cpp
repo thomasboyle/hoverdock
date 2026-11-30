@@ -2380,6 +2380,7 @@ DockApp::DockApp(HINSTANCE instance)
 }
 
 DockApp::~DockApp() {
+    ShutdownFanControl();
     ++m_pinIconGeneration;
     // Refresh jobs use this object: finish them first.
     m_catalogWorker.Stop();
@@ -2714,26 +2715,35 @@ LRESULT CALLBACK DockApp::OverflowWindowProcedure(HWND window, UINT message, WPA
         const POINT downPoint{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         const int downHit = app->OverflowHitIndex(downPoint);
         bool sliderPress = false;
+        bool editActionPress = false;
         if (downHit >= 0 && static_cast<size_t>(downHit) < app->m_overflowHits.size()) {
             const TrayFlyoutHit& slider = app->m_overflowHits[static_cast<size_t>(downHit)];
             const bool editing = app->m_qsEditMode && app->m_qsPage == QuickSettingsPage::Home;
+            if (slider.kind == TrayFlyoutHitKind::QsRemoveModule ||
+                slider.kind == TrayFlyoutHitKind::QsAddModule ||
+                slider.kind == TrayFlyoutHitKind::QsEditControls ||
+                slider.kind == TrayFlyoutHitKind::Settings) {
+                editActionPress = true;
+            }
             if (!editing && (slider.kind == TrayFlyoutHitKind::VolumeSlider ||
                 slider.kind == TrayFlyoutHitKind::BrightnessSlider ||
                 slider.kind == TrayFlyoutHitKind::CaptureGain ||
-                slider.kind == TrayFlyoutHitKind::MediaSeek)) {
+                slider.kind == TrayFlyoutHitKind::MediaSeek ||
+                slider.kind == TrayFlyoutHitKind::FanSlider)) {
                 app->m_qsDragging = true;
                 app->m_qsDragMoved = false;
                 app->m_qsDragKind = slider.kind;
+                app->m_qsDragIndex = slider.index;
                 app->m_qsDragBounds = slider.bounds;
                 SetCapture(window);
-                app->ApplyQuickSettingsSlider(slider.kind, slider.bounds, downPoint.x);
+                app->ApplyQuickSettingsSlider(slider.kind, slider.bounds, downPoint.x, slider.index);
                 sliderPress = true;
             }
         }
         // Like macOS, modules rearrange in Edit Controls mode or while the
         // modifier is held (Ctrl stands in for Command). A release before the
         // drag threshold is still an ordinary click.
-        if (!sliderPress && (app->m_qsEditMode || GetKeyState(VK_CONTROL) < 0)) {
+        if (!sliderPress && !editActionPress && (app->m_qsEditMode || GetKeyState(VK_CONTROL) < 0)) {
             const int module = app->QsModuleAt(downPoint);
             if (module >= 0) {
                 app->m_qsPressArmed = true;
@@ -2752,7 +2762,8 @@ LRESULT CALLBACK DockApp::OverflowWindowProcedure(HWND window, UINT message, WPA
         if (app->m_qsDragging) {
             app->m_qsDragMoved = true;
             const POINT dragPoint{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            app->ApplyQuickSettingsSlider(app->m_qsDragKind, app->m_qsDragBounds, dragPoint.x);
+            app->ApplyQuickSettingsSlider(app->m_qsDragKind, app->m_qsDragBounds, dragPoint.x,
+                app->m_qsDragIndex);
             return 0;
         }
         if (app->m_qsReorderActive) {
@@ -2812,12 +2823,14 @@ LRESULT CALLBACK DockApp::OverflowWindowProcedure(HWND window, UINT message, WPA
         if (message == WM_LBUTTONUP && app->m_qsDragging) {
             const bool moved = app->m_qsDragMoved;
             const TrayFlyoutHitKind dragKind = app->m_qsDragKind;
+            const int dragIndex = app->m_qsDragIndex;
             const RECT dragBounds = app->m_qsDragBounds;
             app->m_qsDragging = false;
             app->m_qsDragMoved = false;
+            app->m_qsDragIndex = -1;
             ReleaseCapture();
             if (!moved) {
-                app->ApplyQuickSettingsSlider(dragKind, dragBounds, point.x);
+                app->ApplyQuickSettingsSlider(dragKind, dragBounds, point.x, dragIndex);
             }
             if (dragKind == TrayFlyoutHitKind::MediaSeek) {
                 app->CommitQuickSettingsMediaSeek();
@@ -2915,6 +2928,30 @@ LRESULT CALLBACK DockApp::OverflowWindowProcedure(HWND window, UINT message, WPA
             if (ApplyQuickSettingsTemps(app->m_qsCache)) {
                 app->m_qsTempsDirty = true;
                 app->PaintOverflowLiveFast();
+            }
+        }
+        return 0;
+
+    case kQsFansResultMessage:
+        if (app != nullptr) {
+            const bool prevActive = app->m_qsCache.fans.anyActiveControl ||
+                app->m_qsCache.fans.anyIdentifyActive;
+            if (ApplyQuickSettingsFans(app->m_qsCache)) {
+                app->SyncFanConfigToIni();
+                if (app->IsOverflowOpen()) {
+                    if (app->m_qsPage == QuickSettingsPage::Fans) {
+                        app->QueueOverflowPaint(false);
+                    } else if (app->m_qsPage == QuickSettingsPage::Home && app->m_qsFansStatusValid) {
+                        const bool nowActive = app->m_qsCache.fans.anyActiveControl ||
+                            app->m_qsCache.fans.anyIdentifyActive;
+                        if (nowActive != prevActive) {
+                            app->QueueOverflowPaint(false);
+                        } else {
+                            app->m_qsFansStatusDirty = true;
+                            app->PaintOverflowLiveFast();
+                        }
+                    }
+                }
             }
         }
         return 0;
@@ -3419,6 +3456,7 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
 
     case WM_ENDSESSION:
         if (wParam != FALSE) {
+            ShutdownFanControl();
             FlushConfigSave();
             StopSearchServices();
             RestoreTaskbar();
@@ -5477,6 +5515,13 @@ void DockApp::EnsureDeferredBootServicesStarted() {
     m_badges.Start(m_window, kBadgeMessage);
     m_bluetooth.Start(m_window, kBluetoothMessage);
     m_bluetooth.SetHandsFree(m_config.HandsFree(), false);
+    // Load persisted fan rules (does NOT start the worker unless the user has
+    // both added the Fans tile and saved an active non-Auto control rule).
+    LoadFanControlConfig(m_config.FanSettings());
+    SyncQsModuleOrder();
+    if (qs_layout::ContainsModule(m_qsOrder, QsModule::Fans) && !m_config.FanSettings().empty()) {
+        TriggerFanRescan();
+    }
     RefreshBrightnessAsync();
     // Earlier versions ran Automatic on a custom "Hoverdock Automatic" plan.
     std::thread(RemoveLegacyAutomaticPowerPlan).detach();
@@ -6915,6 +6960,10 @@ void DockApp::FinishOverflowHide() noexcept {
     m_qsTrayStatusValid = false;
     m_qsTrayStatusDirty = false;
     m_qsTrayStatusRect = {};
+    m_qsFansStatusValid = false;
+    m_qsFansStatusDirty = false;
+    m_qsFansStatusRect = {};
+    SyncFanWorkerVisibility();
     m_qsMeterRect = {};
     m_qsScrubRect = {};
     m_qsMediaLiveRect = {};
@@ -9588,8 +9637,11 @@ bool DockApp::OverflowScreenOrigin(POINT& origin, LONG& caretX) const noexcept {
 }
 
 void DockApp::HandleOverflowClick(const TrayFlyoutHit& hit, UINT message) {
-    // Edit mode (macOS "Edit Controls"): modules only rearrange, never act.
-    if (m_qsEditMode && m_qsPage == QuickSettingsPage::Home && hit.kind != TrayFlyoutHitKind::QsEditControls &&
+    // Edit mode (macOS "Edit Controls"): modules only rearrange or add/remove, never act.
+    if (m_qsEditMode && m_qsPage == QuickSettingsPage::Home &&
+        hit.kind != TrayFlyoutHitKind::QsEditControls &&
+        hit.kind != TrayFlyoutHitKind::QsAddModule &&
+        hit.kind != TrayFlyoutHitKind::QsRemoveModule &&
         hit.kind != TrayFlyoutHitKind::Settings) {
         return;
     }
@@ -9602,6 +9654,46 @@ void DockApp::HandleOverflowClick(const TrayFlyoutHit& hit, UINT message) {
         m_overflowHoverDirtyValid = false;
         ResetQsChevronFade();
         QueueOverflowPaint();
+        break;
+    case TrayFlyoutHitKind::QsAddModule:
+        if (hit.index >= 0 && static_cast<size_t>(hit.index) < kQsModuleCount) {
+            SyncQsModuleOrder();
+            const QsModule mod = static_cast<QsModule>(hit.index);
+            if (qs_layout::AddModule(m_qsOrder, mod)) {
+                m_qsOrderSource = m_qsOrder == DefaultQsModuleOrder()
+                    ? std::wstring{} : FormatQsModuleOrder(m_qsOrder);
+                m_config.SetQsLayout(m_qsOrderSource);
+                ScheduleConfigSave();
+                if (mod == QsModule::Fans) {
+                    LoadFanControlConfig(m_config.FanSettings());
+                    SyncFanWorkerVisibility();
+                }
+                m_overflowHover = -1;
+                m_overflowHoverDirtyValid = false;
+                QueueOverflowPaint(false);
+            }
+        }
+        break;
+    case TrayFlyoutHitKind::QsRemoveModule:
+        if (hit.index >= 0 && static_cast<size_t>(hit.index) < kQsModuleCount) {
+            SyncQsModuleOrder();
+            const QsModule mod = static_cast<QsModule>(hit.index);
+            if (qs_layout::RemoveModule(m_qsOrder, mod)) {
+                m_qsOrderSource = m_qsOrder == DefaultQsModuleOrder()
+                    ? std::wstring{} : FormatQsModuleOrder(m_qsOrder);
+                m_config.SetQsLayout(m_qsOrderSource);
+                ScheduleConfigSave();
+                if (mod == QsModule::Fans) {
+                    // Hand all fans back to BIOS Auto when removing Fan Control.
+                    SetAllFansMode(fan_policy::FanControlMode::Auto);
+                    SyncFanWorkerVisibility();
+                    SyncFanConfigToIni();
+                }
+                m_overflowHover = -1;
+                m_overflowHoverDirtyValid = false;
+                QueueOverflowPaint(false);
+            }
+        }
         break;
     case TrayFlyoutHitKind::Settings:
         // The gear is the dock's own settings (startup + updates), not
@@ -9767,6 +9859,13 @@ void DockApp::HandleOverflowClick(const TrayFlyoutHit& hit, UINT message) {
     case TrayFlyoutHitKind::BoostPage:
     case TrayFlyoutHitKind::RefreshRate:
     case TrayFlyoutHitKind::SpeedTest:
+    case TrayFlyoutHitKind::FansToggle:
+    case TrayFlyoutHitKind::FansPage:
+    case TrayFlyoutHitKind::FanPreset:
+    case TrayFlyoutHitKind::FanModeCycle:
+    case TrayFlyoutHitKind::FanIdentify:
+    case TrayFlyoutHitKind::FanRescan:
+    case TrayFlyoutHitKind::FanEnableElevated:
         ApplyQuickSettingsCommand(hit, message);
         break;
     case TrayFlyoutHitKind::TrayIconOptions:
@@ -9883,8 +9982,11 @@ void DockApp::ApplyOverflowHoverHighlight(uint8_t* pixels, int width, int height
     if (pixels == nullptr || width <= 0 || height <= 0) {
         return;
     }
-    // Edit mode: modules are inert, so only the Done capsule highlights.
-    if (m_qsEditMode && m_qsPage == QuickSettingsPage::Home && hit.kind != TrayFlyoutHitKind::QsEditControls) {
+    // Edit mode: modules are inert, so only Done and add/remove controls highlight.
+    if (m_qsEditMode && m_qsPage == QuickSettingsPage::Home &&
+        hit.kind != TrayFlyoutHitKind::QsEditControls &&
+        hit.kind != TrayFlyoutHitKind::QsAddModule &&
+        hit.kind != TrayFlyoutHitKind::QsRemoveModule) {
         return;
     }
     switch (hit.kind) {
@@ -9896,6 +9998,8 @@ void DockApp::ApplyOverflowHoverHighlight(uint8_t* pixels, int width, int height
     case TrayFlyoutHitKind::WifiPage:
     case TrayFlyoutHitKind::BluetoothPage:
     case TrayFlyoutHitKind::BoostPage:
+    case TrayFlyoutHitKind::FansToggle:
+    case TrayFlyoutHitKind::FansPage:
         // The tile arrow fades separately (PaintQsTileChevrons); no plate.
         break;
     case TrayFlyoutHitKind::BluetoothRadio:
@@ -9931,7 +10035,12 @@ void DockApp::ApplyOverflowHoverHighlight(uint8_t* pixels, int width, int height
     case TrayFlyoutHitKind::RefreshRate:
     case TrayFlyoutHitKind::BluetoothConnect:
     case TrayFlyoutHitKind::BluetoothPair:
-    case TrayFlyoutHitKind::BluetoothDiscover: {
+    case TrayFlyoutHitKind::BluetoothDiscover:
+    case TrayFlyoutHitKind::FanPreset:
+    case TrayFlyoutHitKind::FanModeCycle:
+    case TrayFlyoutHitKind::FanIdentify:
+    case TrayFlyoutHitKind::FanRescan:
+    case TrayFlyoutHitKind::FanEnableElevated: {
         const float scale = static_cast<float>(HostDpi() == 0 ? 96U : HostDpi()) / 96.0F;
         FillSquirclePremul(pixels, width, height, hit.bounds, ContentSquircleRadius(hit.bounds, scale),
             0.10F);
@@ -9960,7 +10069,8 @@ void DockApp::ApplyOverflowHoverHighlight(uint8_t* pixels, int width, int height
         }
         break;
     }
-    case TrayFlyoutHitKind::QsEditControls: {
+    case TrayFlyoutHitKind::QsEditControls:
+    case TrayFlyoutHitKind::QsAddModule: {
         // Exact pill (not a squircle) inset 1px, so the shade stays inside
         // the capsule's rounded ends and glass rim.
         const float h = static_cast<float>(hit.bounds.bottom - hit.bounds.top);
@@ -9968,6 +10078,14 @@ void DockApp::ApplyOverflowHoverHighlight(uint8_t* pixels, int width, int height
         FillPillColorPremul(pixels, width, height, static_cast<float>(hit.bounds.left) + 0.5F * h,
             static_cast<float>(hit.bounds.right) - 0.5F * h, 0.5F * static_cast<float>(hit.bounds.top + hit.bounds.bottom),
             radius, 0.10F, g_flyoutInkB, g_flyoutInkG, g_flyoutInkR);
+        break;
+    }
+    case TrayFlyoutHitKind::QsRemoveModule: {
+        const float cx = 0.5F * static_cast<float>(hit.bounds.left + hit.bounds.right);
+        const float cy = 0.5F * static_cast<float>(hit.bounds.top + hit.bounds.bottom);
+        const float r = 0.42F * static_cast<float>((std::min)(hit.bounds.right - hit.bounds.left,
+            hit.bounds.bottom - hit.bounds.top));
+        FillPillColorPremul(pixels, width, height, cx, cx, cy, r, 0.22F, 255, 255, 255);
         break;
     }
     case TrayFlyoutHitKind::NotifyIcon:
@@ -10039,6 +10157,9 @@ int DockApp::QsChevronTarget() const noexcept {
         return 6;
     case TrayFlyoutHitKind::Microphone:
         return 7;
+    case TrayFlyoutHitKind::FansToggle:
+    case TrayFlyoutHitKind::FansPage:
+        return 8;
     default:
         return -1;
     }
@@ -10450,7 +10571,8 @@ void DockApp::PaintOverflowLiveFast() {
         m_overflowPresentSize.cx != m_overflowSize.cx ||
         m_overflowPresentSize.cy != m_overflowSize.cy ||
         (!m_qsMeterValid && !m_qsScrubValid && !m_qsTempsValid &&
-            !m_qsBoostStatusValid && !m_qsBtStatusValid && !m_qsTrayStatusValid) ||
+            !m_qsBoostStatusValid && !m_qsBtStatusValid && !m_qsTrayStatusValid &&
+            !m_qsFansStatusValid) ||
         m_overflowUnderlayBits.size() != m_overflowPresentBits.size() ||
         !OverflowScreenOrigin(origin, caret)) {
         PaintOverflowPopup();
@@ -10509,11 +10631,13 @@ void DockApp::PaintOverflowLiveFast() {
     m_qsBtStatusDirty = false;
     const bool tray = m_qsTrayStatusValid && m_qsTrayStatusDirty;
     m_qsTrayStatusDirty = false;
+    const bool fans = m_qsFansStatusValid && m_qsFansStatusDirty;
+    m_qsFansStatusDirty = false;
 
-    RECT targets[8]{};
+    RECT targets[9]{};
     size_t targetCount = 0;
     auto target = [&](bool use, const RECT& rect) {
-        if (use) {
+        if (use && rect.right > rect.left && rect.bottom > rect.top) {
             targets[targetCount++] = expandDirty(rect);
         }
     };
@@ -10525,6 +10649,7 @@ void DockApp::PaintOverflowLiveFast() {
     target(boost, m_qsBoostStatusRect);
     target(bluetooth, m_qsBtStatusRect);
     target(tray, m_qsTrayStatusRect);
+    target(fans, m_qsFansStatusRect);
     if (targetCount == 0) {
         return;
     }
@@ -10555,7 +10680,7 @@ void DockApp::PaintOverflowLiveFast() {
     // otherwise meter ticks would DrawFlyoutText over existing glyphs
     // (fake-bold regression from PR #26).
     PaintQsLiveOverlays(m_overflowPresentBits.data(), width, height, scale, temps, boost, bluetooth, meter, scrub,
-        tray, mediaTime);
+        tray, mediaTime, fans);
     if (meter) {
         m_qsMeterPaintedSig = meterSig;
     }

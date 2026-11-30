@@ -196,6 +196,8 @@ private:
     static constexpr UINT kStartupTaskbarMessage = WM_APP + 46;
     // Asynchronous taskbar pin reconciliation finished: lParam owns std::vector<PinnedApp>.
     static constexpr UINT kTaskbarPinsSyncMessage = WM_APP + 47;
+    // Fan control worker published an updated RPM / control snapshot.
+    static constexpr UINT kQsFansResultMessage = WM_APP + 48;
     static constexpr UINT_PTR kWeatherTimerId = 10;
     static constexpr UINT_PTR kRefreshTimerId = 1;
     static constexpr UINT_PTR kDeferredRefreshTimerId = 2;
@@ -235,8 +237,8 @@ private:
     static constexpr UINT kQsChevronFadeIntervalMs = 16;
     static constexpr float kQsChevronFadeMs = 140.0F;
     // Home tiles with a hover arrow: Wi-Fi, Bluetooth, Boost, Power, Sound,
-    // Display, System Tray, Mic.
-    static constexpr size_t kQsChevronTiles = 8;
+    // Display, System Tray, Mic, Fans.
+    static constexpr size_t kQsChevronTiles = 9;
     // Pointer glint easing cadence (~60 Hz); the timer only runs while the
     // glint is still converging on the cursor, so an idle dock costs nothing.
     static constexpr UINT kGlintIntervalMs = 16;
@@ -334,6 +336,19 @@ private:
         RefreshRate,
         // Home "Edit Controls" / "Done" capsule (macOS 26 edit mode).
         QsEditControls,
+        // Edit Controls mode: add an available control or remove an active one.
+        QsAddModule,
+        QsRemoveModule,
+        // Home Fans tile: disc toggles Auto <-> Balanced; tile opens Fans page.
+        FansToggle,
+        FansPage,
+        // Fans drill-in page controls.
+        FanPreset,
+        FanSlider,
+        FanModeCycle,
+        FanIdentify,
+        FanRescan,
+        FanEnableElevated,
         // System Tray page row arrow: opens the item's menu (its right-click).
         TrayIconOptions,
         // Wi-Fi page "Run Speed Test" row.
@@ -485,7 +500,7 @@ private:
     void CloseQuickSettingsPage();
     void OpenSettingsPage(const wchar_t* uri);
     void ProjectBrightness(int percent);
-    void ApplyQuickSettingsSlider(TrayFlyoutHitKind kind, const RECT& track, LONG x);
+    void ApplyQuickSettingsSlider(TrayFlyoutHitKind kind, const RECT& track, LONG x, int index = -1);
     // Send the scrub-drag preview as one GSMTC seek (button up / lost capture).
     void CommitQuickSettingsMediaSeek();
     void AdjustCaptureGain(float delta);
@@ -593,7 +608,13 @@ private:
     void PaintQsLiveOverlays(uint8_t* pixels, int width, int height, float scale,
         bool includeTemps = true, bool includeBoost = true, bool includeBluetooth = true,
         bool includeMeter = true, bool includeScrub = true, bool includeTray = true,
-        bool includeMediaTime = true) const;
+        bool includeMediaTime = true, bool includeFans = true) const;
+    // Short live status text for the Home Fans tile.
+    [[nodiscard]] std::wstring FansTileStatusText() const;
+    // Persist non-default fan control rules when changed.
+    void SyncFanConfigToIni();
+    // Inform the fan worker of current tile/page visibility.
+    void SyncFanWorkerVisibility() noexcept;
     // "N items" for the Home System Tray tile ("..." until the first scan).
     [[nodiscard]] std::wstring TrayItemCountText() const;
     // Scan tray icons on a worker; kTrayIconsMessage applies.
@@ -1302,6 +1323,7 @@ private:
     bool m_qsDragging = false;
     bool m_qsDragMoved = false;
     TrayFlyoutHitKind m_qsDragKind = TrayFlyoutHitKind::None;
+    int m_qsDragIndex = -1;
     RECT m_qsDragBounds{};
     bool m_overflowPaintQueued = false;
     int m_flyoutWheelAccum = 0;
@@ -1434,6 +1456,7 @@ private:
     std::wstring m_qsOrderSource;
     bool m_qsOrderSynced = false;
     RECT m_qsModuleRect[kQsModuleCount]{};
+    bool m_qsModuleActive[kQsModuleCount]{};
     bool m_qsModuleRectsValid = false;
     LONG m_qsGridLeft = 0;
     LONG m_qsGridTop = 0;
@@ -1508,6 +1531,12 @@ private:
     uint8_t m_qsBtStatusInkR = 0;
     uint8_t m_qsBtStatusInkG = 0;
     uint8_t m_qsBtStatusInkB = 0;
+    RECT m_qsFansStatusRect{};
+    bool m_qsFansStatusValid = false;
+    bool m_qsFansStatusDirty = false;
+    uint8_t m_qsFansStatusInkR = 0;
+    uint8_t m_qsFansStatusInkG = 0;
+    uint8_t m_qsFansStatusInkB = 0;
     // When true, LayoutQuickSettings paints meter/scrub tracks at empty levels and
     // records their rects for PaintOverflowLiveFast.
     bool m_qsPaintUnderlayPass = false;

@@ -2,6 +2,7 @@
 
 #include "AudioPolicy.h"
 #include "QuickSettingsPanel.h"
+#include "FanGlyph.h"
 #include "SystemTemps.h"
 
 #include <winsock2.h>
@@ -248,16 +249,6 @@ std::wstring BluetoothConnectedSummary(const BluetoothSnapshot& bt) {
     return L"Connected to " + name + more;
 }
 
-// Default flow: CPU (2x1) and Media (2x2) share rows 5-6 with GPU (2x1)
-// filling the slot under CPU, so the grid still tiles 7 full rows.
-constexpr int kQsModuleW[kQsModuleCount] = {2, 2, 2, 2, 2, 2, 4, 4, 2, 2, 2};
-constexpr int kQsModuleH[kQsModuleCount] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1};
-constexpr const wchar_t* kQsModuleNames[kQsModuleCount] = {L"wifi", L"bluetooth", L"boost", L"power", L"tray",
-    L"mic", L"sound", L"display", L"temps", L"media", L"gpu"};
-constexpr int kQsGridCols = 4;
-// The default order tiles 28 cells into 7 full rows; reorders must too.
-constexpr int kQsGridRows = 7;
-
 // One Home grid cell span in panel px: 63pt cells on a 76pt pitch.
 RECT QsGridCellRect(LONG left, LONG top, float scale, int col, int row, int w, int h) noexcept {
     const float x0 = static_cast<float>(col) * 76.0F;
@@ -270,10 +261,10 @@ RECT QsGridCellRect(LONG left, LONG top, float scale, int col, int row, int w, i
 
 // Corner radius each module's glass shape is baked with (see LayoutQuickSettings).
 float QsModuleRadius(size_t module, const RECT& bounds, float scale) noexcept {
-    if (kQsModuleW[module] == 1) {
+    if (qs_layout::ModuleCols(module) == 1) {
         return 0.5F * static_cast<float>(bounds.right - bounds.left);
     }
-    if (kQsModuleH[module] == 1) {
+    if (qs_layout::ModuleRows(module) == 1) {
         return 0.5F * static_cast<float>(bounds.bottom - bounds.top);
     }
     return static_cast<float>(std::lround(30.0F * scale));
@@ -3189,6 +3180,33 @@ void PaintMediaGlyph(uint8_t* dest, int destWidth, int destHeight, MediaGlyph gl
     }
 }
 
+void PaintFanGlyph(uint8_t* dest, int destWidth, int destHeight, float cx, float cy,
+    float radius, uint8_t red, uint8_t green, uint8_t blue, float alpha = 1.0F) {
+    fan_glyph::PaintFanGlyph(dest, destWidth, destHeight, cx, cy, radius, red, green, blue, alpha);
+}
+
+// Small macOS Edit Controls corner badge: circular pill with a '-' or '+' sign.
+void PaintEditBadge(uint8_t* dest, int destWidth, int destHeight, float cx, float cy,
+    float radius, bool plus, uint8_t bgR, uint8_t bgG, uint8_t bgB,
+    uint8_t fgR, uint8_t fgG, uint8_t fgB) {
+    if (dest == nullptr || radius < 4.0F) {
+        return;
+    }
+    FillPillColorPremul(dest, destWidth, destHeight, cx, cx, cy, radius, 0.94F, bgB, bgG, bgR);
+    const float halfLen = radius * 0.46F;
+    const float stroke = std::max(1.0F, radius * 0.14F);
+    FillPillColorPremul(dest, destWidth, destHeight, cx - halfLen, cx + halfLen, cy, stroke, 0.96F,
+        fgB, fgG, fgR);
+    if (plus) {
+        const LONG left = static_cast<LONG>(std::lround(cx - stroke));
+        const LONG right = static_cast<LONG>(std::lround(cx + stroke));
+        const LONG top = static_cast<LONG>(std::lround(cy - halfLen));
+        const LONG bottom = static_cast<LONG>(std::lround(cy + halfLen));
+        FillRectColorPremul(dest, destWidth, destHeight, {left, top, right, bottom}, 0.96F,
+            fgB, fgG, fgR);
+    }
+}
+
 // Album art box-filtered from kMediaArtPx to `extent` with rounded corners.
 // Cached by generation: hover and live presents never re-filter it.
 const std::vector<uint8_t>& MediaArtRaster(const std::shared_ptr<const std::vector<uint8_t>>& art, uint64_t gen,
@@ -3765,6 +3783,18 @@ bool ApplyQuickSettingsTemps(QuickSettingsCache& cache) {
     return changed;
 }
 
+bool ApplyQuickSettingsFans(QuickSettingsCache& cache) {
+    FanControlSnapshot next;
+    if (!LatestFanControlSnapshot(next)) {
+        return false;
+    }
+    FanControlSnapshot prevNoStamp = cache.fans;
+    prevNoStamp.stamp = next.stamp;
+    const bool changed = (prevNoStamp != next);
+    cache.fans = std::move(next);
+    return changed;
+}
+
 QsLiveChange RefreshQuickSettingsLive(QuickSettingsCache& cache) {
     const int beforeBucket = MeterBucket(cache.inputPeak);
     const float prevPeak = cache.inputPeak;
@@ -3845,6 +3875,11 @@ void DockApp::RefreshQuickSettingsCache() {
             RequestQuickSettingsTemps(m_overflowWindow, kQsTempsResultMessage);
         }
     }
+    if (m_qsPage == QuickSettingsPage::Home || m_qsPage == QuickSettingsPage::Fans) {
+        SyncQsModuleOrder();
+        ApplyQuickSettingsFans(m_qsCache);
+        SyncFanWorkerVisibility();
+    }
     // Latest GSMTC snapshot from the media worker (starts it on first open).
     static_cast<void>(RefreshQuickSettingsMedia(m_qsCache));
     EnsureQuickSettingsCaptureAsync();
@@ -3878,6 +3913,10 @@ void DockApp::OpenQuickSettingsPage(QuickSettingsPage page) {
     if (page == QuickSettingsPage::SystemTray) {
         // Tray enum on a worker; the page shows the last scan meanwhile.
         RequestTrayIconsAsync();
+    }
+    if (page == QuickSettingsPage::Fans || previous == QuickSettingsPage::Fans) {
+        ApplyQuickSettingsFans(m_qsCache);
+        SyncFanWorkerVisibility();
     }
     if (page == QuickSettingsPage::Bluetooth) {
         m_lastBluetoothUiAt = QpcSeconds();
@@ -3919,6 +3958,9 @@ void DockApp::CloseQuickSettingsPage() {
             SetTimer(m_window, kBluetoothTimerId, 4000, nullptr);
         }
     }
+    if (leaving == QuickSettingsPage::Fans || back == QuickSettingsPage::Fans) {
+        SyncFanWorkerVisibility();
+    }
     // Same as OpenQuickSettingsPage: reuse glass; do not sync-paint on the
     // hook thread.
     QueueOverflowPaint();
@@ -3943,8 +3985,27 @@ void DockApp::OpenSettingsPage(const wchar_t* uri) {
     ShellExecuteW(m_window, L"open", uri, nullptr, nullptr, SW_SHOWNORMAL);
 }
 
-void DockApp::ApplyQuickSettingsSlider(TrayFlyoutHitKind kind, const RECT& track, LONG x) {
+void DockApp::ApplyQuickSettingsSlider(TrayFlyoutHitKind kind, const RECT& track, LONG x, int index) {
     const float level = TrackLevel(track, x);
+    if (kind == TrayFlyoutHitKind::FanSlider) {
+        if (index >= 0 && static_cast<size_t>(index) < m_qsCache.fans.fans.size()) {
+            FanChannelSnapshot& fan = m_qsCache.fans.fans[static_cast<size_t>(index)];
+            if (fan.controllable) {
+                const int pct = fan_policy::ClampPercent(
+                    static_cast<int>(std::lround(level * 100.0F)), fan.minPercent, fan.maxPercent);
+                if (fan.mode != fan_policy::FanControlMode::Manual || fan.targetPercent != pct) {
+                    fan.mode = fan_policy::FanControlMode::Manual;
+                    fan.targetPercent = pct;
+                    fan.currentPercent = pct;
+                    m_qsCache.fans.anyActiveControl = true;
+                    SetFanChannelMode(index, fan_policy::FanControlMode::Manual, pct);
+                    SyncFanConfigToIni();
+                    QueueOverflowPaint();
+                }
+            }
+        }
+        return;
+    }
     if (kind == TrayFlyoutHitKind::VolumeSlider) {
         m_tray.ProjectVolumeStatus(level);
         SetVolumeLevelAsync(level);
@@ -4052,6 +4113,9 @@ void DockApp::PaintQuickSettings(uint8_t* pixels, int width, int height, HDC mem
     if (m_qsTrayStatusValid) {
         OffsetRect(&m_qsTrayStatusRect, shadowMargin, shadowMargin);
     }
+    if (m_qsFansStatusValid) {
+        OffsetRect(&m_qsFansStatusRect, shadowMargin, shadowMargin);
+    }
     for (RECT& chevron : m_qsTileChevron) {
         OffsetRect(&chevron, shadowMargin, shadowMargin);
     }
@@ -4129,7 +4193,7 @@ int64_t DockApp::QsMediaTimeSignature() const noexcept {
 
 void DockApp::PaintQsLiveOverlays(uint8_t* pixels, int width, int height, float scale,
     bool includeTemps, bool includeBoost, bool includeBluetooth, bool includeMeter, bool includeScrub,
-    bool includeTray, bool includeMediaTime) const {
+    bool includeTray, bool includeMediaTime, bool includeFans) const {
     if (pixels == nullptr || width <= 0 || height <= 0) {
         return;
     }
@@ -4225,13 +4289,17 @@ void DockApp::PaintQsLiveOverlays(uint8_t* pixels, int width, int height, float 
         const uint8_t savedR = g_flyoutInkR;
         const uint8_t savedG = g_flyoutInkG;
         const uint8_t savedB = g_flyoutInkB;
-        SetFlyoutChromeInk(m_qsTempsInkR, m_qsTempsInkG, m_qsTempsInkB);
-        DrawTempLines(pixels, width, height, m_qsTempCpuRect,
-            {TempPowerLine(L"CPU", m_qsCache.cpuTempC, m_qsCache.cpuWatts)}, m_overflowLabelFont,
-            m_overflowStatusFont);
-        SetFlyoutChromeInk(m_qsTempsGpuInkR, m_qsTempsGpuInkG, m_qsTempsGpuInkB);
-        DrawTempLines(pixels, width, height, m_qsTempGpuRect, GpuTempLines(m_qsCache.gpus), m_overflowLabelFont,
-            m_overflowStatusFont);
+        if (m_qsTempCpuRect.right > m_qsTempCpuRect.left) {
+            SetFlyoutChromeInk(m_qsTempsInkR, m_qsTempsInkG, m_qsTempsInkB);
+            DrawTempLines(pixels, width, height, m_qsTempCpuRect,
+                {TempPowerLine(L"CPU", m_qsCache.cpuTempC, m_qsCache.cpuWatts)}, m_overflowLabelFont,
+                m_overflowStatusFont);
+        }
+        if (m_qsTempGpuRect.right > m_qsTempGpuRect.left) {
+            SetFlyoutChromeInk(m_qsTempsGpuInkR, m_qsTempsGpuInkG, m_qsTempsGpuInkB);
+            DrawTempLines(pixels, width, height, m_qsTempGpuRect, GpuTempLines(m_qsCache.gpus), m_overflowLabelFont,
+                m_overflowStatusFont);
+        }
         SetFlyoutChromeInk(savedR, savedG, savedB);
     }
     // Gate like temps: LiveFast meter ticks must not redraw Boost without
@@ -4296,6 +4364,71 @@ void DockApp::PaintQsLiveOverlays(uint8_t* pixels, int width, int height, float 
             SetFlyoutChromeInk(savedR, savedG, savedB);
         }
     }
+    if (includeFans && m_qsFansStatusValid && m_qsPage == QuickSettingsPage::Home) {
+        HFONT statusFont =
+            m_overflowStatusFont != nullptr ? m_overflowStatusFont : m_overflowLabelFont;
+        if (statusFont != nullptr) {
+            const uint8_t savedR = g_flyoutInkR;
+            const uint8_t savedG = g_flyoutInkG;
+            const uint8_t savedB = g_flyoutInkB;
+            SetFlyoutChromeInk(m_qsFansStatusInkR, m_qsFansStatusInkG, m_qsFansStatusInkB);
+            DrawFlyoutText(pixels, width, height, m_qsFansStatusRect, statusFont, FansTileStatusText(),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, 196);
+            SetFlyoutChromeInk(savedR, savedG, savedB);
+        }
+    }
+}
+
+std::wstring DockApp::FansTileStatusText() const {
+    const FanControlSnapshot& snap = m_qsCache.fans;
+    if (snap.scanning && !snap.initialized) {
+        return L"Scanning\u2026";
+    }
+    if (snap.anyIdentifyActive) {
+        return L"Identifying\u2026";
+    }
+    if (snap.fans.empty()) {
+        return snap.initialized ? (snap.needsElevatedHelper ? L"Setup needed" : L"No fans")
+                                : L"Tap to open";
+    }
+    int maxRpm = -1;
+    int activePct = -1;
+    fan_policy::FanControlMode activeMode = fan_policy::FanControlMode::Auto;
+    for (const FanChannelSnapshot& fan : snap.fans) {
+        if (fan.rpm > maxRpm) {
+            maxRpm = fan.rpm;
+        }
+        if (fan.mode != fan_policy::FanControlMode::Auto && activeMode == fan_policy::FanControlMode::Auto) {
+            activeMode = fan.mode;
+            activePct = fan.currentPercent >= 0 ? fan.currentPercent : fan.targetPercent;
+        }
+    }
+    std::wstring prefix = activeMode == fan_policy::FanControlMode::Manual && activePct >= 0
+        ? (std::to_wstring(activePct) + L"%")
+        : std::wstring(fan_policy::ModeLabel(activeMode));
+    if (maxRpm > 0) {
+        return prefix + L" \u00B7 " + std::to_wstring(maxRpm) + L" RPM";
+    }
+    if (activePct >= 0 && activeMode != fan_policy::FanControlMode::Manual) {
+        return prefix + L" \u00B7 " + std::to_wstring(activePct) + L"%";
+    }
+    return prefix;
+}
+
+void DockApp::SyncFanConfigToIni() {
+    const std::wstring serialized = ExportFanControlConfig();
+    if (serialized != m_config.FanSettings()) {
+        m_config.SetFanSettings(serialized);
+        ScheduleConfigSave();
+    }
+}
+
+void DockApp::SyncFanWorkerVisibility() noexcept {
+    const bool open = IsOverflowOpen();
+    const bool fansPlaced = qs_layout::ContainsModule(m_qsOrder, QsModule::Fans);
+    const bool homeTileVisible = open && m_qsPage == QuickSettingsPage::Home && fansPlaced;
+    const bool fansPageOpen = open && m_qsPage == QuickSettingsPage::Fans;
+    UpdateFanControlActivity(m_overflowWindow, kQsFansResultMessage, homeTileVisible, fansPageOpen);
 }
 
 std::wstring DockApp::TrayItemCountText() const {
@@ -4435,116 +4568,28 @@ void RemoveLegacyAutomaticPowerPlan() {
     }
 }
 
-QsModuleOrder DefaultQsModuleOrder() noexcept {
-    QsModuleOrder order{};
-    for (size_t index = 0; index < kQsModuleCount; ++index) {
-        order[index] = static_cast<uint8_t>(index);
-    }
-    return order;
+QsModuleOrder DefaultQsModuleOrder() {
+    return qs_layout::DefaultOrder();
 }
 
 int QsModuleCols(size_t module) noexcept {
-    return module < kQsModuleCount ? kQsModuleW[module] : 1;
+    return qs_layout::ModuleCols(module);
 }
 
 int QsModuleRows(size_t module) noexcept {
-    return module < kQsModuleCount ? kQsModuleH[module] : 1;
+    return qs_layout::ModuleRows(module);
 }
 
 bool PackQsModules(const QsModuleOrder& order, QsGridCell (&cells)[kQsModuleCount], int& rows) noexcept {
-    constexpr int kMaxRows = 32;
-    bool used[kMaxRows][kQsGridCols]{};
-    bool seen[kQsModuleCount]{};
-    rows = 0;
-    for (const uint8_t module : order) {
-        if (module >= kQsModuleCount || seen[module]) {
-            return false;
-        }
-        seen[module] = true;
-        const int w = kQsModuleW[module];
-        const int h = kQsModuleH[module];
-        bool placed = false;
-        for (int row = 0; row + h <= kMaxRows && !placed; ++row) {
-            for (int col = 0; col + w <= kQsGridCols && !placed; ++col) {
-                bool free = true;
-                for (int dy = 0; dy < h && free; ++dy) {
-                    for (int dx = 0; dx < w && free; ++dx) {
-                        free = !used[row + dy][col + dx];
-                    }
-                }
-                if (!free) {
-                    continue;
-                }
-                for (int dy = 0; dy < h; ++dy) {
-                    for (int dx = 0; dx < w; ++dx) {
-                        used[row + dy][col + dx] = true;
-                    }
-                }
-                cells[module] = {col, row};
-                rows = std::max(rows, row + h);
-                placed = true;
-            }
-        }
-        if (!placed) {
-            return false;
-        }
-    }
-    return true;
+    return qs_layout::Pack(order, cells, rows);
 }
 
 std::wstring FormatQsModuleOrder(const QsModuleOrder& order) {
-    std::wstring text;
-    for (const uint8_t module : order) {
-        if (module >= kQsModuleCount) {
-            continue;
-        }
-        if (!text.empty()) {
-            text += L',';
-        }
-        text += kQsModuleNames[module];
-    }
-    return text;
+    return qs_layout::FormatOrder(order);
 }
 
 bool ParseQsModuleOrder(const std::wstring& text, QsModuleOrder& order) {
-    std::vector<uint8_t> parsed;
-    bool seen[kQsModuleCount]{};
-    size_t start = 0;
-    while (start <= text.size()) {
-        size_t end = text.find(L',', start);
-        if (end == std::wstring::npos) {
-            end = text.size();
-        }
-        std::wstring name = text.substr(start, end - start);
-        name.erase(0, name.find_first_not_of(L" \t"));
-        const size_t last = name.find_last_not_of(L" \t");
-        name.erase(last == std::wstring::npos ? 0 : last + 1);
-        for (wchar_t& ch : name) {
-            ch = static_cast<wchar_t>(std::towlower(ch));
-        }
-        for (size_t module = 0; module < kQsModuleCount; ++module) {
-            if (!seen[module] && name == kQsModuleNames[module]) {
-                seen[module] = true;
-                parsed.push_back(static_cast<uint8_t>(module));
-                break;
-            }
-        }
-        start = end + 1;
-    }
-    for (size_t module = 0; module < kQsModuleCount; ++module) {
-        if (!seen[module]) {
-            parsed.push_back(static_cast<uint8_t>(module));
-        }
-    }
-    QsModuleOrder candidate{};
-    std::copy(parsed.begin(), parsed.end(), candidate.begin());
-    QsGridCell cells[kQsModuleCount]{};
-    int rows = 0;
-    if (!PackQsModules(candidate, cells, rows) || rows != kQsGridRows) {
-        return false;
-    }
-    order = candidate;
-    return true;
+    return qs_layout::ParseOrder(text, order);
 }
 
 void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int height, HDC memory,
@@ -4571,8 +4616,13 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
             chevron = {};
         }
         m_qsModuleRectsValid = false;
+        for (bool& active : m_qsModuleActive) {
+            active = false;
+        }
         m_qsTrayStatusValid = false;
         m_qsTrayStatusRect = {};
+        m_qsFansStatusValid = false;
+        m_qsFansStatusRect = {};
         m_qsTrayArrowRects.clear();
     }
     const bool macosCc = m_config.MacosControlCentreGlass();
@@ -4803,11 +4853,16 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
             m_qsGridScale = scale;
             m_qsModuleRectsValid = true;
         }
+        auto isPlaced = [&](QsModule module) {
+            return cells[static_cast<size_t>(module)].Placed();
+        };
         auto moduleRect = [&](QsModule module) {
             const size_t index = static_cast<size_t>(module);
-            const RECT bounds = cellRect(cells[index].col, cells[index].row, kQsModuleW[index], kQsModuleH[index]);
+            const RECT bounds = cellRect(cells[index].col, cells[index].row,
+                qs_layout::ModuleCols(index), qs_layout::ModuleRows(index));
             if (draw) {
                 m_qsModuleRect[index] = bounds;
+                m_qsModuleActive[index] = true;
             }
             return bounds;
         };
@@ -5018,21 +5073,46 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
             wifiLabel = L"On";
         }
         const bool btOn = m_bluetoothSnapshot.radioOn;
-        // Row 0: Wi-Fi + Bluetooth capsules.
-        capsule(moduleRect(QsModule::Wifi), L'\uE701', L"Wi-Fi", wifiLabel, TrayFlyoutHitKind::WifiRadio,
-            wifiOn || m_qsCache.wifiRadioOn, 0, 0, TrayFlyoutHitKind::WifiPage);
-        capsule(moduleRect(QsModule::Bluetooth), L'\uE702', L"Bluetooth", std::wstring{},
-            TrayFlyoutHitKind::BluetoothRadio, btOn, 2, 1, TrayFlyoutHitKind::BluetoothPage);
-        // Row 1: Boost + Power capsules. The Boost disc runs a boost; the tile
-        // opens the last-run report. Power opens its page from anywhere.
-        capsule(moduleRect(QsModule::Boost), L'\uE945', L"Boost", m_boostStatus, TrayFlyoutHitKind::Boost, false, 1,
-            2, TrayFlyoutHitKind::BoostPage);
-        capsule(moduleRect(QsModule::Power), L'\uE83F', L"Power", EnergyModeLabel(m_qsCache.powerMode),
-            TrayFlyoutHitKind::Power, false, 0, 3, TrayFlyoutHitKind::None);
-        // Row 2: System Tray capsule (item count, live overlay) + Microphone.
-        capsule(moduleRect(QsModule::SystemTray), L'\uE8A9', L"Tray", std::wstring{},
-            TrayFlyoutHitKind::SystemTrayPage, false, 3, 6, TrayFlyoutHitKind::None);
-        {
+        // In Edit Controls mode, push '-' remove badges first so they win hit-tests
+        // over tile bodies (only when more than 1 control remains).
+        const bool canRemoveTiles = m_qsEditMode && m_qsOrder.size() > 1U;
+        if (canRemoveTiles) {
+            const LONG badgeHitHalf = std::max(11L, P(12.0F));
+            for (const uint8_t mod : m_qsOrder) {
+                const QsModule m = static_cast<QsModule>(mod);
+                if (!isPlaced(m)) {
+                    continue;
+                }
+                const RECT b = cellRect(cells[mod].col, cells[mod].row,
+                    qs_layout::ModuleCols(mod), qs_layout::ModuleRows(mod));
+                const LONG cx = b.left + P(9.0F);
+                const LONG cy = b.top + P(9.0F);
+                push(TrayFlyoutHitKind::QsRemoveModule,
+                    {cx - badgeHitHalf, cy - badgeHitHalf, cx + badgeHitHalf, cy + badgeHitHalf},
+                    static_cast<int>(mod));
+            }
+        }
+        if (isPlaced(QsModule::Wifi)) {
+            capsule(moduleRect(QsModule::Wifi), L'\uE701', L"Wi-Fi", wifiLabel, TrayFlyoutHitKind::WifiRadio,
+                wifiOn || m_qsCache.wifiRadioOn, 0, 0, TrayFlyoutHitKind::WifiPage);
+        }
+        if (isPlaced(QsModule::Bluetooth)) {
+            capsule(moduleRect(QsModule::Bluetooth), L'\uE702', L"Bluetooth", std::wstring{},
+                TrayFlyoutHitKind::BluetoothRadio, btOn, 2, 1, TrayFlyoutHitKind::BluetoothPage);
+        }
+        if (isPlaced(QsModule::Boost)) {
+            capsule(moduleRect(QsModule::Boost), L'\uE945', L"Boost", m_boostStatus, TrayFlyoutHitKind::Boost, false, 1,
+                2, TrayFlyoutHitKind::BoostPage);
+        }
+        if (isPlaced(QsModule::Power)) {
+            capsule(moduleRect(QsModule::Power), L'\uE83F', L"Power", EnergyModeLabel(m_qsCache.powerMode),
+                TrayFlyoutHitKind::Power, false, 0, 3, TrayFlyoutHitKind::None);
+        }
+        if (isPlaced(QsModule::SystemTray)) {
+            capsule(moduleRect(QsModule::SystemTray), L'\uE8A9', L"Tray", std::wstring{},
+                TrayFlyoutHitKind::SystemTrayPage, false, 3, 6, TrayFlyoutHitKind::None);
+        }
+        if (isPlaced(QsModule::Microphone)) {
             const RECT b = moduleRect(QsModule::Microphone);
             const float h = static_cast<float>(b.bottom - b.top);
             const size_t idx = addShape(b, h * 0.5F);
@@ -5064,20 +5144,21 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
             push(TrayFlyoutHitKind::Microphone, b);
             tileChevron(7, {std::max(b.left, b.right - P(24.0F)), b.top, b.right, b.bottom}, ink);
         }
-        // Row 3: Sound slider capsule (4x1).
-        sliderCapsule(moduleRect(QsModule::Sound),
-            tray.volumeMuted ? L'\uE74F' : (macosCc ? L'\uE992' : L'\uE767'), L'\uE767', L"Sound",
-            std::wstring{}, volume,
-            TrayFlyoutHitKind::VolumeSlider, true, TrayFlyoutHitKind::Sound, 4);
-        // Row 4: Display slider capsule (4x1, brightness).
-        const bool brightnessUsable = tray.brightnessAvailable || projected >= 0;
-        sliderCapsule(moduleRect(QsModule::Display), L'\uE706', L'\uE706', L"Display",
-            brightnessUsable
-                ? std::wstring{}
-                : ((m_qsCache.nightKnown && m_qsCache.nightLight) ? std::wstring(L"Night light")
-                                                                    : std::wstring(L"On")),
-            brightness, TrayFlyoutHitKind::BrightnessSlider, brightnessUsable, TrayFlyoutHitKind::Display, 5);
-        // Rows 5-6: CPU/GPU (2x2) and Now Playing (2x2).
+        if (isPlaced(QsModule::Sound)) {
+            sliderCapsule(moduleRect(QsModule::Sound),
+                tray.volumeMuted ? L'\uE74F' : (macosCc ? L'\uE992' : L'\uE767'), L'\uE767', L"Sound",
+                std::wstring{}, volume,
+                TrayFlyoutHitKind::VolumeSlider, true, TrayFlyoutHitKind::Sound, 4);
+        }
+        if (isPlaced(QsModule::Display)) {
+            const bool brightnessUsable = tray.brightnessAvailable || projected >= 0;
+            sliderCapsule(moduleRect(QsModule::Display), L'\uE706', L'\uE706', L"Display",
+                brightnessUsable
+                    ? std::wstring{}
+                    : ((m_qsCache.nightKnown && m_qsCache.nightLight) ? std::wstring(L"Night light")
+                                                                        : std::wstring(L"On")),
+                brightness, TrayFlyoutHitKind::BrightnessSlider, brightnessUsable, TrayFlyoutHitKind::Display, 5);
+        }
         // CPU and GPU tiles (2x1 each). The reading lines ("CPU: 32°C | 35W",
         // one line per GPU) are live overlays (PaintQsLiveOverlays), so a new
         // sensor poll presents only these rects.
@@ -5092,12 +5173,16 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
                 outB = ink.b;
             }
         };
-        tempsTile(QsModule::Temps, m_qsTempCpuRect, m_qsTempsInkR, m_qsTempsInkG, m_qsTempsInkB);
-        tempsTile(QsModule::Gpu, m_qsTempGpuRect, m_qsTempsGpuInkR, m_qsTempsGpuInkG, m_qsTempsGpuInkB);
-        if (draw) {
+        if (isPlaced(QsModule::Temps)) {
+            tempsTile(QsModule::Temps, m_qsTempCpuRect, m_qsTempsInkR, m_qsTempsInkG, m_qsTempsInkB);
+        }
+        if (isPlaced(QsModule::Gpu)) {
+            tempsTile(QsModule::Gpu, m_qsTempGpuRect, m_qsTempsGpuInkR, m_qsTempsGpuInkG, m_qsTempsGpuInkB);
+        }
+        if (draw && (isPlaced(QsModule::Temps) || isPlaced(QsModule::Gpu))) {
             m_qsTempsValid = true;
         }
-        {
+        if (isPlaced(QsModule::Media)) {
             // Now Playing (2x2), after the macOS Control Centre module: artwork
             // with the source app and time beside it, title and "Artist -
             // Album" below, then scrub and filled transport glyphs. Scrub,
@@ -5186,14 +5271,150 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
             push(TrayFlyoutHitKind::MediaTransport, play, 1);
             push(TrayFlyoutHitKind::MediaTransport, next, 2);
         }
+        // Optional Fan Control 2x1 capsule (added from Edit Controls).
+        if (isPlaced(QsModule::Fans)) {
+            const RECT b = moduleRect(QsModule::Fans);
+            const float h = static_cast<float>(b.bottom - b.top);
+            const size_t idx = addShape(b, h * 0.5F);
+            const CcInk ink = ccInk(idx);
+            const LONG cy = (b.top + b.bottom) / 2L;
+            const float disc = static_cast<float>(P(36.0F));
+            const float cx = static_cast<float>(b.left + P(14.0F)) + disc * 0.5F;
+            const bool active = m_qsCache.fans.anyActiveControl || m_qsCache.fans.anyIdentifyActive;
+            if (draw) {
+                const uint8_t dR = active ? meterFillR : ink.r;
+                const uint8_t dG = active ? meterFillG : ink.g;
+                const uint8_t dB = active ? meterFillB : ink.b;
+                FillPillColorPremul(pixels, width, height, cx, cx, static_cast<float>(cy), disc * 0.5F,
+                    active ? 0.98F : 0.16F, dB, dG, dR);
+                const uint8_t gR = active ? (macosCc ? accentR : kOnAccentR) : ink.r;
+                const uint8_t gG = active ? (macosCc ? accentG : kOnAccentG) : ink.g;
+                const uint8_t gB = active ? (macosCc ? accentB : kOnAccentB) : ink.b;
+                PaintFanGlyph(pixels, width, height, cx, static_cast<float>(cy),
+                    std::max(7.0F, static_cast<float>(P(9.5F))), gR, gG, gB);
+                SetFlyoutChromeInk(ink.r, ink.g, ink.b);
+            }
+            const LONG textL = static_cast<LONG>(std::lround(cx + disc * 0.5F)) + P(8.0F);
+            const LONG textR = b.right - P(10.0F);
+            const LONG statusR = b.right - P(14.0F);
+            text({textL, cy - P(21.0F), textR, cy + P(1.0F)}, labelFont, L"Fans",
+                DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS, 255);
+            const RECT statusRect{textL, cy + P(1.0F), statusR, cy + P(21.0F)};
+            if (draw) {
+                m_qsFansStatusRect = statusRect;
+                m_qsFansStatusValid = true;
+                m_qsFansStatusInkR = ink.r;
+                m_qsFansStatusInkG = ink.g;
+                m_qsFansStatusInkB = ink.b;
+            }
+            const LONG discHalf = static_cast<LONG>(std::lround(disc * 0.5F)) + P(2.0F);
+            const LONG discCx = static_cast<LONG>(std::lround(cx));
+            push(TrayFlyoutHitKind::FansToggle,
+                {discCx - discHalf, cy - discHalf, discCx + discHalf, cy + discHalf});
+            push(TrayFlyoutHitKind::FansPage, b);
+            tileChevron(8, {std::max(b.left, b.right - P(24.0F)), b.top, b.right, b.bottom}, ink);
+        }
+        // Draw '-' remove badges on top of active tiles while in Edit Controls mode.
+        if (draw && canRemoveTiles) {
+            const float badgeR = std::max(7.5F, static_cast<float>(P(8.5F)));
+            for (const uint8_t mod : m_qsOrder) {
+                if (!m_qsModuleActive[mod]) {
+                    continue;
+                }
+                const RECT& b = m_qsModuleRect[mod];
+                const float cx = static_cast<float>(b.left + P(9.0F));
+                const float cy = static_cast<float>(b.top + P(9.0F));
+                PaintEditBadge(pixels, width, height, cx, cy, badgeR, false,
+                    macosCc ? 96 : 112, macosCc ? 98 : 114, macosCc ? 104 : 120,
+                    248, 248, 250);
+            }
+        }
+        // Edit Controls "Add Controls" gallery: lists any control not yet on the
+        // grid (including the opt-in Fan Control tile) so users can add them in one click.
+        LONG belowGridTop = cellRect(0, std::max(1, gridRows) - 1, 1, 1).bottom;
+        if (m_qsEditMode) {
+            const QsModuleOrder available = qs_layout::AvailableModules(m_qsOrder);
+            if (!available.empty()) {
+                const LONG headerTop = belowGridTop + P(12.0F);
+                const LONG headerH = P(18.0F);
+                if (draw) {
+                    SetFlyoutChromeInk(macosCc ? kInkLightR : kInkDarkR,
+                        macosCc ? kInkLightG : kInkDarkG, macosCc ? kInkLightB : kInkDarkB);
+                }
+                text({padding + P(4.0F), headerTop, panelWidth - padding, headerTop + headerH},
+                    sectionFont, L"Add Controls", DT_LEFT | DT_VCENTER | DT_SINGLELINE, 185);
+                const LONG galleryTop = headerTop + headerH + P(6.0F);
+                const LONG tileH = P(50.0F);
+                const LONG gutter = P(13.0F);
+                const LONG tileW = (panelWidth - padding * 2L - gutter) / 2L;
+                for (size_t i = 0; i < available.size(); ++i) {
+                    const uint8_t mod = available[i];
+                    const LONG col = static_cast<LONG>(i % 2U);
+                    const LONG row = static_cast<LONG>(i / 2U);
+                    const LONG left = padding + col * (tileW + gutter);
+                    const LONG top = galleryTop + row * (tileH + P(10.0F));
+                    const RECT b{left, top, left + tileW, top + tileH};
+                    const size_t idx = addShape(b, static_cast<float>(tileH) * 0.5F);
+                    const CcInk ink = ccInk(idx);
+                    const LONG cy = (b.top + b.bottom) / 2L;
+                    const float disc = static_cast<float>(P(30.0F));
+                    const float cx = static_cast<float>(b.left + P(11.0F)) + disc * 0.5F;
+                    if (draw) {
+                        FillPillColorPremul(pixels, width, height, cx, cx, static_cast<float>(cy),
+                            disc * 0.5F, 0.16F, ink.b, ink.g, ink.r);
+                        if (mod == static_cast<uint8_t>(QsModule::Fans)) {
+                            PaintFanGlyph(pixels, width, height, cx, static_cast<float>(cy),
+                                std::max(6.0F, static_cast<float>(P(8.0F))), ink.r, ink.g, ink.b);
+                        } else {
+                            wchar_t sym = L'\uE710';
+                            switch (static_cast<QsModule>(mod)) {
+                            case QsModule::Wifi: sym = L'\uE701'; break;
+                            case QsModule::Bluetooth: sym = L'\uE702'; break;
+                            case QsModule::Boost: sym = L'\uE945'; break;
+                            case QsModule::Power: sym = L'\uE83F'; break;
+                            case QsModule::SystemTray: sym = L'\uE8A9'; break;
+                            case QsModule::Microphone: sym = L'\uE720'; break;
+                            case QsModule::Sound: sym = L'\uE767'; break;
+                            case QsModule::Display: sym = L'\uE706'; break;
+                            case QsModule::Temps: sym = L'\uE950'; break;
+                            case QsModule::Media: sym = L'\uEC4F'; break;
+                            case QsModule::Gpu: sym = L'\uE7F4'; break;
+                            default: break;
+                            }
+                            const UINT ext = static_cast<UINT>(std::max(12L, P(15.0F)));
+                            icon(static_cast<LONG>(std::lround(cx - static_cast<float>(ext) * 0.5F)),
+                                static_cast<LONG>(std::lround(static_cast<float>(cy) - static_cast<float>(ext) * 0.5F)),
+                                sym, ext, ink.r, ink.g, ink.b);
+                        }
+                        SetFlyoutChromeInk(ink.r, ink.g, ink.b);
+                    }
+                    const LONG textL = static_cast<LONG>(std::lround(cx + disc * 0.5F)) + P(8.0F);
+                    const LONG badgePad = P(24.0F);
+                    const wchar_t* modLabel = qs_layout::ModuleLabel(mod);
+                    const wchar_t* modSub = (mod == static_cast<uint8_t>(QsModule::Fans))
+                        ? L"Fan control" : L"Add tile";
+                    text({textL, cy - P(17.0F), b.right - badgePad, cy + P(1.0F)}, labelFont,
+                        modLabel, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS, 255);
+                    text({textL, cy + P(1.0F), b.right - badgePad, cy + P(17.0F)}, statusFont,
+                        modSub, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS, 180);
+                    if (draw) {
+                        PaintEditBadge(pixels, width, height,
+                            static_cast<float>(b.right - P(15.0F)), static_cast<float>(cy),
+                            std::max(7.5F, static_cast<float>(P(8.5F))), true,
+                            accentR, accentG, accentB, kOnAccentR, kOnAccentG, kOnAccentB);
+                    }
+                    push(TrayFlyoutHitKind::QsAddModule, b, static_cast<int>(mod));
+                    belowGridTop = b.bottom;
+                }
+            }
+        }
         // macOS 26 "Edit Controls" capsule under the grid; it reads "Done" in
         // edit mode, where modules drag instead of acting.
         {
-            const LONG gridBottom = cellRect(0, std::max(1, gridRows) - 1, 1, 1).bottom;
             const LONG buttonH = std::max(24L, P(28.0F));
             const LONG buttonW = P(112.0F);
             const LONG centreX = panelWidth / 2L;
-            const LONG top = gridBottom + P(14.0F);
+            const LONG top = belowGridTop + P(14.0F);
             const RECT button{centreX - buttonW / 2L, top, centreX + buttonW / 2L, top + buttonH};
             const size_t idx = addShape(button, static_cast<float>(buttonH) * 0.5F);
             const CcInk ink = ccInk(idx);
@@ -5988,6 +6209,242 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
             running ? m_boostStatus : kNoTrailing, L'\0', TrayFlyoutHitKind::Boost, -1);
         hairline();
         menuLink(L"Startup Apps Settings\u2026", kLinkStartupApps);
+    } else if (m_qsPage == QuickSettingsPage::Fans) {
+        // Native ultra-low-resource Fan Control page (desktops & laptops):
+        // 4 preset buttons, per-fan RPM + manual slider + Identify spin-test,
+        // and optional elevated helper setup for desktop Super I/O & laptop EC.
+        auto P = [&](float pt) { return static_cast<LONG>(std::lround(pt * scale)); };
+        const FanControlSnapshot& snap = m_qsCache.fans;
+        beginHeader(L"Fans", false, -1, false);
+        hairline();
+        {
+            // Global quick-preset bar: Auto (BIOS default, 0% CPU), Quiet, Balanced, Cool.
+            struct PresetBtn {
+                fan_policy::FanControlMode mode;
+                const wchar_t* title;
+                const wchar_t* sub;
+                wchar_t glyph;
+            };
+            constexpr PresetBtn kPresets[4] = {
+                {fan_policy::FanControlMode::Auto, L"Auto", L"BIOS", L'\uE9D9'},
+                {fan_policy::FanControlMode::Quiet, L"Quiet", L"Low", L'\uE708'},
+                {fan_policy::FanControlMode::Balanced, L"Balanced", L"Curve", L'\uEC4A'},
+                {fan_policy::FanControlMode::Performance, L"Cool", L"High", L'\uE945'},
+            };
+            // Determine whether all controllable fans share one preset.
+            bool hasControllable = false;
+            bool allSame = true;
+            fan_policy::FanControlMode commonMode = fan_policy::FanControlMode::Auto;
+            for (const FanChannelSnapshot& f : snap.fans) {
+                if (!f.controllable) {
+                    continue;
+                }
+                if (!hasControllable) {
+                    hasControllable = true;
+                    commonMode = f.mode;
+                } else if (f.mode != commonMode) {
+                    allSame = false;
+                }
+            }
+            const LONG left = padding;
+            const LONG colW = (panelWidth - padding * 2L) / 4L;
+            const float radius = static_cast<float>(std::max(16L, P(21.0F)));
+            const UINT extent = static_cast<UINT>(std::max(13L, P(17.0F)));
+            const LONG discTop = y + P(4.0F);
+            const LONG titleTop = discTop + static_cast<LONG>(radius * 2.0F) + P(5.0F);
+            const LONG titleH = P(19.0F);
+            const LONG subH = P(16.0F);
+            for (LONG col = 0; col < 4; ++col) {
+                const PresetBtn& btn = kPresets[col];
+                const LONG colLeft = left + col * colW;
+                const LONG colRight = colLeft + colW;
+                const float cx = static_cast<float>(colLeft) + static_cast<float>(colW) * 0.5F;
+                const float cy = static_cast<float>(discTop) + radius;
+                const bool active = hasControllable && allSame && commonMode == btn.mode;
+                const bool enabled = hasControllable || btn.mode == fan_policy::FanControlMode::Auto;
+                if (draw) {
+                    if (active) {
+                        FillPillColorPremul(pixels, width, height, cx, cx, cy, radius, 0.98F,
+                            accentB, accentG, accentR);
+                    } else {
+                        FillPillColorPremul(pixels, width, height, cx, cx, cy, radius,
+                            enabled ? 0.14F : 0.07F, inkB, inkG, inkR);
+                    }
+                    const uint8_t gR = active ? onAccentR : (enabled ? inkR : dimR);
+                    const uint8_t gG = active ? onAccentG : (enabled ? inkG : dimG);
+                    const uint8_t gB = active ? onAccentB : (enabled ? inkB : dimB);
+                    if (col == 0) {
+                        PaintFanGlyph(pixels, width, height, cx, cy,
+                            std::max(6.5F, static_cast<float>(P(8.5F))), gR, gG, gB);
+                    } else {
+                        icon(static_cast<LONG>(std::lround(cx - static_cast<float>(extent) * 0.5F)),
+                            static_cast<LONG>(std::lround(cy - static_cast<float>(extent) * 0.5F)),
+                            btn.glyph, extent, gR, gG, gB);
+                    }
+                }
+                text({colLeft + 2, titleTop, colRight - 2, titleTop + titleH}, labelFont, btn.title,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, enabled ? 255 : 150);
+                text({colLeft + 2, titleTop + titleH, colRight - 2, titleTop + titleH + subH}, statusFont,
+                    btn.sub, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, 160);
+                if (enabled) {
+                    push(TrayFlyoutHitKind::FanPreset,
+                        {colLeft, discTop - P(4.0F), colRight, titleTop + titleH + subH + P(4.0F)},
+                        static_cast<int>(btn.mode));
+                }
+            }
+            y = titleTop + titleH + subH + P(8.0F);
+        }
+        hairline();
+        {
+            // Section header: "Fans" on left, "Rescan" action on right.
+            const LONG left = padding + menuInset;
+            const LONG right = panelWidth - padding - menuInset;
+            const LONG rescanW = P(64.0F);
+            text({left, y, right - rescanW, y + sectionH}, sectionFont,
+                snap.scanning ? L"Scanning hardware\u2026" : L"Identified Fans",
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE, 170);
+            const RECT rescanRect{right - rescanW, y, right, y + sectionH};
+            text(rescanRect, statusFont, L"Rescan", DT_RIGHT | DT_VCENTER | DT_SINGLELINE, 210);
+            push(TrayFlyoutHitKind::FanRescan, rescanRect);
+            y += sectionH + P(2.0F);
+        }
+        if (snap.fans.empty()) {
+            menuNote(snap.scanning ? L"Probing GPU, Super I/O, and laptop controllers\u2026"
+                : (snap.statusNote.empty() ? L"No fans detected" : snap.statusNote));
+        } else {
+            constexpr size_t kMaxVisibleFans = 6;
+            const size_t shown = std::min(snap.fans.size(), kMaxVisibleFans);
+            for (size_t i = 0; i < shown; ++i) {
+                const FanChannelSnapshot& fan = snap.fans[i];
+                const LONG left = padding + menuInset;
+                const LONG right = panelWidth - padding - menuInset;
+                const LONG cardTop = y;
+                const LONG headerH = P(22.0F);
+                const LONG subH = P(16.0F);
+                const LONG sliderAreaH = fan.controllable ? P(24.0F) : P(4.0F);
+                const LONG cardH = P(8.0F) + headerH + subH + sliderAreaH + P(6.0F);
+                const RECT card{padding + P(4.0F), cardTop, panelWidth - padding - P(4.0F), cardTop + cardH};
+                if (draw) {
+                    FillSquircleColorPremul(pixels, width, height, card, ContentSquircleRadius(card, scale),
+                        fan.identifying ? 0.14F : 0.06F,
+                        fan.identifying ? accentB : inkB,
+                        fan.identifying ? accentG : inkG,
+                        fan.identifying ? accentR : inkR);
+                }
+                // Action pills on the top-right: [Identify] and [Mode].
+                const LONG pillH = P(20.0F);
+                const LONG idW = P(56.0F);
+                const LONG modeW = P(52.0F);
+                const LONG pillGap = P(6.0F);
+                const LONG topY = cardTop + P(7.0F);
+                LONG nameRight = right - P(4.0F);
+                if (fan.controllable) {
+                    const RECT modeRect{right - modeW, topY, right, topY + pillH};
+                    const RECT idRect{modeRect.left - pillGap - idW, topY, modeRect.left - pillGap, topY + pillH};
+                    nameRight = idRect.left - P(6.0F);
+                    if (draw) {
+                        const float pillR = static_cast<float>(pillH) * 0.5F;
+                        const bool idActive = fan.identifying;
+                        FillPillColorPremul(pixels, width, height,
+                            static_cast<float>(idRect.left) + pillR, static_cast<float>(idRect.right) - pillR,
+                            0.5F * static_cast<float>(idRect.top + idRect.bottom), pillR,
+                            idActive ? 0.92F : 0.12F,
+                            idActive ? accentB : inkB, idActive ? accentG : inkG, idActive ? accentR : inkR);
+                        const bool modeActive = fan.mode != fan_policy::FanControlMode::Auto;
+                        FillPillColorPremul(pixels, width, height,
+                            static_cast<float>(modeRect.left) + pillR, static_cast<float>(modeRect.right) - pillR,
+                            0.5F * static_cast<float>(modeRect.top + modeRect.bottom), pillR,
+                            modeActive ? 0.24F : 0.12F,
+                            modeActive ? accentB : inkB, modeActive ? accentG : inkG, modeActive ? accentR : inkR);
+                    }
+                    if (draw && fan.identifying) {
+                        SetFlyoutChromeInk(onAccentR, onAccentG, onAccentB);
+                    }
+                    text(idRect, statusFont, fan.identifying ? L"Stop" : L"Identify",
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE, 255);
+                    if (draw) {
+                        SetFlyoutChromeInk(inkR, inkG, inkB);
+                    }
+                    text(modeRect, statusFont, fan_policy::ModeLabel(fan.mode),
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE, 230);
+                    push(TrayFlyoutHitKind::FanIdentify, idRect, static_cast<int>(i));
+                    push(TrayFlyoutHitKind::FanModeCycle, modeRect, static_cast<int>(i));
+                }
+                text({left, topY, nameRight, topY + headerH}, labelFont, fan.name,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, 255);
+
+                // Live telemetry line: backend + RPM + duty % (or Identify delta).
+                std::wstring telem = fan_policy::BackendShortName(fan.backend);
+                if (fan.rpm >= 0) {
+                    telem += L" \u00B7 " + std::to_wstring(fan.rpm) + L" RPM";
+                }
+                const int shownPct = fan.mode == fan_policy::FanControlMode::Manual
+                    ? fan.targetPercent
+                    : fan.currentPercent;
+                if (shownPct >= 0) {
+                    telem += L" \u00B7 " + std::to_wstring(shownPct) + L"%";
+                }
+                if (fan.identifying) {
+                    telem = L"Pulsing 85%";
+                    if (fan.identifyDeltaRpm > 0) {
+                        telem += L" (+" + std::to_wstring(fan.identifyDeltaRpm) + L" RPM)";
+                    }
+                } else if (fan.identifyDeltaRpm > 0) {
+                    telem += L" \u00B7 Verified";
+                }
+                text({left, topY + headerH, right, topY + headerH + subH}, statusFont, telem,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, 175);
+
+                if (fan.controllable) {
+                    const float level = static_cast<float>(
+                        std::clamp(shownPct >= 0 ? shownPct : fan.targetPercent, 0, 100)) / 100.0F;
+                    const LONG sliderTop = topY + headerH + subH + P(3.0F);
+                    const RECT track{left, sliderTop, right, sliderTop + P(18.0F)};
+                    if (draw) {
+                        if (macosCc) {
+                            CcDrawWhitePillSlider(pixels, width, height, track.left, track.right,
+                                0.5F * static_cast<float>(track.top + track.bottom),
+                                std::max(2.0F, static_cast<float>(P(2.5F))), level);
+                        } else {
+                            CcDrawSlider(pixels, width, height, track, level, scale,
+                                accentR, accentG, accentB, inkR, inkG, inkB);
+                        }
+                    }
+                    push(TrayFlyoutHitKind::FanSlider, track, static_cast<int>(i));
+                }
+                y = card.bottom + P(6.0F);
+            }
+            if (snap.fans.size() > kMaxVisibleFans) {
+                text({padding + menuInset, y, panelWidth - padding - menuInset, y + sectionH}, statusFont,
+                    L"+" + std::to_wstring(snap.fans.size() - kMaxVisibleFans) + L" more fans",
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE, 155);
+                y += sectionH;
+            }
+        }
+        if (snap.needsElevatedHelper) {
+            hairline();
+            menuItem(L'\uE72E', false, false, L"Enable Motherboard / EC Access", L"UAC", L'\0',
+                TrayFlyoutHitKind::FanEnableElevated, -1);
+        } else if (!snap.statusNote.empty() && !snap.fans.empty()) {
+            text({padding + menuInset, y, panelWidth - padding - menuInset, y + sectionH}, statusFont,
+                snap.statusNote, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, 155);
+            y += sectionH;
+        }
+        hairline();
+        if (!snap.summarySource.empty()) {
+            text({padding + menuInset, y, panelWidth - padding - menuInset, y + P(20.0F)}, statusFont,
+                snap.summarySource + (snap.anyActiveControl ? L" \u00B7 2s loop" : L" \u00B7 Idle"),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, 150);
+            y += P(20.0F);
+        }
+        {
+            const LONG footerH = std::max(36L, P(40.0F));
+            const RECT row{padding, y, panelWidth - padding, y + footerH};
+            text({row.left + menuInset, row.top, row.right - menuInset, row.bottom}, labelFont,
+                L"Reset All Fans to BIOS Auto", DT_LEFT | DT_VCENTER | DT_SINGLELINE, 240);
+            push(TrayFlyoutHitKind::FanPreset, row, static_cast<int>(fan_policy::FanControlMode::Auto));
+            y += footerH;
+        }
     } else {
         // macOS Control Centre Display module: brightness slider between two
         // suns, a row of round buttons, then a "Display Settings..." link.
@@ -6127,7 +6584,68 @@ void DockApp::ApplyQuickSettingsCommand(const TrayFlyoutHit& hit, UINT message) 
     case TrayFlyoutHitKind::CaptureGain:
     case TrayFlyoutHitKind::MediaSeek:
     case TrayFlyoutHitKind::QsEditControls:
+    case TrayFlyoutHitKind::QsAddModule:
+    case TrayFlyoutHitKind::QsRemoveModule:
+    case TrayFlyoutHitKind::FanSlider:
     case TrayFlyoutHitKind::TrayIconOptions:
+        break;
+    case TrayFlyoutHitKind::FansToggle:
+        // Home Fans glyph disc: toggle between BIOS Auto and Balanced curve.
+        if (m_qsCache.fans.anyActiveControl || m_qsCache.fans.anyIdentifyActive) {
+            SetAllFansMode(fan_policy::FanControlMode::Auto);
+        } else {
+            SetAllFansMode(fan_policy::FanControlMode::Balanced);
+        }
+        ApplyQuickSettingsFans(m_qsCache);
+        SyncFanConfigToIni();
+        QueueOverflowPaint();
+        break;
+    case TrayFlyoutHitKind::FansPage:
+        OpenQuickSettingsPage(QuickSettingsPage::Fans);
+        break;
+    case TrayFlyoutHitKind::FanPreset: {
+        const auto mode = static_cast<fan_policy::FanControlMode>(hit.index);
+        SetAllFansMode(mode);
+        ApplyQuickSettingsFans(m_qsCache);
+        SyncFanConfigToIni();
+        QueueOverflowPaint();
+        break;
+    }
+    case TrayFlyoutHitKind::FanModeCycle:
+        if (hit.index >= 0 && static_cast<size_t>(hit.index) < m_qsCache.fans.fans.size()) {
+            const FanChannelSnapshot& fan = m_qsCache.fans.fans[static_cast<size_t>(hit.index)];
+            if (fan.controllable) {
+                fan_policy::FanControlMode next = fan_policy::FanControlMode::Auto;
+                if (alternate) {
+                    next = fan_policy::FanControlMode::Auto;
+                } else {
+                    switch (fan.mode) {
+                    case fan_policy::FanControlMode::Auto: next = fan_policy::FanControlMode::Quiet; break;
+                    case fan_policy::FanControlMode::Quiet: next = fan_policy::FanControlMode::Balanced; break;
+                    case fan_policy::FanControlMode::Balanced: next = fan_policy::FanControlMode::Performance; break;
+                    case fan_policy::FanControlMode::Performance: next = fan_policy::FanControlMode::Auto; break;
+                    case fan_policy::FanControlMode::Manual: next = fan_policy::FanControlMode::Auto; break;
+                    }
+                }
+                SetFanChannelMode(hit.index, next);
+                ApplyQuickSettingsFans(m_qsCache);
+                SyncFanConfigToIni();
+                QueueOverflowPaint();
+            }
+        }
+        break;
+    case TrayFlyoutHitKind::FanIdentify:
+        ToggleFanIdentify(hit.index);
+        ApplyQuickSettingsFans(m_qsCache);
+        QueueOverflowPaint();
+        break;
+    case TrayFlyoutHitKind::FanRescan:
+        TriggerFanRescan();
+        m_qsCache.fans.scanning = true;
+        QueueOverflowPaint();
+        break;
+    case TrayFlyoutHitKind::FanEnableElevated:
+        RequestFanElevatedHelperInstall();
         break;
     case TrayFlyoutHitKind::Back:
         CloseQuickSettingsPage();
@@ -6455,6 +6973,9 @@ int DockApp::QsModuleAt(POINT point) const noexcept {
         return -1;
     }
     for (size_t module = 0; module < kQsModuleCount; ++module) {
+        if (!m_qsModuleActive[module]) {
+            continue;
+        }
         const RECT& bounds = m_qsModuleRect[module];
         if (point.x >= bounds.left && point.x < bounds.right && point.y >= bounds.top && point.y < bounds.bottom) {
             return static_cast<int>(module);
@@ -6470,6 +6991,7 @@ RECT DockApp::QsModuleSlot(size_t module, const QsGridCell& cell) const noexcept
 
 bool DockApp::BeginQsReorder(int module, POINT cursor) {
     if (m_qsReorderActive || module < 0 || static_cast<size_t>(module) >= kQsModuleCount ||
+        !m_qsModuleActive[static_cast<size_t>(module)] ||
         m_qsPage != QuickSettingsPage::Home || !m_qsModuleRectsValid || m_overflowWindow == nullptr ||
         m_qsCcDescs.empty()) {
         return false;
@@ -6510,8 +7032,12 @@ bool DockApp::BeginQsReorder(int module, POINT cursor) {
 
     const uint8_t* base = m_overflowBaseBits.data();
     m_qsReorderBackdrop = m_overflowBaseBits;
-    RECT bounds = m_qsModuleRect[0];
+    RECT bounds = m_qsModuleRect[static_cast<size_t>(module)];
     for (size_t index = 0; index < kQsModuleCount; ++index) {
+        if (!m_qsModuleActive[index]) {
+            m_qsReorderSprites[index] = {};
+            continue;
+        }
         const RECT& rect = m_qsModuleRect[index];
         bounds.left = std::min(bounds.left, rect.left);
         bounds.top = std::min(bounds.top, rect.top);
@@ -6653,18 +7179,17 @@ void DockApp::UpdateQsReorder(POINT cursor) {
     const float centreX = m_qsReorderPos[dragged][0] + 0.5F * static_cast<float>(sprite.width);
     const float centreY = m_qsReorderPos[dragged][1] + 0.5F * static_cast<float>(sprite.height);
     // Try the dragged module at every position in the order; keep layouts that
-    // still tile the grid without gaps and pick the slot nearest the tile.
-    uint8_t rest[kQsModuleCount - 1]{};
-    size_t restCount = 0;
+    // still tile the grid without growing taller and pick the nearest slot.
+    QsModuleOrder rest;
     for (const uint8_t module : m_qsReorderOrder) {
         if (module != dragged) {
-            rest[restCount++] = module;
+            rest.push_back(module);
         }
     }
     auto slotDistance = [&](const QsModuleOrder& order, float& distance) {
         QsGridCell cells[kQsModuleCount]{};
         int rows = 0;
-        if (!PackQsModules(order, cells, rows) || rows != m_qsReorderRows) {
+        if (!PackQsModules(order, cells, rows) || rows > m_qsReorderRows || !cells[dragged].Placed()) {
             return false;
         }
         const RECT slot = QsModuleSlot(dragged, cells[dragged]);
@@ -6677,21 +7202,21 @@ void DockApp::UpdateQsReorder(POINT cursor) {
     const bool currentValid = slotDistance(m_qsReorderOrder, currentDistance);
     QsModuleOrder best = m_qsReorderOrder;
     float bestDistance = currentValid ? currentDistance : std::numeric_limits<float>::max();
-    for (size_t insert = 0; insert <= restCount; ++insert) {
-        QsModuleOrder candidate{};
-        size_t write = 0;
-        for (size_t index = 0; index < restCount; ++index) {
+    for (size_t insert = 0; insert <= rest.size(); ++insert) {
+        QsModuleOrder candidate;
+        candidate.reserve(rest.size() + 1U);
+        for (size_t index = 0; index < rest.size(); ++index) {
             if (index == insert) {
-                candidate[write++] = static_cast<uint8_t>(dragged);
+                candidate.push_back(static_cast<uint8_t>(dragged));
             }
-            candidate[write++] = rest[index];
+            candidate.push_back(rest[index]);
         }
-        if (insert == restCount) {
-            candidate[write++] = static_cast<uint8_t>(dragged);
+        if (insert == rest.size()) {
+            candidate.push_back(static_cast<uint8_t>(dragged));
         }
         float distance = 0.0F;
         if (candidate != m_qsReorderOrder && slotDistance(candidate, distance) && distance < bestDistance) {
-            best = candidate;
+            best = std::move(candidate);
             bestDistance = distance;
         }
     }
@@ -6744,6 +7269,9 @@ void DockApp::StepQsReorder() {
     // tile is a touch looser so it visibly settles into its slot.
     bool settled = true;
     for (size_t module = 0; module < kQsModuleCount; ++module) {
+        if (!cells[module].Placed()) {
+            continue;
+        }
         float* pos = m_qsReorderPos[module];
         float* vel = m_qsReorderVel[module];
         const QsReorderSprite& sprite = m_qsReorderSprites[module];
@@ -6857,7 +7385,7 @@ void DockApp::PresentQsReorderFrame() {
     };
     const size_t dragged = static_cast<size_t>(m_qsReorderModule);
     for (size_t module = 0; module < kQsModuleCount; ++module) {
-        if (module != dragged) {
+        if (module != dragged && m_qsModuleActive[module]) {
             blit(module);
         }
     }

@@ -1,4 +1,5 @@
 #include "SystemTemps.h"
+#include "FanControl.h"
 
 #include <objbase.h>
 #include <oleauto.h>
@@ -2339,6 +2340,10 @@ int RunCpuSensorWorkerImpl() {
         return 1;
     }
 
+    // Start the zero-idle-CPU named-pipe server for desktop Super I/O, Dell SMM,
+    // and laptop ACPI EC fan control (only touches PawnIO if the user adds Fan Control).
+    StartElevatedFanPipeServer();
+
     const CpuIdentity& id = CpuIdCached();
     const bool amdPath = id.vendor == CpuVendorKind::Amd && AmdZenFamilySupported(id.family);
     PawnIoIntelPackage intel;
@@ -2355,6 +2360,18 @@ int RunCpuSensorWorkerImpl() {
         fail.status = 2;
         wcsncpy_s(fail.name, L"no-sensor", _TRUNCATE);
         WriteCpuTempFile(fail);
+        // If PawnIO device itself exists, stay alive parked on the fan pipe even
+        // when CPU MSR/SMN is unavailable (e.g., older CPUs with Super I/O or Dell SMM).
+        HANDLE pawnProbe = CreateFileW(L"\\\\?\\GLOBALROOT\\Device\\PawnIO",
+            GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (pawnProbe != INVALID_HANDLE_VALUE) {
+            CloseHandle(pawnProbe);
+            for (;;) {
+                Sleep(60000);
+            }
+        }
+        StopElevatedFanPipeServer();
         CloseHandle(singleton);
         return 2;
     }
@@ -2486,8 +2503,10 @@ void RequestSystemTemps(HWND notifyHwnd, UINT notifyMsg) noexcept {
         {
             std::lock_guard<std::mutex> lock(bridge.mutex);
             const ULONGLONG now = GetTickCount64();
-            bridge.notifyHwnd = notifyHwnd;
-            bridge.notifyMsg = notifyMsg;
+            if (notifyHwnd != nullptr && notifyMsg != 0) {
+                bridge.notifyHwnd = notifyHwnd;
+                bridge.notifyMsg = notifyMsg;
+            }
             // Only nudge an idle worker; an active one keeps its 2 s cadence.
             wake = now >= bridge.activeUntil;
             bridge.activeUntil = now + kKeepAliveMs;

@@ -1207,6 +1207,7 @@ bool DockConfig::Load() {
     m_lightPanels = false;
     m_handsFree = true;
     m_qsLayout.clear();
+    m_fanSettings.clear();
     m_lastInstalledVersion.clear();
     m_lastInstalledTime = 0;
     m_lastInstalledAttempts = 0;
@@ -1312,6 +1313,10 @@ bool DockConfig::Load() {
         const auto qsLayout = dockSection->second.find(L"quicksettingslayout");
         if (qsLayout != dockSection->second.end()) {
             m_qsLayout = qsLayout->second;
+        }
+        const auto fanSettings = dockSection->second.find(L"fansettings");
+        if (fanSettings != dockSection->second.end()) {
+            m_fanSettings = fanSettings->second;
         }
         const auto lastInstalledVersion =
             dockSection->second.find(L"lastinstalledversion");
@@ -1422,6 +1427,9 @@ bool DockConfig::Save() const {
     contents << L"HandsFree=" << (m_handsFree ? L"1" : L"0") << L"\n";
     if (!m_qsLayout.empty()) {
         contents << L"QuickSettingsLayout=" << dockconfig::SanitizeIniValue(m_qsLayout) << L"\n";
+    }
+    if (!m_fanSettings.empty()) {
+        contents << L"FanSettings=" << dockconfig::SanitizeIniValue(m_fanSettings) << L"\n";
     }
     if (!m_lastInstalledVersion.empty()) {
         contents << L"LastInstalledVersion=" << dockconfig::SanitizeIniValue(m_lastInstalledVersion) << L"\n";
@@ -1606,6 +1614,14 @@ void DockConfig::SetQsLayout(std::wstring layout) {
     m_qsLayout = std::move(layout);
 }
 
+const std::wstring& DockConfig::FanSettings() const noexcept {
+    return m_fanSettings;
+}
+
+void DockConfig::SetFanSettings(std::wstring settings) {
+    m_fanSettings = std::move(settings);
+}
+
 std::wstring DockConfig::LastInstalledVersion() const {
     return m_lastInstalledVersion;
 }
@@ -1687,6 +1703,7 @@ void DockConfig::SetDefaults() {
     m_lightPanels = false;
     m_handsFree = true;
     m_qsLayout.clear();
+    m_fanSettings.clear();
     m_frostAmount = 0.0F;
     m_searchHotkey = true;
 }

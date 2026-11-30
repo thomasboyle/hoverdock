@@ -11,12 +11,14 @@ THM_TCON_CUR_TMP / Tctl/Tdie decode, including early-Zen Tctl offsets).
   https://github.com/LibreHardwareMonitor/LibreHardwareMonitor
   License: Mozilla Public License 2.0 / Apache License 2.0
 
-PawnIO IntelMSR + AMDFamily17 modules (third_party/pawnio/)
-----------------------------------------------------------
-Signed PawnIO AMX blobs used to read whitelisted Intel MSRs and AMD Zen
-SMN registers via the PawnIO kernel driver (\\?\GLOBALROOT\Device\PawnIO).
-Redistributed from LibreHardwareMonitorLib resources / namazso
-PawnIO.Modules releases (AMDFamily17.bin from release 0.2.11).
+PawnIO signed modules (third_party/pawnio/)
+-------------------------------------------
+Signed PawnIO AMX blobs used to read whitelisted Intel MSRs, AMD Zen SMN
+registers, desktop Super I/O fan controllers (LpcIO), laptop ACPI EC
+(LpcACPIEC), and Dell SMM (DellSMM) via the PawnIO kernel driver
+(\\?\GLOBALROOT\Device\PawnIO). Redistributed from LibreHardwareMonitorLib
+resources / namazso PawnIO.Modules releases (AMDFamily17.bin from release
+0.2.11; LpcIO.bin, LpcACPIEC.bin, DellSMM.bin from release 0.2.12).
 
   https://github.com/namazso/PawnIO.Modules
   https://pawnio.eu/
@@ -27,12 +29,13 @@ Hoverdock). Opening the device typically requires an elevated process on
 Windows; Hoverdock uses a one-time elevated scheduled task that runs
 Dock.exe --cpu-sensor (same binary, no .NET helper).
 
-AMD Display Library (ADL) — runtime only
-----------------------------------------
-AMD GPU temperature and board/ASIC watts are read by dynamically loading
-atiadlxx.dll from the AMD graphics driver (ADL2_Main_Control_Create,
-ADL2_New_QueryPMLogData_Get, Overdrive5/6 fallbacks). The ADL SDK headers /
-library are not redistributed; only documented public exports are used at
-runtime when an AMD GPU driver is installed.
+AMD Display Library (ADL) & NVIDIA NVAPI/NVML — runtime only
+------------------------------------------------------------
+AMD GPU temperature, power, and fan speed are accessed by dynamically loading
+atiadlxx.dll from the AMD graphics driver. NVIDIA GPU temperature, power, and
+fan speed are accessed by dynamically loading nvml.dll and nvapi64.dll from
+the NVIDIA graphics driver. Vendor SDK headers / libraries are not
+redistributed; only documented public exports / interface IDs are used at
+runtime when the vendor driver is installed.
 
   https://gpuopen.com/adl/
