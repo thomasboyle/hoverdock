@@ -210,9 +210,11 @@ struct PawnIoSession {
 struct NvidiaFanChannel {
     int gpuIndex = 0;
     uint32_t coolerId = 0;
+    uint32_t legacyCoolerIndex = 0;
     bool useClientCoolers = false;
     bool useNvmlOnly = false;
     uint32_t legacyDefaultPolicy = 0x20U;
+    uint32_t legacySettingsVersion = 2U;
     int minPct = 0;
     int maxPct = 100;
     bool modified = false;
@@ -222,7 +224,11 @@ struct NvidiaFanChannel {
 
 struct NvidiaFanBackend {
     static constexpr int kMaxNvGpus = 8;
-    static constexpr int kMaxNvCoolers = 16;
+    // NVAPI validates struct size encoded in `version`, so array lengths and
+    // reserved padding must match NVAPI's exact 32-item ABI layout.
+    static constexpr int kMaxNvCoolers = 32;
+    static constexpr uint32_t kNvLevelPolicyManual = 1U;
+    static constexpr uint32_t kNvLevelPolicyAuto = 0x20U;
 
     using QueryInterfaceFn = void* (*)(uint32_t);
     using InitializeFn = int (*)();
@@ -234,29 +240,6 @@ struct NvidiaFanBackend {
     using LegacySetCoolerFn = int (*)(void*, uint32_t, void*);
 
 #pragma pack(push, 8)
-    struct ClientCoolerInfoEntry {
-        uint32_t coolerId;
-        uint32_t reserved0;
-        uint32_t reserved1;
-        uint32_t defaultMinLevel;
-        uint32_t defaultMaxLevel;
-        uint32_t currentMinLevel;
-        uint32_t currentMaxLevel;
-        uint32_t currentLevel;
-        uint32_t defaultPolicy;
-        uint32_t currentPolicy;
-        uint32_t target;
-        uint32_t controlType;
-        uint32_t active;
-        uint32_t reserved[8];
-    };
-    struct ClientCoolersInfo {
-        uint32_t version;
-        uint32_t count;
-        uint32_t reserved[8];
-        ClientCoolerInfoEntry coolers[kMaxNvCoolers];
-    };
-
     struct ClientCoolerStatusEntry {
         uint32_t coolerId;
         uint32_t currentRpm;
@@ -268,7 +251,7 @@ struct NvidiaFanBackend {
     struct ClientCoolersStatus {
         uint32_t version;
         uint32_t count;
-        uint32_t reserved[8];
+        uint64_t reserved[4];
         ClientCoolerStatusEntry coolers[kMaxNvCoolers];
     };
 
@@ -280,6 +263,7 @@ struct NvidiaFanBackend {
     };
     struct ClientCoolersControl {
         uint32_t version;
+        uint32_t reserved0;
         uint32_t count;
         uint32_t reserved[8];
         ClientCoolerControlEntry coolers[kMaxNvCoolers];
@@ -315,6 +299,13 @@ struct NvidiaFanBackend {
     };
 #pragma pack(pop)
 
+    static_assert(sizeof(ClientCoolerStatusEntry) == 52);
+    static_assert(sizeof(ClientCoolersStatus) == 1704);
+    static_assert(sizeof(ClientCoolerControlEntry) == 44);
+    static_assert(sizeof(ClientCoolersControl) == 1452);
+    static_assert(sizeof(LegacyCoolerSettings) == 968);
+    static_assert(sizeof(LegacyCoolerLevels) == 164);
+
     // NVML fallback signatures
     using NvmlDevice = struct NvmlDeviceOpaque*;
     using NvmlInitFn = int (*)();
@@ -331,7 +322,6 @@ struct NvidiaFanBackend {
     void* gpus[kMaxNvGpus]{};
     int gpuCount = 0;
     GetTachFn getTach = nullptr;
-    GenericCoolerFn getCoolersInfo = nullptr;
     GenericCoolerFn getCoolersStatus = nullptr;
     GenericCoolerFn getCoolersControl = nullptr;
     GenericCoolerFn setCoolersControl = nullptr;
@@ -384,7 +374,6 @@ struct NvidiaFanBackend {
                 const auto enumGpus = reinterpret_cast<EnumPhysicalGpusFn>(query(0xE5AC921FU));
                 const auto getName = reinterpret_cast<GetFullNameFn>(query(0xCEEE8E9FU));
                 getTach = reinterpret_cast<GetTachFn>(query(0x5F608315U));
-                getCoolersInfo = reinterpret_cast<GenericCoolerFn>(query(0xFB85B01EU));
                 getCoolersStatus = reinterpret_cast<GenericCoolerFn>(query(0x35AED5E8U));
                 getCoolersControl = reinterpret_cast<GenericCoolerFn>(query(0x814B209FU));
                 setCoolersControl = reinterpret_cast<GenericCoolerFn>(query(0xA58971A5U));
@@ -401,24 +390,43 @@ struct NvidiaFanBackend {
                             gpuLabel = ShortGpuLabel(NarrowToWide(rawName));
                         }
                         bool addedModern = false;
-                        if (getCoolersInfo != nullptr && getCoolersStatus != nullptr) {
-                            ClientCoolersInfo info{};
-                            info.version = static_cast<uint32_t>(sizeof(info)) | (1U << 16U);
-                            if (getCoolersInfo(gpus[g], &info) == 0 && info.count > 0) {
-                                const uint32_t count = std::min(info.count, static_cast<uint32_t>(kMaxNvCoolers));
-                                for (uint32_t c = 0; c < count; ++c) {
+                        if (getCoolersStatus != nullptr && getCoolersControl != nullptr) {
+                            ClientCoolersStatus status{};
+                            status.version = static_cast<uint32_t>(sizeof(status)) | (1U << 16U);
+                            ClientCoolersControl ctrl{};
+                            ctrl.version = static_cast<uint32_t>(sizeof(ctrl)) | (1U << 16U);
+                            if (getCoolersStatus(gpus[g], &status) == 0 && status.count > 0 &&
+                                getCoolersControl(gpus[g], &ctrl) == 0 && ctrl.count > 0) {
+                                const uint32_t ctrlCount =
+                                    std::min(ctrl.count, static_cast<uint32_t>(kMaxNvCoolers));
+                                const uint32_t statusCount =
+                                    std::min(status.count, static_cast<uint32_t>(kMaxNvCoolers));
+                                for (uint32_t c = 0; c < ctrlCount; ++c) {
+                                    const uint32_t coolerId = ctrl.coolers[c].coolerId;
+                                    const ClientCoolerStatusEntry* matchedStatus = nullptr;
+                                    for (uint32_t s = 0; s < statusCount; ++s) {
+                                        if (status.coolers[s].coolerId == coolerId) {
+                                            matchedStatus = &status.coolers[s];
+                                            break;
+                                        }
+                                    }
+                                    if (matchedStatus == nullptr) {
+                                        continue;
+                                    }
                                     NvidiaFanChannel ch;
                                     ch.gpuIndex = g;
-                                    ch.coolerId = info.coolers[c].coolerId;
+                                    ch.coolerId = coolerId;
+                                    ch.legacyCoolerIndex = c;
                                     ch.useClientCoolers = true;
-                                    ch.minPct = ClampPercent(static_cast<int>(info.coolers[c].defaultMinLevel));
-                                    ch.maxPct = ClampPercent(static_cast<int>(info.coolers[c].defaultMaxLevel), ch.minPct, 100);
+                                    ch.minPct = ClampPercent(static_cast<int>(matchedStatus->currentMinLevel));
+                                    ch.maxPct = ClampPercent(static_cast<int>(matchedStatus->currentMaxLevel),
+                                        ch.minPct, 100);
                                     if (ch.maxPct <= ch.minPct) {
                                         ch.minPct = 0;
                                         ch.maxPct = 100;
                                     }
                                     ch.id = L"nvapi:" + std::to_wstring(g) + L":" + std::to_wstring(ch.coolerId);
-                                    ch.name = count > 1
+                                    ch.name = ctrlCount > 1
                                         ? (gpuLabel + L" Fan " + std::to_wstring(c + 1))
                                         : (gpuLabel + L" Fan");
                                     channels.push_back(std::move(ch));
@@ -428,17 +436,33 @@ struct NvidiaFanBackend {
                         }
                         if (!addedModern && legacyGetCooler != nullptr) {
                             LegacyCoolerSettings settings{};
-                            settings.version = static_cast<uint32_t>(sizeof(settings)) | (1U << 16U);
-                            if (legacyGetCooler(gpus[g], 7U, &settings) == 0 && settings.count > 0) {
+                            uint32_t settingsVer = 2U;
+                            settings.version = static_cast<uint32_t>(sizeof(settings)) | (2U << 16U);
+                            bool gotLegacy = (legacyGetCooler(gpus[g], 7U, &settings) == 0 && settings.count > 0);
+                            if (!gotLegacy) {
+                                settings = {};
+                                settingsVer = 1U;
+                                settings.version = static_cast<uint32_t>(sizeof(settings)) | (1U << 16U);
+                                gotLegacy = (legacyGetCooler(gpus[g], 7U, &settings) == 0 && settings.count > 0);
+                            }
+                            if (gotLegacy) {
                                 const uint32_t count = std::min(settings.count, 20U);
                                 for (uint32_t c = 0; c < count; ++c) {
                                     NvidiaFanChannel ch;
                                     ch.gpuIndex = g;
                                     ch.coolerId = c;
+                                    ch.legacyCoolerIndex = c;
                                     ch.useClientCoolers = false;
-                                    ch.legacyDefaultPolicy = settings.coolers[c].defaultPolicy != 0
-                                        ? static_cast<uint32_t>(settings.coolers[c].defaultPolicy)
-                                        : 0x20U;
+                                    ch.legacySettingsVersion = settingsVer;
+                                    const uint32_t reportedDefault =
+                                        settings.coolers[c].defaultPolicy > 0
+                                            ? static_cast<uint32_t>(settings.coolers[c].defaultPolicy)
+                                            : 0U;
+                                    // Never treat Manual (1) as an Auto fallback policy.
+                                    ch.legacyDefaultPolicy =
+                                        (reportedDefault != 0U && reportedDefault != kNvLevelPolicyManual)
+                                            ? reportedDefault
+                                            : kNvLevelPolicyAuto;
                                     ch.minPct = ClampPercent(settings.coolers[c].defaultMin);
                                     ch.maxPct = ClampPercent(settings.coolers[c].defaultMax, ch.minPct, 100);
                                     if (ch.maxPct <= ch.minPct) {
@@ -555,7 +579,7 @@ struct NvidiaFanBackend {
             } else if (!ch.useClientCoolers && legacyGetCooler != nullptr && !polledLegacyValid[g]) {
                 LegacyCoolerSettings& lg = polledLegacySettings[g];
                 lg = {};
-                lg.version = static_cast<uint32_t>(sizeof(lg)) | (1U << 16U);
+                lg.version = static_cast<uint32_t>(sizeof(lg)) | (ch.legacySettingsVersion << 16U);
                 polledLegacyValid[g] = (legacyGetCooler(gpus[g], 7U, &lg) == 0);
             }
         }
@@ -633,25 +657,31 @@ struct NvidiaFanBackend {
             return false;
         }
         void* gpu = gpus[ch.gpuIndex];
-        if (ch.useClientCoolers && setCoolersControl != nullptr) {
+        if (ch.useClientCoolers && getCoolersControl != nullptr && setCoolersControl != nullptr) {
             ClientCoolersControl ctrl{};
             ctrl.version = static_cast<uint32_t>(sizeof(ctrl)) | (1U << 16U);
-            ctrl.count = 1;
-            ctrl.coolers[0].coolerId = ch.coolerId;
-            ctrl.coolers[0].controlMode = 1U;  // Manual
-            ctrl.coolers[0].level = static_cast<uint32_t>(clamped);
-            if (setCoolersControl(gpu, &ctrl) == 0) {
-                ch.modified = true;
-                return true;
+            if (getCoolersControl(gpu, &ctrl) == 0 && ctrl.count > 0) {
+                const uint32_t count = std::min(ctrl.count, static_cast<uint32_t>(kMaxNvCoolers));
+                bool matched = false;
+                for (uint32_t i = 0; i < count; ++i) {
+                    if (ctrl.coolers[i].coolerId == ch.coolerId) {
+                        ctrl.coolers[i].controlMode = 1U;  // Manual
+                        ctrl.coolers[i].level = static_cast<uint32_t>(clamped);
+                        matched = true;
+                    }
+                }
+                if (matched && setCoolersControl(gpu, &ctrl) == 0) {
+                    ch.modified = true;
+                    return true;
+                }
             }
-            return false;
         }
-        if (!ch.useClientCoolers && legacySetCooler != nullptr) {
+        if (legacySetCooler != nullptr) {
             LegacyCoolerLevels levels{};
             levels.version = static_cast<uint32_t>(sizeof(levels)) | (1U << 16U);
             levels.levels[0].level = clamped;
-            levels.levels[0].policy = 1;  // Manual
-            if (legacySetCooler(gpu, ch.coolerId, &levels) == 0) {
+            levels.levels[0].policy = static_cast<int32_t>(kNvLevelPolicyManual);
+            if (legacySetCooler(gpu, ch.legacyCoolerIndex, &levels) == 0) {
                 ch.modified = true;
                 return true;
             }
@@ -681,25 +711,40 @@ struct NvidiaFanBackend {
             return false;
         }
         void* gpu = gpus[ch.gpuIndex];
-        if (ch.useClientCoolers && setCoolersControl != nullptr) {
+        if (ch.useClientCoolers && getCoolersControl != nullptr && setCoolersControl != nullptr) {
             ClientCoolersControl ctrl{};
             ctrl.version = static_cast<uint32_t>(sizeof(ctrl)) | (1U << 16U);
-            ctrl.count = 1;
-            ctrl.coolers[0].coolerId = ch.coolerId;
-            ctrl.coolers[0].controlMode = 0U;  // Auto
-            ctrl.coolers[0].level = 0U;
-            const bool ok = setCoolersControl(gpu, &ctrl) == 0;
-            if (ok) {
-                ch.modified = false;
+            if (getCoolersControl(gpu, &ctrl) == 0 && ctrl.count > 0) {
+                const uint32_t count = std::min(ctrl.count, static_cast<uint32_t>(kMaxNvCoolers));
+                bool matched = false;
+                for (uint32_t i = 0; i < count; ++i) {
+                    if (ctrl.coolers[i].coolerId == ch.coolerId) {
+                        ctrl.coolers[i].controlMode = 0U;  // Auto (VBIOS default)
+                        ctrl.coolers[i].level = 0U;
+                        matched = true;
+                    }
+                }
+                if (matched && setCoolersControl(gpu, &ctrl) == 0) {
+                    ch.modified = false;
+                    return true;
+                }
             }
-            return ok;
         }
-        if (!ch.useClientCoolers && legacySetCooler != nullptr) {
+        if (legacySetCooler != nullptr) {
+            // Always try NVAPI_COOLER_POLICY_DEFAULT (0x20 / Auto) first so we
+            // hand control back to the VBIOS curve rather than writing level=0
+            // under a non-Auto policy (e.g. Manual=1 or Silent=16).
             LegacyCoolerLevels levels{};
             levels.version = static_cast<uint32_t>(sizeof(levels)) | (1U << 16U);
             levels.levels[0].level = 0;
-            levels.levels[0].policy = static_cast<int32_t>(ch.legacyDefaultPolicy);
-            const bool ok = legacySetCooler(gpu, ch.coolerId, &levels) == 0;
+            levels.levels[0].policy = static_cast<int32_t>(kNvLevelPolicyAuto);
+            bool ok = (legacySetCooler(gpu, ch.legacyCoolerIndex, &levels) == 0);
+            if (!ok && ch.legacyDefaultPolicy != 0U &&
+                ch.legacyDefaultPolicy != kNvLevelPolicyManual &&
+                ch.legacyDefaultPolicy != kNvLevelPolicyAuto) {
+                levels.levels[0].policy = static_cast<int32_t>(ch.legacyDefaultPolicy);
+                ok = (legacySetCooler(gpu, ch.legacyCoolerIndex, &levels) == 0);
+            }
             if (ok) {
                 ch.modified = false;
             }
@@ -716,7 +761,8 @@ struct NvidiaFanBackend {
         if (ch.useNvmlOnly) {
             return nvmlSetFanSpeed != nullptr;
         }
-        return ch.useClientCoolers ? (setCoolersControl != nullptr) : (legacySetCooler != nullptr);
+        return (ch.useClientCoolers && getCoolersControl != nullptr && setCoolersControl != nullptr) ||
+            (legacySetCooler != nullptr);
     }
 };
 
@@ -954,20 +1000,8 @@ struct AmdFanBackend {
         }
         AmdFanChannel& ch = channels[index];
         const int clamped = ClampPercent(percent);
-        if (ch.supportsOdN && odNGet != nullptr && odNSet != nullptr) {
-            OdNFanControl fc{};
-            if (odNGet(context, ch.adapterIndex, &fc) == kAdlOk) {
-                fc.mode = 2;  // Manual
-                fc.fanControlMode = 2;
-                fc.currentFanSpeedMode = kSpeedTypePercent;
-                fc.currentFanSpeed = clamped;
-                fc.targetFanSpeed = clamped;
-                if (odNSet(context, ch.adapterIndex, &fc) == kAdlOk) {
-                    ch.modified = true;
-                    return true;
-                }
-            }
-        }
+        // Prefer Overdrive5 for percentage duty control when supported (OverdriveN's
+        // target/min fan speed fields are RPM on most adapters).
         if (ch.supportsOd5 && od5Set != nullptr) {
             Od5FanSpeedValue val{};
             val.size = static_cast<int>(sizeof(val));
@@ -976,6 +1010,18 @@ struct AmdFanBackend {
             if (od5Set(context, ch.adapterIndex, 0, &val) == kAdlOk) {
                 ch.modified = true;
                 return true;
+            }
+        }
+        if (ch.supportsOdN && odNGet != nullptr && odNSet != nullptr) {
+            OdNFanControl fc{};
+            if (odNGet(context, ch.adapterIndex, &fc) == kAdlOk) {
+                fc.mode = 3;  // ADLODNControlType::ODNControlType_Manual
+                fc.currentFanSpeedMode = kSpeedTypePercent;
+                fc.targetFanSpeed = clamped;
+                if (odNSet(context, ch.adapterIndex, &fc) == kAdlOk) {
+                    ch.modified = true;
+                    return true;
+                }
             }
         }
         return false;
@@ -987,16 +1033,15 @@ struct AmdFanBackend {
         }
         AmdFanChannel& ch = channels[index];
         bool ok = false;
-        if (ch.supportsOdN && odNGet != nullptr && odNSet != nullptr) {
+        if (ch.supportsOd5 && od5Default != nullptr) {
+            ok = (od5Default(context, ch.adapterIndex, 0) == kAdlOk);
+        }
+        if (!ok && ch.supportsOdN && odNGet != nullptr && odNSet != nullptr) {
             OdNFanControl fc{};
             if (odNGet(context, ch.adapterIndex, &fc) == kAdlOk) {
-                fc.mode = 1;  // Auto
-                fc.fanControlMode = 1;
+                fc.mode = 2;  // ADLODNControlType::ODNControlType_Auto
                 ok = (odNSet(context, ch.adapterIndex, &fc) == kAdlOk);
             }
-        }
-        if (!ok && ch.supportsOd5 && od5Default != nullptr) {
-            ok = (od5Default(context, ch.adapterIndex, 0) == kAdlOk);
         }
         if (ok) {
             ch.modified = false;
