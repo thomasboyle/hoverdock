@@ -6323,9 +6323,9 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
                 const LONG subH = P(16.0F);
                 const LONG sliderAreaH = fan.controllable ? P(24.0F) : P(4.0F);
                 const LONG cardH = P(8.0F) + headerH + subH + sliderAreaH + P(6.0F);
-                const RECT card{padding + P(4.0F), cardTop, panelWidth - padding - P(4.0F), cardTop + cardH};
+                const RECT fanCard{padding + P(4.0F), cardTop, panelWidth - padding - P(4.0F), cardTop + cardH};
                 if (draw) {
-                    FillSquircleColorPremul(pixels, width, height, card, ContentSquircleRadius(card, scale),
+                    FillSquircleColorPremul(pixels, width, height, fanCard, ContentSquircleRadius(fanCard, scale),
                         fan.identifying ? 0.14F : 0.06F,
                         fan.identifying ? accentB : inkB,
                         fan.identifying ? accentG : inkG,
@@ -6412,7 +6412,7 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
                     }
                     push(TrayFlyoutHitKind::FanSlider, track, static_cast<int>(i));
                 }
-                y = card.bottom + P(6.0F);
+                y = fanCard.bottom + P(6.0F);
             }
             if (snap.fans.size() > kMaxVisibleFans) {
                 text({padding + menuInset, y, panelWidth - padding - menuInset, y + sectionH}, statusFont,
