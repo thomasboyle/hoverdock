@@ -520,22 +520,32 @@ struct HidppBatteryReading {
 
 // Single-cell Li-Po discharge curve (mV -> 0..100%) matching Linux hid-logitech-hidpp.
 [[nodiscard]] inline int LipoMvToPercent(int mv) noexcept {
-    struct Pt { int mv; int pct; };
-    static constexpr Pt kCurve[] = {
-        {3500, 0}, {3650, 5}, {3700, 10}, {3740, 20}, {3780, 35},
-        {3820, 50}, {3880, 65}, {3950, 80}, {4050, 92}, {4180, 100},
-    };
-    if (mv <= kCurve[0].mv) return 0;
-    constexpr size_t kN = sizeof(kCurve) / sizeof(kCurve[0]);
-    if (mv >= kCurve[kN - 1U].mv) return 100;
-    for (size_t i = 0; i + 1U < kN; ++i) {
-        if (mv <= kCurve[i + 1U].mv) {
-            const int dMv = kCurve[i + 1U].mv - kCurve[i].mv;
-            const int dPct = kCurve[i + 1U].pct - kCurve[i].pct;
-            return kCurve[i].pct + ((mv - kCurve[i].mv) * dPct + dMv / 2) / dMv;
+    static constexpr auto kLut = []() consteval {
+        struct Pt { int mv; int pct; };
+        constexpr Pt kCurve[] = {
+            {3500, 0}, {3650, 5}, {3700, 10}, {3740, 20}, {3780, 35},
+            {3820, 50}, {3880, 65}, {3950, 80}, {4050, 92}, {4180, 100},
+        };
+        constexpr size_t kN = sizeof(kCurve) / sizeof(kCurve[0]);
+        std::array<uint8_t, 681U> lut{};
+        for (size_t idx = 0; idx < lut.size(); ++idx) {
+            const int v = 3500 + static_cast<int>(idx);
+            int pct = 100;
+            for (size_t i = 0; i + 1U < kN; ++i) {
+                if (v <= kCurve[i + 1U].mv) {
+                    const int dMv = kCurve[i + 1U].mv - kCurve[i].mv;
+                    const int dPct = kCurve[i + 1U].pct - kCurve[i].pct;
+                    pct = kCurve[i].pct + ((v - kCurve[i].mv) * dPct + dMv / 2) / dMv;
+                    break;
+                }
+            }
+            lut[idx] = static_cast<uint8_t>(pct);
         }
-    }
-    return 100;
+        return lut;
+    }();
+    if (mv <= 3500) return 0;
+    if (mv >= 4180) return 100;
+    return static_cast<int>(kLut[static_cast<size_t>(mv - 3500)]);
 }
 
 // Feature 0x1001 (Battery Voltage, G-series Lightspeed), fn 0: payload [mvHi, mvLo, flags].

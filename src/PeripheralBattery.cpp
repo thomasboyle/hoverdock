@@ -399,6 +399,37 @@ struct HidppDeviceCacheEntry {
     ULONGLONG seenAt = 0;
 };
 
+struct HidppCandidateIf {
+    std::wstring groupKey;
+    std::wstring path;
+    std::wstring productName;
+    uint16_t pid = 0;
+    USHORT outLen = 0;
+    USHORT inLen = 0;
+};
+
+enum class HidppSlotState : uint8_t { Unknown = 0, Empty = 1, Active = 2 };
+
+struct HidppSlotMeta {
+    HidppSlotState state = HidppSlotState::Unknown;
+    uint16_t batteryFeatureId = 0;
+    uint8_t batteryFeatureIdx = 0;
+    PeripheralKind kind = PeripheralKind::Unknown;
+    std::wstring name;
+    ULONGLONG lastEmptyProbeAt = 0;
+};
+
+struct HidppPollState {
+    std::unordered_map<std::wstring, HidppDeviceCacheEntry> devices;
+    std::unordered_map<std::wstring, HidppSlotMeta> slots;
+    std::vector<HidppCandidateIf> candidates;
+    ULONGLONG interfacesDiscoveredAt = 0;
+    bool interfacesValid = false;
+};
+
+constexpr ULONGLONG kHidppInterfaceRescanMs = 30000ULL;
+constexpr ULONGLONG kHidppEmptySlotBackoffMs = 30000ULL;
+
 bool HidWriteOverlapped(HANDLE h, HANDLE ev, const uint8_t* data, DWORD len) noexcept {
     ResetEvent(ev);
     OVERLAPPED ov{};
@@ -479,42 +510,98 @@ uint8_t HidppFindFeature(HANDLE h, HANDLE ev, USHORT outLen, USHORT inLen,
     return resp[4];
 }
 
+bool ReadHidppBatteryByFeature(HANDLE h, HANDLE ev, USHORT outLen, USHORT inLen,
+    uint8_t devIdx, uint16_t featureId, uint8_t featIdx, HidppBatteryReading& reading,
+    const std::atomic<bool>& stopping) noexcept {
+    std::array<uint8_t, 64> resp{};
+    if (featureId == 0x1004U) {
+        return HidppRequest(h, ev, outLen, inLen, devIdx, featIdx, 0x01U, nullptr, 0U, resp, stopping) &&
+            ParseHidppUnifiedBattery(resp.data() + 4U, 3U, reading);
+    }
+    if (featureId == 0x1000U) {
+        return HidppRequest(h, ev, outLen, inLen, devIdx, featIdx, 0x00U, nullptr, 0U, resp, stopping) &&
+            ParseHidppBatteryStatus(resp.data() + 4U, 3U, reading);
+    }
+    if (featureId == 0x1001U) {
+        return HidppRequest(h, ev, outLen, inLen, devIdx, featIdx, 0x00U, nullptr, 0U, resp, stopping) &&
+            ParseHidppBatteryVoltage(resp.data() + 4U, 3U, reading);
+    }
+    return false;
+}
+
 void ProbeLogitechSlot(HANDLE h, HANDLE ev, USHORT outLen, USHORT inLen,
     uint16_t usbPid, uint8_t devIdx, const std::wstring& fallbackName,
-    std::unordered_map<std::wstring, HidppDeviceCacheEntry>& cache,
-    const std::atomic<bool>& stopping) {
-    // Fast-ping IRoot.getProtocolVersion (0x0000 fn 1) with a short 55 ms budget
-    // so empty or powered-off receiver slots fail immediately without 3x timeouts.
-    std::array<uint8_t, 64> resp{};
-    const uint8_t pingParams[3] = {0x00U, 0x00U, 0xAAU};
-    if (!HidppRequest(h, ev, outLen, inLen, devIdx, 0x00U, 0x01U, pingParams, 3U, resp, stopping, 55ULL)) {
+    HidppPollState& state, bool forceRefresh, const std::atomic<bool>& stopping) {
+    wchar_t keyBuf[48]{};
+    swprintf_s(keyBuf, L"logi:%04X:%02X", static_cast<unsigned>(usbPid), static_cast<unsigned>(devIdx));
+    const std::wstring slotKey(keyBuf);
+    HidppSlotMeta& meta = state.slots[slotKey];
+    const ULONGLONG now = GetTickCount64();
+
+    // Skip recently confirmed empty receiver slots for 30 s (avoids 6x55 ms = 330 ms
+    // of blocking USB timeouts on every 3-5 s steady poll).
+    if (!forceRefresh && meta.state == HidppSlotState::Empty &&
+        now - meta.lastEmptyProbeAt < kHidppEmptySlotBackoffMs) {
         return;
     }
 
     HidppBatteryReading reading{};
     bool gotBattery = false;
-    if (const uint8_t idx = HidppFindFeature(h, ev, outLen, inLen, devIdx, 0x1004U, stopping); idx != 0U) {
-        if (HidppRequest(h, ev, outLen, inLen, devIdx, idx, 0x01U, nullptr, 0U, resp, stopping)) {
-            gotBattery = ParseHidppUnifiedBattery(resp.data() + 4U, 3U, reading);
-        }
-    }
-    if (!gotBattery) {
-        if (const uint8_t idx = HidppFindFeature(h, ev, outLen, inLen, devIdx, 0x1000U, stopping); idx != 0U) {
-            if (HidppRequest(h, ev, outLen, inLen, devIdx, idx, 0x00U, nullptr, 0U, resp, stopping)) {
-                gotBattery = ParseHidppBatteryStatus(resp.data() + 4U, 3U, reading);
-            }
-        }
-    }
-    if (!gotBattery) {
-        if (const uint8_t idx = HidppFindFeature(h, ev, outLen, inLen, devIdx, 0x1001U, stopping); idx != 0U) {
-            if (HidppRequest(h, ev, outLen, inLen, devIdx, idx, 0x00U, nullptr, 0U, resp, stopping)) {
-                gotBattery = ParseHidppBatteryVoltage(resp.data() + 4U, 3U, reading);
-            }
-        }
-    }
-    if (!gotBattery || reading.percent < 0) return;
 
-    // Resolve friendly device name & type via 0x0005 (deviceTypeAndName).
+    // Fast path: known active slot with cached battery feature index + name + kind
+    // performs 1 USB HID round-trip instead of 7-14 discovery round-trips.
+    if (meta.state == HidppSlotState::Active && meta.batteryFeatureIdx != 0U) {
+        gotBattery = ReadHidppBatteryByFeature(h, ev, outLen, inLen, devIdx,
+            meta.batteryFeatureId, meta.batteryFeatureIdx, reading, stopping);
+        if (gotBattery && reading.percent >= 0) {
+            PeripheralBatteryDevice dev;
+            dev.id = slotKey;
+            dev.name = meta.name;
+            dev.vendorId = kLogitechVendorId;
+            dev.productId = usbPid;
+            dev.kind = meta.kind;
+            dev.source = BatterySource::WirelessHid;
+            dev.connected = true;
+            dev.batteryPercent = reading.percent;
+            dev.charging = reading.charging;
+            state.devices[slotKey] = {std::move(dev), now};
+            return;
+        }
+        // Cached slot missed (device asleep, swapped, or re-paired): fall through to full probe.
+        meta.state = HidppSlotState::Unknown;
+        meta.batteryFeatureId = 0;
+        meta.batteryFeatureIdx = 0;
+    }
+
+    // Fast-ping IRoot.getProtocolVersion (0x0000 fn 1) with a short 55 ms budget
+    // so empty or powered-off receiver slots fail immediately without 3x timeouts.
+    std::array<uint8_t, 64> resp{};
+    const uint8_t pingParams[3] = {0x00U, 0x00U, 0xAAU};
+    if (!HidppRequest(h, ev, outLen, inLen, devIdx, 0x00U, 0x01U, pingParams, 3U, resp, stopping, 55ULL)) {
+        meta.state = HidppSlotState::Empty;
+        meta.lastEmptyProbeAt = now;
+        return;
+    }
+
+    uint16_t foundFeatureId = 0;
+    uint8_t foundFeatureIdx = 0;
+    for (const uint16_t featId : {uint16_t{0x1004U}, uint16_t{0x1000U}, uint16_t{0x1001U}}) {
+        const uint8_t idx = HidppFindFeature(h, ev, outLen, inLen, devIdx, featId, stopping);
+        if (idx != 0U &&
+            ReadHidppBatteryByFeature(h, ev, outLen, inLen, devIdx, featId, idx, reading, stopping)) {
+            foundFeatureId = featId;
+            foundFeatureIdx = idx;
+            gotBattery = true;
+            break;
+        }
+    }
+    if (!gotBattery || reading.percent < 0) {
+        meta.state = HidppSlotState::Empty;
+        meta.lastEmptyProbeAt = now;
+        return;
+    }
+
+    // Resolve friendly device name & type once via 0x0005 (deviceTypeAndName).
     std::wstring name;
     PeripheralKind kind = PeripheralKind::Unknown;
     if (const uint8_t nameIdx = HidppFindFeature(h, ev, outLen, inLen, devIdx, 0x0005U, stopping); nameIdx != 0U) {
@@ -545,10 +632,14 @@ void ProbeLogitechSlot(HANDLE h, HANDLE ev, USHORT outLen, USHORT inLen,
         kind = ClassifyPeripheral(kLogitechVendorId, usbPid, 0U, name);
     }
 
-    wchar_t keyBuf[48]{};
-    swprintf_s(keyBuf, L"logi:%04X:%02X", static_cast<unsigned>(usbPid), static_cast<unsigned>(devIdx));
+    meta.state = HidppSlotState::Active;
+    meta.batteryFeatureId = foundFeatureId;
+    meta.batteryFeatureIdx = foundFeatureIdx;
+    meta.kind = kind;
+    meta.name = name;
+
     PeripheralBatteryDevice dev;
-    dev.id = keyBuf;
+    dev.id = slotKey;
     dev.name = std::move(name);
     dev.vendorId = kLogitechVendorId;
     dev.productId = usbPid;
@@ -557,34 +648,19 @@ void ProbeLogitechSlot(HANDLE h, HANDLE ev, USHORT outLen, USHORT inLen,
     dev.connected = true;
     dev.batteryPercent = reading.percent;
     dev.charging = reading.charging;
-    cache[dev.id] = {std::move(dev), GetTickCount64()};
+    state.devices[slotKey] = {std::move(dev), now};
 }
 
-void CollectLogitechHidppDevices(std::vector<PeripheralBatteryDevice>& outDevices,
-    std::unordered_map<std::wstring, HidppDeviceCacheEntry>& cache,
-    const std::atomic<bool>& stopping) {
+void DiscoverLogitechHidppInterfaces(HidppPollState& state, const std::atomic<bool>& stopping) {
+    state.candidates.clear();
     GUID hidGuid{};
     HidD_GetHidGuid(&hidGuid);
     HDEVINFO devInfo = SetupDiGetClassDevsW(&hidGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
-    if (devInfo == INVALID_HANDLE_VALUE) return;
-
-    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (ev == nullptr) {
-        SetupDiDestroyDeviceInfoList(devInfo);
+    if (devInfo == INVALID_HANDLE_VALUE) {
+        state.interfacesDiscoveredAt = GetTickCount64();
+        state.interfacesValid = true;
         return;
     }
-
-    // Track one HID++ interface per physical Logitech USB device instance,
-    // preferring the 20-byte Long (0x11) collection over 7-byte Short (0x10)
-    // and strictly ignoring 32/64-byte DJ/Very-Long (0x12) collections.
-    struct CandidateIf {
-        std::wstring groupKey;
-        std::wstring path;
-        uint16_t pid = 0;
-        USHORT outLen = 0;
-        USHORT inLen = 0;
-    };
-    std::vector<CandidateIf> candidates;
 
     auto stripColSuffix = [](std::wstring_view path) -> std::wstring {
         std::wstring key(path);
@@ -597,15 +673,15 @@ void CollectLogitechHidppDevices(std::vector<PeripheralBatteryDevice>& outDevice
         return key;
     };
 
+    alignas(SP_DEVICE_INTERFACE_DETAIL_DATA_W) uint8_t detailBuf[2048]{};
     SP_DEVICE_INTERFACE_DATA ifData{};
     ifData.cbSize = sizeof(ifData);
     for (DWORD idx = 0; SetupDiEnumDeviceInterfaces(devInfo, nullptr, &hidGuid, idx, &ifData) != FALSE; ++idx) {
         if (stopping.load(std::memory_order_acquire)) break;
         DWORD reqBytes = 0;
         SetupDiGetDeviceInterfaceDetailW(devInfo, &ifData, nullptr, 0, &reqBytes, nullptr);
-        if (reqBytes < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W) || reqBytes > 2048U) continue;
-        std::vector<uint8_t> detailBuf(reqBytes, 0);
-        auto* detail = reinterpret_cast<PSP_DEVICE_INTERFACE_DETAIL_DATA_W>(detailBuf.data());
+        if (reqBytes < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W) || reqBytes > sizeof(detailBuf)) continue;
+        auto* detail = reinterpret_cast<PSP_DEVICE_INTERFACE_DETAIL_DATA_W>(detailBuf);
         detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
         if (SetupDiGetDeviceInterfaceDetailW(devInfo, &ifData, detail, reqBytes, nullptr, nullptr) == FALSE) continue;
 
@@ -625,58 +701,84 @@ void CollectLogitechHidppDevices(std::vector<PeripheralBatteryDevice>& outDevice
             HidD_GetPreparsedData(h, &ppd) != FALSE &&
             HidP_GetCaps(ppd, &caps) == HIDP_STATUS_SUCCESS;
         if (ppd != nullptr) HidD_FreePreparsedData(ppd);
-        CloseHandle(h);
         const bool validPage = (caps.UsagePage == 0xFF00U || caps.UsagePage == 0xFF43U);
         const bool isLong = (caps.OutputReportByteLength == 20U && caps.InputReportByteLength == 20U);
         const bool isShort = (caps.OutputReportByteLength == 7U && caps.InputReportByteLength == 7U);
+        std::wstring prodName;
+        if (ok && validPage && (isLong || isShort)) {
+            wchar_t prodBuf[128]{};
+            if (HidD_GetProductString(h, prodBuf, static_cast<ULONG>(sizeof(prodBuf))) != FALSE) {
+                prodBuf[127] = L'\0';
+                prodName = prodBuf;
+            }
+        }
+        CloseHandle(h);
         if (!ok || !validPage || (!isLong && !isShort)) {
             continue;
         }
         std::wstring groupKey = stripColSuffix(pathView);
         bool replaced = false;
-        for (CandidateIf& existing : candidates) {
+        for (HidppCandidateIf& existing : state.candidates) {
             if (EqualsAsciiI(existing.groupKey, groupKey)) {
                 if (isLong && existing.outLen != 20U) {
-                    existing = {std::move(groupKey), std::wstring(pathView), attrs.ProductID,
-                        caps.OutputReportByteLength, caps.InputReportByteLength};
+                    existing = {std::move(groupKey), std::wstring(pathView), std::move(prodName),
+                        attrs.ProductID, caps.OutputReportByteLength, caps.InputReportByteLength};
                 }
                 replaced = true;
                 break;
             }
         }
         if (!replaced) {
-            candidates.push_back({std::move(groupKey), std::wstring(pathView), attrs.ProductID,
-                caps.OutputReportByteLength, caps.InputReportByteLength});
+            state.candidates.push_back({std::move(groupKey), std::wstring(pathView), std::move(prodName),
+                attrs.ProductID, caps.OutputReportByteLength, caps.InputReportByteLength});
         }
     }
     SetupDiDestroyDeviceInfoList(devInfo);
+    state.interfacesDiscoveredAt = GetTickCount64();
+    state.interfacesValid = true;
+}
 
-    for (const CandidateIf& cand : candidates) {
-        if (stopping.load(std::memory_order_acquire)) break;
-        HANDLE h = CreateFileW(cand.path.c_str(), GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
-        if (h == INVALID_HANDLE_VALUE) continue;
-        wchar_t prodBuf[128]{};
-        std::wstring prodName;
-        if (HidD_GetProductString(h, prodBuf, static_cast<ULONG>(sizeof(prodBuf))) != FALSE) {
-            prodBuf[127] = L'\0';
-            prodName = prodBuf;
-        }
-        // Probe direct device index (0xFF) and paired wireless receiver slots (1..6).
-        for (const uint8_t devIdx : {uint8_t{0xFFU}, uint8_t{1U}, uint8_t{2U}, uint8_t{3U},
-                                     uint8_t{4U}, uint8_t{5U}, uint8_t{6U}}) {
-            if (stopping.load(std::memory_order_acquire)) break;
-            ProbeLogitechSlot(h, ev, cand.outLen, cand.inLen, cand.pid, devIdx, prodName, cache, stopping);
-        }
-        CloseHandle(h);
+void CollectLogitechHidppDevices(std::vector<PeripheralBatteryDevice>& outDevices,
+    HidppPollState& state, bool forceRefresh, const std::atomic<bool>& stopping) {
+    const ULONGLONG now = GetTickCount64();
+    if (forceRefresh || !state.interfacesValid ||
+        now - state.interfacesDiscoveredAt >= kHidppInterfaceRescanMs) {
+        DiscoverLogitechHidppInterfaces(state, stopping);
     }
-    CloseHandle(ev);
+
+    if (!state.candidates.empty()) {
+        HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (ev != nullptr) {
+            bool anyOpenFailed = false;
+            for (const HidppCandidateIf& cand : state.candidates) {
+                if (stopping.load(std::memory_order_acquire)) break;
+                HANDLE h = CreateFileW(cand.path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+                if (h == INVALID_HANDLE_VALUE) {
+                    anyOpenFailed = true;
+                    continue;
+                }
+                // Probe direct device index (0xFF) and paired wireless receiver slots (1..6).
+                for (const uint8_t devIdx : {uint8_t{0xFFU}, uint8_t{1U}, uint8_t{2U}, uint8_t{3U},
+                                             uint8_t{4U}, uint8_t{5U}, uint8_t{6U}}) {
+                    if (stopping.load(std::memory_order_acquire)) break;
+                    ProbeLogitechSlot(h, ev, cand.outLen, cand.inLen, cand.pid, devIdx,
+                        cand.productName, state, forceRefresh, stopping);
+                }
+                CloseHandle(h);
+            }
+            CloseHandle(ev);
+            if (anyOpenFailed) {
+                state.interfacesValid = false;
+            }
+        }
+    }
 
     // Emit fresh cached Logitech devices (keeps sleeping mice visible for 30 s).
-    const ULONGLONG now = GetTickCount64();
-    for (auto it = cache.begin(); it != cache.end();) {
-        if (now - it->second.seenAt > kHidppCacheExpiryMs) {
-            it = cache.erase(it);
+    const ULONGLONG emitNow = GetTickCount64();
+    for (auto it = state.devices.begin(); it != state.devices.end();) {
+        if (emitNow - it->second.seenAt > kHidppCacheExpiryMs) {
+            it = state.devices.erase(it);
         } else {
             outDevices.push_back(it->second.device);
             ++it;
@@ -903,7 +1005,7 @@ void WorkerLoop() {
     BatteryEngine& eng = Engine();
     std::vector<PeripheralBatteryDevice> cachedAux;
     std::unordered_map<uint64_t, ULONGLONG> negativeBasCache;
-    std::unordered_map<std::wstring, HidppDeviceCacheEntry> hidppCache;
+    HidppPollState hidppState;
 
     for (;;) {
         bool homeVisible = false, pageOpen = false, force = false, bleWake = false, firstRun = false;
@@ -951,7 +1053,7 @@ void WorkerLoop() {
         if (!bleWake || force || firstRun) {
             if (force) negativeBasCache.clear();
             cachedAux.clear();
-            CollectLogitechHidppDevices(cachedAux, hidppCache, eng.stopping);
+            CollectLogitechHidppDevices(cachedAux, hidppState, force || firstRun, eng.stopping);
             CollectBleGattFallback(collected, cachedAux, negativeBasCache, eng.stopping);
             CollectXInputWireless(cachedAux);
         }

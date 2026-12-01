@@ -74,18 +74,37 @@ struct CriticalSpring {
         velocity = 0.0F;
     }
 
+    // Shared exp(-omega * dt) kernel so all springs with the same responseSec
+    // (e.g. 28 sibling icons + pill inset) compute std::exp once per frame.
+    struct StepKernel {
+        float omega = 0.0F;
+        float dt = 0.0F;
+        float env = 1.0F;
+
+        [[nodiscard]] static StepKernel Make(float responseSec, float dtSec) noexcept {
+            constexpr float kTwoPi = 6.283185307179586F;
+            const float w = kTwoPi / std::max(responseSec, 0.01F);
+            return {w, dtSec, std::exp(-w * dtSec)};
+        }
+    };
+
+    void StepWith(float target, const StepKernel& k) noexcept {
+        const float x0 = value - target;
+        const float v0 = velocity;
+        const float b = v0 + k.omega * x0;
+        value = target + k.env * (x0 + b * k.dt);
+        velocity = k.env * (v0 - k.omega * b * k.dt);
+    }
+
     void Step(float target, float responseSec, float dt) noexcept {
         if (dt <= 0.0F) {
             return;
         }
-        constexpr float kTwoPi = 6.283185307179586F;
-        const float omega = kTwoPi / std::max(responseSec, 0.01F);
-        const float x0 = value - target;
-        const float v0 = velocity;
-        const float b = v0 + omega * x0;
-        const float env = std::exp(-omega * dt);
-        value = target + env * (x0 + b * dt);
-        velocity = env * (v0 - omega * b * dt);
+        StepWith(target, StepKernel::Make(responseSec, dt));
+    }
+
+    [[nodiscard]] bool AtRest(float target) const noexcept {
+        return value == target && velocity == 0.0F;
     }
 
     [[nodiscard]] bool Settled(float target, float posEps, float velEps) const noexcept {
@@ -118,7 +137,16 @@ public:
 
     void Reset() noexcept {
         m_phase = Phase::Idle;
-        m_layout = {};
+        m_layout.totalIcons = 0;
+        m_layout.firstReorderSlot = 2;
+        m_layout.reorderEnd = 2;
+        m_layout.iconSize = 56.0F;
+        m_layout.pitch = 74.0F;
+        m_layout.dockWindowX = 0.0F;
+        m_layout.dockWindowY = 0.0F;
+        m_layout.pillScreenBounds = {};
+        m_layout.slotLefts.clear();
+        m_layout.originTopClient = 0.0F;
         m_draggedSlot = -1;
         m_targetSlot = -1;
         m_settleDestSlot = -1;
@@ -139,6 +167,9 @@ public:
         m_pillInset.Reset(0.0F);
         m_ghostOpacity.Reset(1.0F);
         m_siblings.clear();
+        m_siblingsDirty = false;
+        m_dirtyBegin = 0;
+        m_dirtyEnd = 0;
         m_dotFadeSlot = -1;
         m_dotFadeElapsed = 0.0F;
         m_dotFadeAlpha = 1.0F;
@@ -154,9 +185,16 @@ public:
             return false;
         }
 
-        m_layout = layout;
+        m_layout.totalIcons = layout.totalIcons;
+        m_layout.firstReorderSlot = layout.firstReorderSlot;
+        m_layout.reorderEnd = layout.reorderEnd;
         m_layout.iconSize = std::max(1.0F, layout.iconSize);
         m_layout.pitch = std::max(1.0F, layout.pitch);
+        m_layout.dockWindowX = layout.dockWindowX;
+        m_layout.dockWindowY = layout.dockWindowY;
+        m_layout.pillScreenBounds = layout.pillScreenBounds;
+        m_layout.slotLefts.assign(layout.slotLefts.begin(), layout.slotLefts.end());
+        m_layout.originTopClient = layout.originTopClient;
         m_draggedSlot = draggedSlot;
         m_targetSlot = draggedSlot;
         m_inDock = true;
@@ -175,6 +213,9 @@ public:
         m_ghostPosY = originScreenY;
         m_pillInset.Reset(0.0F);
         m_ghostOpacity.Reset(1.0F);
+        m_siblingsDirty = false;
+        m_dirtyBegin = 0;
+        m_dirtyEnd = 0;
         m_phase = Phase::Dragging;
 
         UpdatePointer(cursorScreenX, cursorScreenY);
@@ -196,6 +237,7 @@ public:
         const float iconCenterScreenX = m_rawCursorX + 0.5F * m_layout.iconSize;
         const float iconCenterScreenY = m_rawCursorY + 0.5F * m_layout.iconSize;
         const bool wasInDock = m_inDock;
+        const int prevTarget = m_targetSlot;
         m_inDock = EvaluateInDock(iconCenterScreenX, iconCenterScreenY, wasInDock);
 
         if (m_inDock) {
@@ -205,6 +247,14 @@ public:
             } else {
                 m_targetSlot = AdvanceReorderSlotWithHysteresis(centerClientX, m_targetSlot);
             }
+        }
+        if (m_inDock != wasInDock) {
+            MarkDirtyRange(0, m_layout.totalIcons);
+        } else if (m_targetSlot != prevTarget) {
+            const int lo = std::min(std::min(m_draggedSlot, prevTarget), m_targetSlot);
+            const int hi = std::max(std::max(m_draggedSlot, prevTarget), m_targetSlot) + 1;
+            MarkDirtyRange(std::max(lo, m_layout.firstReorderSlot),
+                std::min(hi, m_layout.reorderEnd));
         }
 
         return HasUnsettledSprings();
@@ -227,6 +277,7 @@ public:
             m_inDock = true;
             m_targetSlot = m_draggedSlot;
             m_settleDestSlot = m_draggedSlot;
+            MarkDirtyRange(0, m_layout.totalIcons);
         }
 
         m_destScreenX = m_layout.dockWindowX +
@@ -250,6 +301,7 @@ public:
         m_inDock = true;
         m_targetSlot = m_draggedSlot;
         m_settleDestSlot = m_draggedSlot;
+        MarkDirtyRange(0, m_layout.totalIcons);
         m_destScreenX = m_layout.dockWindowX +
             m_layout.slotLefts[static_cast<size_t>(m_settleDestSlot)];
         m_destScreenY = m_layout.dockWindowY + m_layout.originTopClient;
@@ -308,6 +360,9 @@ public:
             }
         }
         m_pillInset.Reset(TargetPillInset());
+        m_siblingsDirty = false;
+        m_dirtyBegin = 0;
+        m_dirtyEnd = 0;
         return true;
     }
 
@@ -339,38 +394,56 @@ public:
         bool anyMoving = false;
 
         if (!settling) {
-            if (!m_catchUpX.Settled(0.0F, 0.15F, 4.0F)) {
-                m_catchUpX.Step(0.0F, kCatchUpResponseSec, dt);
-                if (m_catchUpX.Settled(0.0F, 0.15F, 4.0F)) {
-                    m_catchUpX.Reset(0.0F);
-                } else {
-                    anyMoving = true;
+            const bool needX = !m_catchUpX.AtRest(0.0F) && !m_catchUpX.Settled(0.0F, 0.15F, 4.0F);
+            const bool needY = !m_catchUpY.AtRest(0.0F) && !m_catchUpY.Settled(0.0F, 0.15F, 4.0F);
+            if ((needX || needY) && dt > 0.0F) {
+                const auto catchKernel = CachedKernel(kCatchUpResponseSec, dt, m_cachedCatchUp);
+                if (needX) {
+                    m_catchUpX.StepWith(0.0F, catchKernel);
+                    if (m_catchUpX.Settled(0.0F, 0.15F, 4.0F)) {
+                        m_catchUpX.Reset(0.0F);
+                    } else {
+                        anyMoving = true;
+                    }
                 }
-            }
-            if (!m_catchUpY.Settled(0.0F, 0.15F, 4.0F)) {
-                m_catchUpY.Step(0.0F, kCatchUpResponseSec, dt);
-                if (m_catchUpY.Settled(0.0F, 0.15F, 4.0F)) {
-                    m_catchUpY.Reset(0.0F);
-                } else {
-                    anyMoving = true;
+                if (needY) {
+                    m_catchUpY.StepWith(0.0F, catchKernel);
+                    if (m_catchUpY.Settled(0.0F, 0.15F, 4.0F)) {
+                        m_catchUpY.Reset(0.0F);
+                    } else {
+                        anyMoving = true;
+                    }
                 }
+            } else if (needX || needY) {
+                anyMoving = true;
             }
             m_ghostPosX = m_rawCursorX + m_catchUpX.value;
             m_ghostPosY = m_rawCursorY + m_catchUpY.value;
         } else {
-            const float flightResponse = (m_phase == Phase::SettlingCancel && m_releasedOutsideDock)
-                ? kCancelSnapResponseSec
-                : kDropSettleResponseSec;
-            m_ghostFlightX.Step(m_destScreenX, flightResponse, dt);
-            m_ghostFlightY.Step(m_destScreenY, flightResponse, dt);
-            if (m_ghostFlightX.Settled(m_destScreenX, 0.35F, 6.0F)) {
-                m_ghostFlightX.Reset(m_destScreenX);
-            } else {
-                anyMoving = true;
-            }
-            if (m_ghostFlightY.Settled(m_destScreenY, 0.35F, 6.0F)) {
-                m_ghostFlightY.Reset(m_destScreenY);
-            } else {
+            const bool needX = !m_ghostFlightX.AtRest(m_destScreenX);
+            const bool needY = !m_ghostFlightY.AtRest(m_destScreenY);
+            if ((needX || needY) && dt > 0.0F) {
+                const bool cancelOutside = (m_phase == Phase::SettlingCancel && m_releasedOutsideDock);
+                const auto flightKernel = cancelOutside
+                    ? CachedKernel(kCancelSnapResponseSec, dt, m_cachedCancelSnap)
+                    : CachedKernel(kDropSettleResponseSec, dt, m_cachedDropSettle);
+                if (needX) {
+                    m_ghostFlightX.StepWith(m_destScreenX, flightKernel);
+                    if (m_ghostFlightX.Settled(m_destScreenX, 0.35F, 6.0F)) {
+                        m_ghostFlightX.Reset(m_destScreenX);
+                    } else {
+                        anyMoving = true;
+                    }
+                }
+                if (needY) {
+                    m_ghostFlightY.StepWith(m_destScreenY, flightKernel);
+                    if (m_ghostFlightY.Settled(m_destScreenY, 0.35F, 6.0F)) {
+                        m_ghostFlightY.Reset(m_destScreenY);
+                    } else {
+                        anyMoving = true;
+                    }
+                }
+            } else if (needX || needY) {
                 anyMoving = true;
             }
             m_ghostPosX = m_ghostFlightX.value;
@@ -378,33 +451,84 @@ public:
         }
 
         const float opacityTarget = TargetGhostOpacity();
-        m_ghostOpacity.Step(opacityTarget, kOpacityResponseSec, dt);
-        if (m_ghostOpacity.Settled(opacityTarget, 0.004F, 0.02F)) {
-            m_ghostOpacity.Reset(opacityTarget);
-        } else {
-            anyMoving = true;
-        }
-
-        const float pillTarget = TargetPillInset();
-        m_pillInset.Step(pillTarget, kSiblingResponseSec, dt);
-        if (m_pillInset.Settled(pillTarget, 0.30F, 6.0F)) {
-            m_pillInset.Reset(pillTarget);
-        } else {
-            anyMoving = true;
-        }
-
-        for (int i = 0; i < m_layout.totalIcons; ++i) {
-            if (i == m_draggedSlot) {
-                continue;
+        if (!m_ghostOpacity.AtRest(opacityTarget)) {
+            if (dt > 0.0F) {
+                m_ghostOpacity.StepWith(opacityTarget,
+                    CachedKernel(kOpacityResponseSec, dt, m_cachedOpacity));
             }
-            const float target = TargetOffsetForIcon(i);
-            CriticalSpring& spring = m_siblings[static_cast<size_t>(i)];
-            spring.Step(target, kSiblingResponseSec, dt);
-            if (spring.Settled(target, 0.30F, 6.0F)) {
-                spring.Reset(target);
+            if (m_ghostOpacity.Settled(opacityTarget, 0.004F, 0.02F)) {
+                m_ghostOpacity.Reset(opacityTarget);
             } else {
                 anyMoving = true;
             }
+        }
+
+        const float pillTarget = TargetPillInset();
+        if (!m_pillInset.AtRest(pillTarget)) {
+            if (dt > 0.0F) {
+                m_pillInset.StepWith(pillTarget,
+                    CachedKernel(kSiblingResponseSec, dt, m_cachedSibling));
+            }
+            if (m_pillInset.Settled(pillTarget, 0.30F, 6.0F)) {
+                m_pillInset.Reset(pillTarget);
+            } else {
+                anyMoving = true;
+            }
+        }
+
+        if (m_siblingsDirty) {
+            const int totalIcons = m_layout.totalIcons;
+            const int dragged = m_draggedSlot;
+            const float pitch = m_layout.pitch;
+            const bool inDock = m_inDock;
+            int shiftStart = 0;
+            int shiftEnd = 0;
+            float shiftAmount = 0.0F;
+            if (inDock) {
+                if (dragged < m_targetSlot) {
+                    shiftStart = std::max(dragged + 1, m_layout.firstReorderSlot);
+                    shiftEnd = std::min(m_targetSlot + 1, m_layout.reorderEnd);
+                    shiftAmount = -pitch;
+                } else if (m_targetSlot < dragged) {
+                    shiftStart = std::max(m_targetSlot, m_layout.firstReorderSlot);
+                    shiftEnd = std::min(dragged, m_layout.reorderEnd);
+                    shiftAmount = pitch;
+                }
+            }
+            const float halfPitch = 0.5F * pitch;
+            CriticalSpring* springs = m_siblings.data();
+            int nextBegin = totalIcons;
+            int nextEnd = 0;
+            const auto siblingKernel = dt > 0.0F
+                ? CachedKernel(kSiblingResponseSec, dt, m_cachedSibling)
+                : CriticalSpring::StepKernel{};
+            const int loopBegin = std::max(0, m_dirtyBegin);
+            const int loopEnd = std::min(totalIcons, m_dirtyEnd);
+            for (int i = loopBegin; i < loopEnd; ++i) {
+                if (i == dragged) {
+                    continue;
+                }
+                const float target = inDock
+                    ? ((i >= shiftStart && i < shiftEnd) ? shiftAmount : 0.0F)
+                    : (i < dragged ? halfPitch : -halfPitch);
+                CriticalSpring& spring = springs[i];
+                if (spring.AtRest(target)) {
+                    continue;
+                }
+                if (dt > 0.0F) {
+                    spring.StepWith(target, siblingKernel);
+                }
+                if (spring.Settled(target, 0.30F, 6.0F)) {
+                    spring.Reset(target);
+                } else {
+                    if (i < nextBegin) nextBegin = i;
+                    nextEnd = i + 1;
+                }
+            }
+            m_dirtyBegin = nextBegin;
+            m_dirtyEnd = nextEnd;
+            m_siblingsDirty = nextBegin < nextEnd;
+            anyMoving = anyMoving || m_siblingsDirty;
         }
 
         if (settling && !anyMoving) {
@@ -531,18 +655,31 @@ public:
         if (!m_pillInset.Settled(TargetPillInset(), 0.30F, 6.0F)) {
             return true;
         }
-        for (int i = 0; i < m_layout.totalIcons; ++i) {
-            if (i == m_draggedSlot) {
-                continue;
-            }
-            if (!m_siblings[static_cast<size_t>(i)].Settled(TargetOffsetForIcon(i), 0.30F, 6.0F)) {
-                return true;
-            }
-        }
-        return false;
+        return m_siblingsDirty;
     }
 
 private:
+    static CriticalSpring::StepKernel CachedKernel(float responseSec, float dt,
+        CriticalSpring::StepKernel& slot) noexcept {
+        if (slot.dt != dt || slot.omega == 0.0F) {
+            slot = CriticalSpring::StepKernel::Make(responseSec, dt);
+        }
+        return slot;
+    }
+
+    void MarkDirtyRange(int begin, int end) noexcept {
+        if (begin >= end) {
+            return;
+        }
+        if (!m_siblingsDirty) {
+            m_dirtyBegin = begin;
+            m_dirtyEnd = end;
+            m_siblingsDirty = true;
+        } else {
+            m_dirtyBegin = std::min(m_dirtyBegin, begin);
+            m_dirtyEnd = std::max(m_dirtyEnd, end);
+        }
+    }
     [[nodiscard]] float ClampDragY(float rawTopScreen) const noexcept {
         const float originScreenY = m_layout.dockWindowY + m_layout.originTopClient;
         const float maxTop = originScreenY + kMaxDownwardYieldRatio * m_layout.iconSize;
@@ -629,6 +766,14 @@ private:
     CriticalSpring m_pillInset{};
     CriticalSpring m_ghostOpacity{1.0F, 0.0F};
     std::vector<CriticalSpring> m_siblings;
+    bool m_siblingsDirty = false;
+    int m_dirtyBegin = 0;
+    int m_dirtyEnd = 0;
+    CriticalSpring::StepKernel m_cachedSibling{};
+    CriticalSpring::StepKernel m_cachedCatchUp{};
+    CriticalSpring::StepKernel m_cachedOpacity{};
+    CriticalSpring::StepKernel m_cachedDropSettle{};
+    CriticalSpring::StepKernel m_cachedCancelSnap{};
     int m_dotFadeSlot = -1;
     float m_dotFadeElapsed = 0.0F;
     float m_dotFadeAlpha = 1.0F;
