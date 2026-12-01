@@ -41,6 +41,7 @@ add_executable(Dock WIN32
     src/SystemTray.cpp
     src/SystemTemps.cpp
     src/FanControl.cpp
+    src/PeripheralBattery.cpp
     src/Weather.cpp
     src/TypeSafeClient.cpp
     src/Updater.cpp
@@ -246,6 +247,7 @@ if(DOCK_BUILD_TESTS)
     add_dock_test(ActiveDockPolicyTests tests/ActiveDockPolicyTests.cpp)
     add_dock_test(TrayIconPolicyTests tests/TrayIconPolicyTests.cpp)
     add_dock_test(FanControlPolicyTests tests/FanControlPolicyTests.cpp)
+    add_dock_test(PeripheralBatteryTests tests/PeripheralBatteryTests.cpp)
     add_dock_test(DockConfigTests tests/DockConfigTests.cpp src/DockConfig.cpp src/GroqProtocol.cpp)
     target_link_libraries(DockConfigTests PRIVATE ole32 shell32 advapi32 crypt32)
     # AI answer pipeline benchmark (streaming parse/convert, request JSON); not a CTest.
@@ -260,6 +262,7 @@ if(DOCK_BUILD_TESTS)
     add_test(NAME ActiveDockPolicyTests COMMAND ActiveDockPolicyTests)
     add_test(NAME TrayIconPolicyTests COMMAND TrayIconPolicyTests)
     add_test(NAME FanControlPolicyTests COMMAND FanControlPolicyTests)
+    add_test(NAME PeripheralBatteryTests COMMAND PeripheralBatteryTests)
     add_test(NAME DockConfigTests COMMAND DockConfigTests)
 endif()
 

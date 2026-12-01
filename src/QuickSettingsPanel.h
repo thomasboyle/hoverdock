@@ -1,6 +1,7 @@
 #pragma once
 
 #include "FanControl.h"
+#include "PeripheralBattery.h"
 #include "QsLayoutPolicy.h"
 
 #include <Windows.h>
@@ -27,6 +28,7 @@ enum class QuickSettingsPage : uint8_t {
     Boost,
     RefreshRate,
     Fans,
+    Battery,
 };
 
 [[nodiscard]] QsModuleOrder DefaultQsModuleOrder();
@@ -139,6 +141,8 @@ struct QuickSettingsCache {
     std::vector<QsGpuTemp> gpus;
     // Fan Control snapshot (populated only when the Fans tile is added/opened).
     FanControlSnapshot fans;
+    // Wireless peripheral & AirPods battery snapshot.
+    peripheral_battery::PeripheralBatterySnapshot batteries;
     // Set when WASAPI capture cannot be opened (permission, missing device).
     std::wstring inputNote;
     // Now Playing, copied from the GSMTC media worker's snapshot (no IPC on
@@ -203,6 +207,8 @@ void RequestQuickSettingsTemps(HWND notifyHwnd, UINT notifyMsg) noexcept;
 bool ApplyQuickSettingsTemps(QuickSettingsCache& cache);
 // Copy the latest fan-control snapshot into cache. True when a value changed.
 bool ApplyQuickSettingsFans(QuickSettingsCache& cache);
+// Copy the latest wireless peripheral battery snapshot into cache. True on change.
+bool ApplyQuickSettingsBatteries(QuickSettingsCache& cache);
 // Fill wifi/adapters/endpoints/power/HDR/night/capture on a worker. Posts
 // notifyMsg when ready; never blocks the UI thread. First paint should use
 // whatever is already in cache (possibly stale).

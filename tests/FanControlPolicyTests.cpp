@@ -158,22 +158,24 @@ void TestFanRulesIniRoundTrip() {
 }
 
 void TestQsLayoutOptionalFansAndEditControls() {
-    // Default order keeps original 11 modules in 7 rows; Fans is opt-in.
+    // Default order keeps 12 modules (11 core + Battery) in 8 rows; Fans is opt-in.
     QsModuleOrder order = qs_layout::DefaultOrder();
-    EXPECT(order.size() == 11U);
+    EXPECT(order.size() == 12U);
+    EXPECT(qs_layout::ContainsModule(order, QsModule::Battery));
     EXPECT(!qs_layout::ContainsModule(order, QsModule::Fans));
 
     QsGridCell cells[kQsModuleCount]{};
     int rows = 0;
     EXPECT(qs_layout::Pack(order, cells, rows));
-    EXPECT(rows == 7);
+    EXPECT(rows == 8);
+    EXPECT(cells[static_cast<size_t>(QsModule::Battery)].Placed());
     EXPECT(!cells[static_cast<size_t>(QsModule::Fans)].Placed());
 
     // Edit Controls exposes Fans as the available control to add.
     const QsModuleOrder avail = qs_layout::AvailableModules(order);
     EXPECT(avail.size() == 1U && avail[0] == static_cast<uint8_t>(QsModule::Fans));
 
-    // Adding Fans packs cleanly into 8 rows and round-trips through dock.ini.
+    // Adding Fans packs cleanly alongside Battery on row 7 (still 8 rows) and round-trips through dock.ini.
     EXPECT(qs_layout::AddModule(order, QsModule::Fans));
     EXPECT(!qs_layout::AddModule(order, QsModule::Fans));  // duplicate rejected
     EXPECT(qs_layout::Pack(order, cells, rows));

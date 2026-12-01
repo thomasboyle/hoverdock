@@ -29,11 +29,13 @@ enum class QsModule : uint8_t {
     Gpu,
     // Machine Fan Control (2x1; opt-in via "Edit Controls").
     Fans,
+    // Wireless Peripheral & AirPods Battery (2x1; enabled by default).
+    Battery,
 };
 
-inline constexpr size_t kQsModuleCount = 12;
+inline constexpr size_t kQsModuleCount = 13;
 inline constexpr int kQsGridCols = 4;
-inline constexpr int kQsDefaultGridRows = 7;
+inline constexpr int kQsDefaultGridRows = 8;
 
 // Inline fixed-capacity active module list (13 bytes, zero heap allocations).
 struct QsModuleOrder {
@@ -96,18 +98,19 @@ struct QsGridCell {
 namespace qs_layout {
 
 inline constexpr std::array<int, kQsModuleCount> kModuleW = {
-    2, 2, 2, 2, 2, 2, 4, 4, 2, 2, 2, 2};
+    2, 2, 2, 2, 2, 2, 4, 4, 2, 2, 2, 2, 2};
 inline constexpr std::array<int, kQsModuleCount> kModuleH = {
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1};
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1};
 inline constexpr std::array<const wchar_t*, kQsModuleCount> kModuleNames = {
     L"wifi", L"bluetooth", L"boost", L"power", L"tray", L"mic",
-    L"sound", L"display", L"temps", L"media", L"gpu", L"fans"};
+    L"sound", L"display", L"temps", L"media", L"gpu", L"fans", L"battery"};
 inline constexpr std::array<const wchar_t*, kQsModuleCount> kModuleLabels = {
     L"Wi-Fi", L"Bluetooth", L"Boost", L"Power", L"Tray", L"Mic",
-    L"Sound", L"Display", L"CPU", L"Now Playing", L"GPU", L"Fans"};
-// Default visibility on a fresh layout: Fans is opt-in via Edit Controls.
+    L"Sound", L"Display", L"CPU", L"Now Playing", L"GPU", L"Fans", L"Battery"};
+// Default visibility on a fresh layout: Fans is opt-in via Edit Controls;
+// Battery is enabled by default.
 inline constexpr std::array<bool, kQsModuleCount> kModuleDefaultVisible = {
-    true, true, true, true, true, true, true, true, true, true, true, false};
+    true, true, true, true, true, true, true, true, true, true, true, false, true};
 
 [[nodiscard]] inline QsModuleOrder DefaultOrder() {
     QsModuleOrder order;
@@ -308,6 +311,7 @@ inline bool Pack(const QsModuleOrder& order, QsGridCell (&cells)[kQsModuleCount]
         return -1;
     case 7:
         if (first == L'd' && AsciiEqualsI(token, L"display")) return static_cast<int>(QsModule::Display);
+        if (first == L'b' && AsciiEqualsI(token, L"battery")) return static_cast<int>(QsModule::Battery);
         return -1;
     case 9:
         if (first == L'b' && AsciiEqualsI(token, L"bluetooth")) return static_cast<int>(QsModule::Bluetooth);

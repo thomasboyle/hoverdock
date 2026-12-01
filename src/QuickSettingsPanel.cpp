@@ -1,6 +1,7 @@
 #include "DockApp.h"
 
 #include "AudioPolicy.h"
+#include "BatteryGlyph.h"
 #include "QuickSettingsPanel.h"
 #include "FanGlyph.h"
 #include "SystemTemps.h"
@@ -3974,6 +3975,16 @@ bool ApplyQuickSettingsFans(QuickSettingsCache& cache) {
     return changed;
 }
 
+bool ApplyQuickSettingsBatteries(QuickSettingsCache& cache) {
+    peripheral_battery::PeripheralBatterySnapshot next;
+    if (!LatestPeripheralBatterySnapshot(next)) {
+        return false;
+    }
+    const bool changed = !peripheral_battery::SnapshotsEqualIgnoringStamp(cache.batteries, next);
+    cache.batteries = std::move(next);
+    return changed;
+}
+
 QsLiveChange RefreshQuickSettingsLive(QuickSettingsCache& cache) {
     const int beforeBucket = MeterBucket(cache.inputPeak);
     const float prevPeak = cache.inputPeak;
@@ -4059,6 +4070,11 @@ void DockApp::RefreshQuickSettingsCache() {
         static_cast<void>(ApplyQuickSettingsFansPreservingDrag());
         SyncFanWorkerVisibility();
     }
+    if (m_qsPage == QuickSettingsPage::Home || m_qsPage == QuickSettingsPage::Battery) {
+        SyncQsModuleOrder();
+        static_cast<void>(ApplyQuickSettingsBatteries(m_qsCache));
+        SyncBatteryWorkerVisibility();
+    }
     // Latest GSMTC snapshot from the media worker (starts it on first open).
     static_cast<void>(RefreshQuickSettingsMedia(m_qsCache));
     EnsureQuickSettingsCaptureAsync();
@@ -4110,6 +4126,10 @@ void DockApp::OpenQuickSettingsPage(QuickSettingsPage page) {
         ApplyQuickSettingsFans(m_qsCache);
         SyncFanWorkerVisibility();
         SyncFansAnimTimer();
+    }
+    if (page == QuickSettingsPage::Battery || previous == QuickSettingsPage::Battery) {
+        static_cast<void>(ApplyQuickSettingsBatteries(m_qsCache));
+        SyncBatteryWorkerVisibility();
     }
     if (page == QuickSettingsPage::Bluetooth) {
         m_lastBluetoothUiAt = QpcSeconds();
@@ -4164,6 +4184,10 @@ void DockApp::CloseQuickSettingsPage() {
         }
         SyncFanWorkerVisibility();
         SyncFansAnimTimer();
+    }
+    if (leaving == QuickSettingsPage::Battery || back == QuickSettingsPage::Battery) {
+        static_cast<void>(ApplyQuickSettingsBatteries(m_qsCache));
+        SyncBatteryWorkerVisibility();
     }
     // Same as OpenQuickSettingsPage: reuse glass; do not sync-paint on the
     // hook thread.
@@ -4332,6 +4356,10 @@ void DockApp::PaintQuickSettings(uint8_t* pixels, int width, int height, HDC mem
     if (m_qsFansStatusValid) {
         OffsetRect(&m_qsFansStatusRect, shadowMargin, shadowMargin);
     }
+    if (m_qsBatteryStatusValid) {
+        OffsetRect(&m_qsBatteryStatusRect, shadowMargin, shadowMargin);
+        OffsetRect(&m_qsBatteryDiscRect, shadowMargin, shadowMargin);
+    }
     for (RECT& chevron : m_qsTileChevron) {
         OffsetRect(&chevron, shadowMargin, shadowMargin);
     }
@@ -4409,7 +4437,7 @@ int64_t DockApp::QsMediaTimeSignature() const noexcept {
 
 void DockApp::PaintQsLiveOverlays(uint8_t* pixels, int width, int height, float scale,
     bool includeTemps, bool includeBoost, bool includeBluetooth, bool includeMeter, bool includeScrub,
-    bool includeTray, bool includeMediaTime, bool includeFans) const {
+    bool includeTray, bool includeMediaTime, bool includeFans, bool includeBattery) const {
     if (pixels == nullptr || width <= 0 || height <= 0) {
         return;
     }
@@ -4593,6 +4621,69 @@ void DockApp::PaintQsLiveOverlays(uint8_t* pixels, int width, int height, float 
             SetFlyoutChromeInk(savedR, savedG, savedB);
         }
     }
+    if (includeBattery && m_qsBatteryStatusValid && m_qsPage == QuickSettingsPage::Home) {
+        // Live macOS-style battery ring disc + status subtitle on the Home Battery tile.
+        const float cx = 0.5F * static_cast<float>(m_qsBatteryDiscRect.left + m_qsBatteryDiscRect.right);
+        const float cy = 0.5F * static_cast<float>(m_qsBatteryDiscRect.top + m_qsBatteryDiscRect.bottom);
+        const float discR = 0.5F * static_cast<float>(std::min(
+            m_qsBatteryDiscRect.right - m_qsBatteryDiscRect.left,
+            m_qsBatteryDiscRect.bottom - m_qsBatteryDiscRect.top));
+        const peripheral_battery::PeripheralBatteryDevice* primary =
+            peripheral_battery::PrimaryTileDevice(m_qsCache.batteries);
+        const int pct = primary != nullptr ? primary->SummaryPercent() : -1;
+        const bool chg = primary != nullptr && primary->AnyCharging();
+        if (discR > 4.0F) {
+            FillPillColorPremul(pixels, width, height, cx, cx, cy, discR, 0.14F,
+                m_qsBatteryStatusInkB, m_qsBatteryStatusInkG, m_qsBatteryStatusInkR);
+            const auto ringColor = peripheral_battery::ResolveBatteryColor(pct, chg, m_qsBatteryStatusLight);
+            const float ringStroke = std::max(2.0F, 2.8F * scale);
+            battery_glyph::PaintBatteryRing(pixels, width, height, cx, cy,
+                discR - ringStroke * 0.55F, ringStroke, pct,
+                ringColor.r, ringColor.g, ringColor.b, 0.98F,
+                m_qsBatteryStatusInkR, m_qsBatteryStatusInkG, m_qsBatteryStatusInkB, 0.22F);
+            if (primary != nullptr &&
+                (primary->kind == peripheral_battery::PeripheralKind::AirPods ||
+                 primary->kind == peripheral_battery::PeripheralKind::BeatsEarbuds)) {
+                battery_glyph::PaintAirPodsPairGlyph(pixels, width, height, cx, cy,
+                    discR * 0.52F, m_qsBatteryStatusInkR, m_qsBatteryStatusInkG, m_qsBatteryStatusInkB, 0.94F);
+            } else if (primary != nullptr &&
+                primary->kind == peripheral_battery::PeripheralKind::AirPodsMax) {
+                battery_glyph::PaintAirPodsMaxGlyph(pixels, width, height, cx, cy,
+                    discR * 0.54F, m_qsBatteryStatusInkR, m_qsBatteryStatusInkG, m_qsBatteryStatusInkB, 0.94F);
+            } else {
+                battery_glyph::PaintBatteryIcon(pixels, width, height, cx, cy,
+                    discR * 0.96F, discR * 0.52F, pct, chg,
+                    m_qsBatteryStatusInkR, m_qsBatteryStatusInkG, m_qsBatteryStatusInkB, 0.92F,
+                    ringColor.r, ringColor.g, ringColor.b, 0.96F);
+            }
+        }
+        HFONT statusFont =
+            m_overflowStatusFont != nullptr ? m_overflowStatusFont : m_overflowLabelFont;
+        if (statusFont != nullptr) {
+            const uint8_t savedR = g_flyoutInkR;
+            const uint8_t savedG = g_flyoutInkG;
+            const uint8_t savedB = g_flyoutInkB;
+            SetFlyoutChromeInk(m_qsBatteryStatusInkR, m_qsBatteryStatusInkG, m_qsBatteryStatusInkB);
+            DrawFlyoutText(pixels, width, height, m_qsBatteryStatusRect, statusFont,
+                BatteryTileStatusText(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, 196);
+            SetFlyoutChromeInk(savedR, savedG, savedB);
+        }
+    }
+}
+
+std::wstring DockApp::BatteryTileStatusText() const {
+    const bool btOn = !(m_bluetoothSnapshot.ready && m_bluetoothSnapshot.radioPresent &&
+        !m_bluetoothSnapshot.radioOn) && m_qsCache.batteries.bluetoothRadioOn;
+    return peripheral_battery::FormatBatteryTileStatus(m_qsCache.batteries, btOn);
+}
+
+void DockApp::SyncBatteryWorkerVisibility() noexcept {
+    const bool open = IsOverflowOpen();
+    const bool batteryPlaced = qs_layout::ContainsModule(m_qsOrder, QsModule::Battery);
+    const bool homeTileVisible = open && m_qsPage == QuickSettingsPage::Home && batteryPlaced;
+    const bool batteryPageOpen = open && m_qsPage == QuickSettingsPage::Battery;
+    UpdatePeripheralBatteryActivity(m_overflowWindow, kQsBatteryResultMessage,
+        homeTileVisible, batteryPageOpen);
 }
 
 std::wstring DockApp::FansTileStatusText() const {
@@ -5844,6 +5935,9 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
         m_qsTrayStatusRect = {};
         m_qsFansStatusValid = false;
         m_qsFansStatusRect = {};
+        m_qsBatteryStatusValid = false;
+        m_qsBatteryStatusRect = {};
+        m_qsBatteryDiscRect = {};
         m_qsFansViewportValid = false;
         m_qsFansViewportRect = {};
         m_qsTrayArrowRects.clear();
@@ -6537,6 +6631,38 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
             push(TrayFlyoutHitKind::FansPage, b);
             tileChevron(8, {std::max(b.left, b.right - P(24.0F)), b.top, b.right, b.bottom}, ink);
         }
+        // Wireless Peripheral & AirPods Battery 2x1 capsule (enabled by default).
+        if (isPlaced(QsModule::Battery)) {
+            const RECT b = moduleRect(QsModule::Battery);
+            const float h = static_cast<float>(b.bottom - b.top);
+            const size_t idx = addShape(b, h * 0.5F);
+            const CcInk ink = ccInk(idx);
+            const LONG cy = (b.top + b.bottom) / 2L;
+            const LONG discPx = P(36.0F);
+            const LONG discLeft = b.left + P(14.0F);
+            const LONG discTop = cy - discPx / 2L;
+            const RECT discRect{discLeft, discTop, discLeft + discPx, discTop + discPx};
+            if (draw) {
+                SetFlyoutChromeInk(ink.r, ink.g, ink.b);
+            }
+            const LONG textL = discRect.right + P(8.0F);
+            const LONG textR = b.right - P(10.0F);
+            const LONG statusR = b.right - P(14.0F);
+            text({textL, cy - P(21.0F), textR, cy + P(1.0F)}, labelFont, L"Battery",
+                DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS, 255);
+            const RECT statusRect{textL, cy + P(1.0F), statusR, cy + P(21.0F)};
+            if (draw) {
+                m_qsBatteryDiscRect = discRect;
+                m_qsBatteryStatusRect = statusRect;
+                m_qsBatteryStatusValid = true;
+                m_qsBatteryStatusInkR = ink.r;
+                m_qsBatteryStatusInkG = ink.g;
+                m_qsBatteryStatusInkB = ink.b;
+                m_qsBatteryStatusLight = ink.dark;
+            }
+            push(TrayFlyoutHitKind::BatteryPage, b);
+            tileChevron(9, {std::max(b.left, b.right - P(24.0F)), b.top, b.right, b.bottom}, ink);
+        }
         // Draw '-' remove badges on top of active tiles while in Edit Controls mode.
         if (draw && canRemoveTiles) {
             const float badgeR = std::max(7.5F, static_cast<float>(P(8.5F)));
@@ -6588,6 +6714,13 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
                         if (mod == static_cast<uint8_t>(QsModule::Fans)) {
                             PaintFanGlyph(pixels, width, height, cx, static_cast<float>(cy),
                                 std::max(6.0F, static_cast<float>(P(8.0F))), ink.r, ink.g, ink.b);
+                        } else if (mod == static_cast<uint8_t>(QsModule::Battery)) {
+                            const auto battCol = peripheral_battery::ResolveBatteryColor(80, false, ink.dark);
+                            battery_glyph::PaintBatteryIcon(pixels, width, height, cx, static_cast<float>(cy),
+                                std::max(13.0F, static_cast<float>(P(15.0F))),
+                                std::max(7.0F, static_cast<float>(P(8.5F))),
+                                80, false, ink.r, ink.g, ink.b, 0.92F,
+                                battCol.r, battCol.g, battCol.b, 0.96F);
                         } else {
                             wchar_t sym = L'\uE710';
                             switch (static_cast<QsModule>(mod)) {
@@ -6615,7 +6748,9 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
                     const LONG badgePad = P(24.0F);
                     const wchar_t* modLabel = qs_layout::ModuleLabel(mod);
                     const wchar_t* modSub = (mod == static_cast<uint8_t>(QsModule::Fans))
-                        ? L"Fan control" : L"Add tile";
+                        ? L"Fan control"
+                        : ((mod == static_cast<uint8_t>(QsModule::Battery))
+                            ? L"Wireless batteries" : L"Add tile");
                     text({textL, cy - P(17.0F), b.right - badgePad, cy + P(1.0F)}, labelFont,
                         modLabel, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS, 255);
                     text({textL, cy + P(1.0F), b.right - badgePad, cy + P(17.0F)}, statusFont,
@@ -7621,6 +7756,230 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
             push(TrayFlyoutHitKind::FanPreset, row, static_cast<int>(fan_policy::FanControlMode::Auto));
             y += footerH;
         }
+    } else if (m_qsPage == QuickSettingsPage::Battery) {
+        // macOS Control Centre / BatteryCenterUI-inspired wireless peripheral
+        // battery view: AirPods (Left / Right / Case rings + AirPods Max) and
+        // all connected Bluetooth / wireless peripherals.
+        auto P = [&](float pt) { return static_cast<LONG>(std::lround(pt * scale)); };
+        const peripheral_battery::PeripheralBatterySnapshot& snap = m_qsCache.batteries;
+        beginHeader(L"Battery", false, -1, false);
+        hairline();
+        {
+            const LONG left = padding + menuInset;
+            const LONG right = panelWidth - padding - menuInset;
+            const LONG refreshW = P(64.0F);
+            text({left, y, right - refreshW, y + sectionH}, sectionFont,
+                snap.scanning ? L"Scanning wireless devices\u2026" : L"Wireless Devices",
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE, 170);
+            const RECT refreshRect{right - refreshW, y, right, y + sectionH};
+            text(refreshRect, statusFont, L"Refresh", DT_RIGHT | DT_VCENTER | DT_SINGLELINE, 210);
+            push(TrayFlyoutHitKind::BatteryRefresh, refreshRect);
+            y += sectionH + P(4.0F);
+        }
+
+        const bool btKnownOff = !snap.bluetoothRadioOn ||
+            (m_bluetoothSnapshot.ready && m_bluetoothSnapshot.radioPresent && !m_bluetoothSnapshot.radioOn);
+
+        if (snap.devices.empty()) {
+            const LONG cardH = P(66.0F);
+            const RECT emptyCard{padding, y, panelWidth - padding, y + cardH};
+            if (draw) {
+                FillSquircleColorPremul(pixels, width, height, emptyCard,
+                    ContentSquircleRadius(emptyCard, scale), 0.06F, inkB, inkG, inkR);
+                const LONG mid = (emptyCard.top + emptyCard.bottom) / 2L;
+                const wchar_t* headline = snap.scanning
+                    ? L"Checking wireless peripherals\u2026"
+                    : (btKnownOff ? L"Bluetooth is turned off" : L"No wireless devices connected");
+                const wchar_t* subline = snap.scanning
+                    ? L"Reading Bluetooth devices and nearby AirPods."
+                    : (btKnownOff ? L"Turn on Bluetooth to see wireless device batteries."
+                                  : L"Connect Bluetooth peripherals or open your AirPods case.");
+                text({emptyCard.left + P(14.0F), emptyCard.top + P(8.0F), emptyCard.right - P(14.0F), mid + P(1.0F)},
+                    labelFont, headline, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS, 235);
+                text({emptyCard.left + P(14.0F), mid + P(3.0F), emptyCard.right - P(14.0F), emptyCard.bottom - P(8.0F)},
+                    statusFont, subline, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS, 160);
+            }
+            y = emptyCard.bottom + P(8.0F);
+        } else {
+            auto categorySymbol = [](peripheral_battery::PeripheralKind kind) noexcept -> wchar_t {
+                switch (kind) {
+                case peripheral_battery::PeripheralKind::Mouse:
+                case peripheral_battery::PeripheralKind::Trackpad:
+                    return L'\uE962';
+                case peripheral_battery::PeripheralKind::Keyboard:
+                    return L'\uE765';
+                case peripheral_battery::PeripheralKind::Headphones:
+                    return L'\uE7F6';
+                case peripheral_battery::PeripheralKind::Speaker:
+                    return L'\uE7F5';
+                case peripheral_battery::PeripheralKind::Gamepad:
+                    return L'\uE7FC';
+                case peripheral_battery::PeripheralKind::Pen:
+                    return L'\uED63';
+                default:
+                    return L'\uE702';
+                }
+            };
+
+            auto formatPct = [](int pct) -> std::wstring {
+                if (pct < 0) return L"\u2014";
+                wchar_t buf[8];
+                const size_t n = peripheral_battery::detail::AppendUint(buf, static_cast<size_t>(pct));
+                buf[n] = L'%';
+                return std::wstring(buf, n + 1U);
+            };
+
+            constexpr size_t kMaxBatteryCards = 8U;
+            const size_t shown = std::min(snap.devices.size(), kMaxBatteryCards);
+            const LONG cardGap = P(8.0F);
+            for (size_t i = 0; i < shown; ++i) {
+                const peripheral_battery::PeripheralBatteryDevice& dev = snap.devices[i];
+                if (dev.hasSplitPods) {
+                    // AirPods / Beats split-battery card: header + 3 macOS
+                    // BatteryCenterUI circular rings (Left, Right, Case).
+                    const LONG headerH = P(34.0F);
+                    const LONG ringsH = P(86.0F);
+                    const LONG cardH = headerH + ringsH + P(6.0F);
+                    const RECT devCard{padding, y, panelWidth - padding, y + cardH};
+                    if (draw) {
+                        FillSquircleColorPremul(pixels, width, height, devCard,
+                            ContentSquircleRadius(devCard, scale), 0.07F, inkB, inkG, inkR);
+                        const LONG innerL = devCard.left + P(12.0F);
+                        const LONG innerR = devCard.right - P(12.0F);
+                        const LONG hdrCy = devCard.top + headerH / 2L + P(2.0F);
+                        const float hdrIconR = std::max(7.5F, static_cast<float>(P(9.0F)));
+                        battery_glyph::PaintAirPodsPairGlyph(pixels, width, height,
+                            static_cast<float>(innerL) + hdrIconR, static_cast<float>(hdrCy),
+                            hdrIconR, inkR, inkG, inkB, 0.92F);
+                        const wchar_t* badge = peripheral_battery::FormatDeviceSubtitle(dev);
+                        const LONG badgeW = P(92.0F);
+                        const LONG nameL = innerL + static_cast<LONG>(std::lround(hdrIconR * 2.0F)) + P(8.0F);
+                        text({nameL, devCard.top + P(4.0F), innerR - badgeW, devCard.top + headerH},
+                            labelFont, dev.name, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, 255);
+                        text({innerR - badgeW, devCard.top + P(4.0F), innerR, devCard.top + headerH},
+                            statusFont, badge, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, 165);
+
+                        const LONG sepY = devCard.top + headerH + P(1.0F);
+                        FillRectColorPremul(pixels, width, height,
+                            {innerL, sepY, innerR, sepY + 1L}, 0.10F, inkB, inkG, inkR);
+
+                        struct PodSlot {
+                            const wchar_t* label;
+                            int percent;
+                            bool charging;
+                        };
+                        const PodSlot slots[3] = {
+                            {L"Left", dev.leftPercent, dev.leftCharging},
+                            {L"Right", dev.rightPercent, dev.rightCharging},
+                            {L"Case", dev.casePercent, dev.caseCharging},
+                        };
+                        const LONG colW = (innerR - innerL) / 3L;
+                        const float ringR = static_cast<float>(std::max(15L, P(18.0F)));
+                        const float ringStroke = std::max(2.2F, 3.0F * scale);
+                        const float ringCy = static_cast<float>(sepY + P(10.0F)) + ringR;
+                        const LONG pctTop = static_cast<LONG>(std::lround(ringCy + ringR)) + P(5.0F);
+                        const LONG pctH = P(17.0F);
+                        const LONG lblH = P(14.0F);
+
+                        for (int col = 0; col < 3; ++col) {
+                            const PodSlot& slot = slots[col];
+                            const LONG colL = innerL + col * colW;
+                            const LONG colR = colL + colW;
+                            const float colCx = 0.5F * static_cast<float>(colL + colR);
+                            const bool avail = slot.percent >= 0;
+                            const auto colRgb = peripheral_battery::ResolveBatteryColor(
+                                slot.percent, slot.charging, light);
+                            battery_glyph::PaintBatteryRing(pixels, width, height,
+                                colCx, ringCy, ringR, ringStroke, slot.percent,
+                                colRgb.r, colRgb.g, colRgb.b, avail ? 0.98F : 0.0F,
+                                inkR, inkG, inkB, avail ? 0.20F : 0.11F);
+                            const float glyphAlpha = avail ? 0.92F : 0.36F;
+                            if (col == 0) {
+                                battery_glyph::PaintAirPodBudGlyph(pixels, width, height,
+                                    colCx, ringCy, ringR * 0.50F, true, inkR, inkG, inkB, glyphAlpha);
+                            } else if (col == 1) {
+                                battery_glyph::PaintAirPodBudGlyph(pixels, width, height,
+                                    colCx, ringCy, ringR * 0.50F, false, inkR, inkG, inkB, glyphAlpha);
+                            } else {
+                                battery_glyph::PaintAirPodsCaseGlyph(pixels, width, height,
+                                    colCx, ringCy, ringR * 0.50F, inkR, inkG, inkB, glyphAlpha);
+                            }
+                            if (slot.charging) {
+                                // Charging lightning bolt badge at bottom of ring.
+                                battery_glyph::PaintChargingBolt(pixels, width, height,
+                                    colCx + ringR * 0.72F, ringCy + ringR * 0.66F,
+                                    std::max(3.8F, 4.4F * scale),
+                                    colRgb.r, colRgb.g, colRgb.b, 0.98F);
+                            }
+                            text({colL, pctTop, colR, pctTop + pctH}, labelFont, formatPct(slot.percent),
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE, avail ? 255 : 120);
+                            text({colL, pctTop + pctH, colR, pctTop + pctH + lblH}, statusFont,
+                                slot.label, DT_CENTER | DT_VCENTER | DT_SINGLELINE, avail ? 170 : 115);
+                        }
+                    }
+                    y = devCard.bottom + cardGap;
+                } else {
+                    // Single-battery wireless peripheral card (AirPods Max,
+                    // Bluetooth mouse/keyboard/headphones/gamepad/speaker/pen).
+                    const LONG cardH = P(56.0F);
+                    const RECT devCard{padding, y, panelWidth - padding, y + cardH};
+                    if (draw) {
+                        FillSquircleColorPremul(pixels, width, height, devCard,
+                            ContentSquircleRadius(devCard, scale), 0.07F, inkB, inkG, inkR);
+                        const LONG innerL = devCard.left + P(12.0F);
+                        const LONG innerR = devCard.right - P(12.0F);
+                        const float cy = 0.5F * static_cast<float>(devCard.top + devCard.bottom);
+                        const float ringR = static_cast<float>(std::max(15L, P(17.5F)));
+                        const float ringStroke = std::max(2.2F, 2.9F * scale);
+                        const float ringCx = static_cast<float>(innerL) + ringR;
+                        const int pct = dev.SummaryPercent();
+                        const auto colRgb = peripheral_battery::ResolveBatteryColor(pct, dev.charging, light);
+                        battery_glyph::PaintBatteryRing(pixels, width, height,
+                            ringCx, cy, ringR, ringStroke, pct,
+                            colRgb.r, colRgb.g, colRgb.b, pct >= 0 ? 0.98F : 0.0F,
+                            inkR, inkG, inkB, 0.20F);
+                        if (dev.kind == peripheral_battery::PeripheralKind::AirPodsMax) {
+                            battery_glyph::PaintAirPodsMaxGlyph(pixels, width, height,
+                                ringCx, cy, ringR * 0.52F, inkR, inkG, inkB, 0.92F);
+                        } else {
+                            const UINT ext = static_cast<UINT>(std::max(12L, P(15.0F)));
+                            icon(static_cast<LONG>(std::lround(ringCx - static_cast<float>(ext) * 0.5F)),
+                                static_cast<LONG>(std::lround(cy - static_cast<float>(ext) * 0.5F)),
+                                categorySymbol(dev.kind), ext, inkR, inkG, inkB);
+                        }
+
+                        const float battW = static_cast<float>(P(23.0F));
+                        const float battH = static_cast<float>(P(11.0F));
+                        const float battCx = static_cast<float>(innerR) - battW * 0.55F;
+                        battery_glyph::PaintBatteryIcon(pixels, width, height,
+                            battCx, cy, battW, battH, pct, dev.charging,
+                            inkR, inkG, inkB, 0.85F, colRgb.r, colRgb.g, colRgb.b, 0.96F);
+                        const LONG pctRight = static_cast<LONG>(std::lround(battCx - battW * 0.62F)) - P(4.0F);
+                        const LONG pctLeft = pctRight - P(42.0F);
+                        text({pctLeft, devCard.top, pctRight, devCard.bottom}, labelFont, formatPct(pct),
+                            DT_RIGHT | DT_VCENTER | DT_SINGLELINE, 250);
+
+                        const LONG textL = static_cast<LONG>(std::lround(ringCx + ringR)) + P(11.0F);
+                        const LONG textR = pctLeft - P(4.0F);
+                        const LONG midY = (devCard.top + devCard.bottom) / 2L;
+                        text({textL, devCard.top + P(6.0F), textR, midY + P(1.0F)}, labelFont, dev.name,
+                            DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS, 255);
+                        text({textL, midY + P(1.0F), textR, devCard.bottom - P(6.0F)}, statusFont,
+                            peripheral_battery::FormatDeviceSubtitle(dev),
+                            DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS, 165);
+                    }
+                    y = devCard.bottom + cardGap;
+                }
+            }
+            if (snap.devices.size() > shown) {
+                text({padding + menuInset, y, panelWidth - padding - menuInset, y + sectionH}, statusFont,
+                    L"+" + std::to_wstring(snap.devices.size() - shown) + L" more devices",
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE, 150);
+                y += sectionH;
+            }
+        }
+        hairline();
+        menuLink(L"Bluetooth Settings\u2026", kLinkBluetooth);
     } else {
         // macOS Control Centre Display module: brightness slider between two
         // suns, a row of round buttons, then a "Display Settings..." link.
@@ -7780,6 +8139,14 @@ void DockApp::ApplyQuickSettingsCommand(const TrayFlyoutHit& hit, UINT message) 
         break;
     case TrayFlyoutHitKind::FansPage:
         OpenQuickSettingsPage(QuickSettingsPage::Fans);
+        break;
+    case TrayFlyoutHitKind::BatteryPage:
+        navigate(QuickSettingsPage::Battery, L"ms-settings:bluetooth");
+        break;
+    case TrayFlyoutHitKind::BatteryRefresh:
+        TriggerPeripheralBatteryRefresh();
+        m_qsCache.batteries.scanning = true;
+        QueueOverflowPaint();
         break;
     case TrayFlyoutHitKind::FanPreset: {
         const auto mode = static_cast<fan_policy::FanControlMode>(hit.index);

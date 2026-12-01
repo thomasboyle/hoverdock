@@ -1,0 +1,325 @@
+#pragma once
+
+// Portable analytic BGRA premultiplied vector glyphs for the Battery tile & page:
+// circular progress ring (scanline annulus chords + zero-atan2 arc test),
+// horizontal battery icon with charging bolt, and AirPods pair/bud/case/Max.
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+
+namespace battery_glyph {
+
+namespace detail {
+
+inline constexpr float kPi = 3.14159265F;
+inline constexpr float kTwoPi = 6.28318531F;
+inline constexpr float kInvAa = 1.0F / 0.65F;
+
+[[nodiscard]] inline uint8_t Div255Round(uint32_t v) noexcept {
+    const uint32_t t = v + 128U;
+    return static_cast<uint8_t>((t + (t >> 8U)) >> 8U);
+}
+
+inline void BlendPremulByte(uint8_t* px, uint32_t r, uint32_t g, uint32_t b, uint32_t a) noexcept {
+    if (a == 0U) return;
+    if (a == 255U) {
+        px[0] = static_cast<uint8_t>(b);
+        px[1] = static_cast<uint8_t>(g);
+        px[2] = static_cast<uint8_t>(r);
+        px[3] = 255U;
+        return;
+    }
+    const uint32_t inv = 255U - a;
+    px[0] = Div255Round(b * a + static_cast<uint32_t>(px[0]) * inv);
+    px[1] = Div255Round(g * a + static_cast<uint32_t>(px[1]) * inv);
+    px[2] = Div255Round(r * a + static_cast<uint32_t>(px[2]) * inv);
+    px[3] = static_cast<uint8_t>(a + Div255Round(static_cast<uint32_t>(px[3]) * inv));
+}
+
+[[nodiscard]] inline uint32_t AlphaToByte(float a) noexcept {
+    return static_cast<uint32_t>(std::clamp(std::lround(a * 255.0F), 0L, 255L));
+}
+
+[[nodiscard]] inline uint8_t CovToByte(float cov) noexcept {
+    return cov <= 0.002F ? 0U : (cov >= 0.998F ? 255U : static_cast<uint8_t>(cov * 255.0F + 0.5F));
+}
+
+[[nodiscard]] inline float SdfCoverage(float sd) noexcept {
+    return std::clamp(0.5F - sd * kInvAa, 0.0F, 1.0F);
+}
+
+[[nodiscard]] inline float SdRoundedBox(float px, float py, float bx, float by, float r) noexcept {
+    const float qx = std::abs(px) - bx + r;
+    const float qy = std::abs(py) - by + r;
+    const float ox = std::max(qx, 0.0F);
+    const float oy = std::max(qy, 0.0F);
+    return std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0F) - r;
+}
+
+[[nodiscard]] inline float SdSegment(float px, float py, float ax, float ay, float bx, float by) noexcept {
+    const float pax = px - ax, pay = py - ay;
+    const float bax = bx - ax, bay = by - ay;
+    const float denom = bax * bax + bay * bay;
+    const float h = denom > 1e-6F ? std::clamp((pax * bax + pay * bay) / denom, 0.0F, 1.0F) : 0.0F;
+    const float dx = pax - bax * h, dy = pay - bay * h;
+    return std::sqrt(dx * dx + dy * dy);
+}
+
+[[nodiscard]] inline float SdCircle(float px, float py, float cx, float cy, float r) noexcept {
+    const float dx = px - cx, dy = py - cy;
+    return std::sqrt(dx * dx + dy * dy) - r;
+}
+
+[[nodiscard]] inline float SdEllipse(float px, float py, float cx, float cy, float rx, float ry) noexcept {
+    const float nx = (px - cx) / std::max(0.001F, rx);
+    const float ny = (py - cy) / std::max(0.001F, ry);
+    return (std::sqrt(nx * nx + ny * ny) - 1.0F) * std::min(rx, ry);
+}
+
+[[nodiscard]] inline float SdBolt(float px, float py, float h) noexcept {
+    const float s = std::max(1.0F, h);
+    const float x = px / s, y = py / s;
+    const float d1 = SdSegment(x, y, 0.14F, -0.82F, -0.28F, 0.04F) - 0.15F;
+    const float d2 = SdSegment(x, y, -0.28F, 0.04F, 0.28F, -0.04F) - 0.13F;
+    const float d3 = SdSegment(x, y, 0.28F, -0.04F, -0.14F, 0.82F) - 0.15F;
+    return std::min(d1, std::min(d2, d3)) * s;
+}
+
+[[nodiscard]] inline float SdAirPodBud(float px, float py, float r, float invR, float sign) noexcept {
+    const float nx = (px * invR) * sign, ny = py * invR;
+    const float head = SdEllipse(nx, ny, -0.02F, -0.34F, 0.44F, 0.36F);
+    const float tip = SdCircle(nx, ny, 0.30F, -0.36F, 0.22F);
+    const float stem = SdSegment(nx, ny, -0.22F, -0.18F, -0.22F, 0.68F) - 0.135F;
+    return std::min(std::min(head, tip), stem) * r;
+}
+
+template <typename SdfFn>
+inline void RasterizeMonoSdf(uint8_t* dest, int width, int height,
+    float cx, float cy, float span, uint8_t r, uint8_t g, uint8_t b, float alpha,
+    SdfFn&& evalSdf) noexcept {
+    if (dest == nullptr || width <= 0 || height <= 0 || span <= 1.0F) return;
+    const uint32_t alphaScale = AlphaToByte(alpha);
+    if (alphaScale == 0U) return;
+    const int minX = std::max(0, static_cast<int>(std::floor(cx - span)));
+    const int maxX = std::min(width - 1, static_cast<int>(std::ceil(cx + span)));
+    const int minY = std::max(0, static_cast<int>(std::floor(cy - span)));
+    const int maxY = std::min(height - 1, static_cast<int>(std::ceil(cy + span)));
+    for (int y = minY; y <= maxY; ++y) {
+        const float py = static_cast<float>(y) + 0.5F - cy;
+        uint8_t* row = dest + static_cast<size_t>(y) * static_cast<size_t>(width) * 4U;
+        for (int x = minX; x <= maxX; ++x) {
+            const uint32_t cov = CovToByte(SdfCoverage(evalSdf(static_cast<float>(x) + 0.5F - cx, py)));
+            if (cov != 0U) {
+                BlendPremulByte(row + static_cast<size_t>(x) * 4U, r, g, b,
+                    alphaScale == 255U ? cov : Div255Round(cov * alphaScale));
+            }
+        }
+    }
+}
+
+}  // namespace detail
+
+// macOS BatteryCenterUI circular progress ring: translucent base + clockwise
+// arc from 12 o'clock with rounded endcaps (zero-atan2 + hollow center skip).
+inline void PaintBatteryRing(uint8_t* dest, int width, int height,
+    float cx, float cy, float radius, float strokeWidth, int percent,
+    uint8_t arcR, uint8_t arcG, uint8_t arcB, float arcAlpha,
+    uint8_t trackR, uint8_t trackG, uint8_t trackB, float trackAlpha) noexcept {
+    if (dest == nullptr || width <= 0 || height <= 0 || radius <= 1.0F) return;
+    const uint32_t arcAlphaB = detail::AlphaToByte(arcAlpha);
+    const uint32_t trkAlphaB = detail::AlphaToByte(trackAlpha);
+    const float halfStroke = std::max(0.85F, strokeWidth * 0.5F);
+    const float rOuter = radius + halfStroke + 1.0F;
+    const float rInner = std::max(0.0F, radius - halfStroke - 1.0F);
+    const float rOuter2 = rOuter * rOuter;
+    const float rInner2 = rInner * rInner;
+
+    const bool hasArc = percent >= 0;
+    const float frac = hasArc ? std::clamp(static_cast<float>(percent) / 100.0F, 0.0F, 1.0F) : 0.0F;
+    const float sweep = frac * detail::kTwoPi;
+    const bool fullCircle = hasArc && frac >= 0.995F;
+    const bool halfOrLess = sweep <= detail::kPi;
+    const float endUx = std::sin(sweep), endUy = -std::cos(sweep);
+    const float endX = endUx * radius, endY = endUy * radius;
+    const float capR2 = (halfStroke + 1.0F) * (halfStroke + 1.0F);
+
+    const int minY = std::max(0, static_cast<int>(std::floor(cy - rOuter)));
+    const int maxY = std::min(height - 1, static_cast<int>(std::ceil(cy + rOuter)));
+
+    auto paintPx = [&](uint8_t* row, int x, float px, float py, float py2) noexcept {
+        const float r2 = px * px + py2;
+        if (r2 > rOuter2 || r2 < rInner2) return;
+        const float trackCov = detail::SdfCoverage(std::abs(std::sqrt(r2) - radius) - halfStroke);
+        if (trackCov <= 0.002F) return;
+        float arcCov = 0.0F;
+        if (hasArc && frac > 0.001F) {
+            if (fullCircle) {
+                arcCov = trackCov;
+            } else {
+                const float det = px * endUy - py * endUx;
+                const bool inSweep = halfOrLess ? (px >= 0.0F && det >= 0.0F)
+                                                : (px >= 0.0F || det >= 0.0F);
+                if (inSweep) {
+                    arcCov = trackCov;
+                } else {
+                    const float dStart2 = px * px + (py + radius) * (py + radius);
+                    const float dEnd2 = (px - endX) * (px - endX) + (py - endY) * (py - endY);
+                    const float minCap2 = std::min(dStart2, dEnd2);
+                    if (minCap2 < capR2) {
+                        arcCov = detail::SdfCoverage(std::sqrt(minCap2) - halfStroke);
+                    }
+                }
+            }
+        }
+        uint8_t* dst = row + static_cast<size_t>(x) * 4U;
+        const uint32_t trkCovB = detail::CovToByte(trackCov * (1.0F - arcCov));
+        if (trkCovB != 0U && trkAlphaB != 0U) {
+            detail::BlendPremulByte(dst, trackR, trackG, trackB, detail::Div255Round(trkCovB * trkAlphaB));
+        }
+        const uint32_t arcCovB = detail::CovToByte(arcCov);
+        if (arcCovB != 0U && arcAlphaB != 0U) {
+            detail::BlendPremulByte(dst, arcR, arcG, arcB, detail::Div255Round(arcCovB * arcAlphaB));
+        }
+    };
+
+    for (int y = minY; y <= maxY; ++y) {
+        const float py = static_cast<float>(y) + 0.5F - cy;
+        const float py2 = py * py;
+        if (py2 >= rOuter2) continue;
+        const float dxOut = std::sqrt(rOuter2 - py2);
+        const int xOut0 = std::max(0, static_cast<int>(std::floor(cx - dxOut)));
+        const int xOut1 = std::min(width - 1, static_cast<int>(std::ceil(cx + dxOut)));
+        uint8_t* row = dest + static_cast<size_t>(y) * static_cast<size_t>(width) * 4U;
+        if (rInner > 1.0F && py2 < rInner2) {
+            const float dxIn = std::sqrt(rInner2 - py2);
+            const int xIn0 = std::min(xOut1, static_cast<int>(std::ceil(cx - dxIn)));
+            const int xIn1 = std::max(xOut0, static_cast<int>(std::floor(cx + dxIn)));
+            for (int x = xOut0; x <= xIn0; ++x) paintPx(row, x, static_cast<float>(x) + 0.5F - cx, py, py2);
+            for (int x = std::max(xIn1, xIn0 + 1); x <= xOut1; ++x) paintPx(row, x, static_cast<float>(x) + 0.5F - cx, py, py2);
+        } else {
+            for (int x = xOut0; x <= xOut1; ++x) paintPx(row, x, static_cast<float>(x) + 0.5F - cx, py, py2);
+        }
+    }
+}
+
+// Horizontal macOS battery capsule: body outline + terminal cap + level fill + bolt.
+inline void PaintBatteryIcon(uint8_t* dest, int width, int height,
+    float cx, float cy, float bodyW, float bodyH, int percent, bool charging,
+    uint8_t outlineR, uint8_t outlineG, uint8_t outlineB, float outlineAlpha,
+    uint8_t fillR, uint8_t fillG, uint8_t fillB, float fillAlpha = 0.96F) noexcept {
+    if (dest == nullptr || width <= 0 || height <= 0 || bodyW <= 4.0F || bodyH <= 3.0F) return;
+    const uint32_t outAlphaB = detail::AlphaToByte(outlineAlpha);
+    const uint32_t fillAlphaB = detail::AlphaToByte(fillAlpha);
+    const float stroke = std::max(1.0F, bodyH * 0.115F);
+    const float cornerR = std::max(1.8F, bodyH * 0.28F);
+    const float capW = std::max(1.4F, bodyH * 0.14F);
+    const float capH = bodyH * 0.38F;
+    const float capGap = std::max(0.9F, stroke * 0.75F);
+    const float bodyCx = cx - (capW + capGap) * 0.45F;
+    const float halfW = bodyW * 0.5F, halfH = bodyH * 0.5F;
+    const float capCx = bodyCx + halfW + capGap + capW * 0.4F;
+    const float pad = stroke + std::max(1.1F, bodyH * 0.12F);
+    const float innerLeft = bodyCx - halfW + pad;
+    const float innerW = std::max(1.0F, bodyW - pad * 2.0F);
+    const float innerH = std::max(1.0F, bodyH - pad * 2.0F);
+    const float frac = percent >= 0 ? std::clamp(static_cast<float>(percent) / 100.0F, 0.0F, 1.0F) : 0.0F;
+    const float fillW = std::max(frac > 0.0F ? std::min(innerW, std::max(1.6F, innerH * 0.5F)) : 0.0F, innerW * frac);
+    const float fillCx = innerLeft + fillW * 0.5F;
+    const float fillCorner = std::max(0.8F, std::min(innerH * 0.35F, fillW * 0.45F));
+    const float boltH = bodyH * 0.52F;
+
+    const float spanX = halfW + capGap + capW + 2.5F, spanY = halfH + 2.5F;
+    const int minX = std::max(0, static_cast<int>(std::floor(cx - spanX)));
+    const int maxX = std::min(width - 1, static_cast<int>(std::ceil(cx + spanX)));
+    const int minY = std::max(0, static_cast<int>(std::floor(cy - spanY)));
+    const int maxY = std::min(height - 1, static_cast<int>(std::ceil(cy + spanY)));
+
+    for (int y = minY; y <= maxY; ++y) {
+        const float dy = static_cast<float>(y) + 0.5F - cy;
+        uint8_t* row = dest + static_cast<size_t>(y) * static_cast<size_t>(width) * 4U;
+        for (int x = minX; x <= maxX; ++x) {
+            const float px = static_cast<float>(x) + 0.5F;
+            const float dxBody = px - bodyCx;
+            const float outerBox = detail::SdRoundedBox(dxBody, dy, halfW, halfH, cornerR);
+            float frameDist = std::abs(outerBox + stroke * 0.5F) - stroke * 0.5F;
+            if (px >= capCx - capW && std::abs(dy) <= capH * 0.5F + 1.5F) {
+                frameDist = std::min(frameDist, detail::SdRoundedBox(px - capCx, dy, capW * 0.55F, capH * 0.5F, capW * 0.45F));
+            }
+            const float frameCov = detail::SdfCoverage(frameDist);
+            const float fillCov = (percent >= 0 && fillW > 0.5F && px >= innerLeft - 1.5F && px <= innerLeft + fillW + 1.5F)
+                ? detail::SdfCoverage(detail::SdRoundedBox(px - fillCx, dy, fillW * 0.5F, innerH * 0.5F, fillCorner))
+                : 0.0F;
+            const float boltCov = (charging && std::abs(dxBody) <= boltH * 0.72F + 1.5F)
+                ? detail::SdfCoverage(detail::SdBolt(dxBody, dy, boltH))
+                : 0.0F;
+            uint8_t* dst = row + static_cast<size_t>(x) * 4U;
+            const uint32_t fB = detail::CovToByte(frameCov * (1.0F - boltCov * 0.7F));
+            if (fB != 0U && outAlphaB != 0U) detail::BlendPremulByte(dst, outlineR, outlineG, outlineB, detail::Div255Round(fB * outAlphaB));
+            const uint32_t flB = detail::CovToByte(fillCov * (1.0F - boltCov * 0.75F));
+            if (flB != 0U && fillAlphaB != 0U) detail::BlendPremulByte(dst, fillR, fillG, fillB, detail::Div255Round(flB * fillAlphaB));
+            const uint32_t bB = detail::CovToByte(boltCov);
+            if (bB != 0U) detail::BlendPremulByte(dst, outlineR, outlineG, outlineB, detail::Div255Round(bB * 250U));
+        }
+    }
+}
+
+inline void PaintChargingBolt(uint8_t* dest, int width, int height,
+    float cx, float cy, float halfHeight, uint8_t r, uint8_t g, uint8_t b, float alpha = 0.98F) noexcept {
+    detail::RasterizeMonoSdf(dest, width, height, cx, cy, halfHeight * 1.2F + 2.0F, r, g, b, alpha,
+        [&](float px, float py) noexcept { return detail::SdBolt(px, py, halfHeight); });
+}
+
+inline void PaintAirPodBudGlyph(uint8_t* dest, int width, int height,
+    float cx, float cy, float radius, bool leftSide,
+    uint8_t r, uint8_t g, uint8_t b, float alpha = 0.95F) noexcept {
+    if (radius <= 2.0F) return;
+    const float invR = 1.0F / radius, sign = leftSide ? 1.0F : -1.0F;
+    detail::RasterizeMonoSdf(dest, width, height, cx, cy, radius + 2.0F, r, g, b, alpha,
+        [&](float px, float py) noexcept { return detail::SdAirPodBud(px, py, radius, invR, sign); });
+}
+
+inline void PaintAirPodsPairGlyph(uint8_t* dest, int width, int height,
+    float cx, float cy, float radius, uint8_t r, uint8_t g, uint8_t b, float alpha = 0.95F) noexcept {
+    if (radius <= 2.0F) return;
+    const float off = radius * 0.44F, subR = radius * 0.78F, invSubR = 1.0F / subR;
+    detail::RasterizeMonoSdf(dest, width, height, cx, cy, radius + 2.0F, r, g, b, alpha,
+        [&](float px, float py) noexcept {
+            return std::min(detail::SdAirPodBud(px + off, py, subR, invSubR, 1.0F),
+                            detail::SdAirPodBud(px - off, py, subR, invSubR, -1.0F));
+        });
+}
+
+inline void PaintAirPodsCaseGlyph(uint8_t* dest, int width, int height,
+    float cx, float cy, float radius, uint8_t r, uint8_t g, uint8_t b, float alpha = 0.95F) noexcept {
+    if (radius <= 2.0F) return;
+    const float stroke = std::max(1.1F, radius * 0.14F);
+    const float halfW = radius * 0.78F, halfH = radius * 0.62F, cornerR = radius * 0.28F;
+    const float seamY = -halfH * 0.28F, ledY = halfH * 0.22F, ledR = std::max(1.0F, radius * 0.11F);
+    detail::RasterizeMonoSdf(dest, width, height, cx, cy, radius + 2.0F, r, g, b, alpha,
+        [&](float px, float py) noexcept {
+            const float frame = std::abs(detail::SdRoundedBox(px, py, halfW, halfH, cornerR) + stroke * 0.5F) - stroke * 0.5F;
+            const float seam = detail::SdSegment(px, py, -halfW + stroke * 0.6F, seamY, halfW - stroke * 0.6F, seamY) - stroke * 0.42F;
+            return std::min(frame, std::min(seam, detail::SdCircle(px, py, 0.0F, ledY, ledR)));
+        });
+}
+
+inline void PaintAirPodsMaxGlyph(uint8_t* dest, int width, int height,
+    float cx, float cy, float radius, uint8_t r, uint8_t g, uint8_t b, float alpha = 0.95F) noexcept {
+    if (radius <= 2.0F) return;
+    const float stroke = std::max(1.15F, radius * 0.14F), bandR = radius * 0.68F;
+    const float cupW = radius * 0.24F, cupH = radius * 0.40F, cupR = radius * 0.16F;
+    const float cupX = bandR - cupW * 0.25F, cupY = radius * 0.28F;
+    detail::RasterizeMonoSdf(dest, width, height, cx, cy, radius + 2.0F, r, g, b, alpha,
+        [&](float px, float py) noexcept {
+            const float bandY = py + radius * 0.06F;
+            const float arch = py <= radius * 0.06F
+                ? (std::abs(std::sqrt(px * px + bandY * bandY) - bandR) - stroke * 0.5F) : 1e6F;
+            const float lCup = detail::SdRoundedBox(px + cupX, py - cupY, cupW, cupH, cupR);
+            const float rCup = detail::SdRoundedBox(px - cupX, py - cupY, cupW, cupH, cupR);
+            return std::min(arch, std::min(lCup, rCup));
+        });
+}
+
+}  // namespace battery_glyph

@@ -2382,6 +2382,7 @@ DockApp::DockApp(HINSTANCE instance)
 
 DockApp::~DockApp() {
     ShutdownFanControl();
+    ShutdownPeripheralBattery();
     ++m_pinIconGeneration;
     // Refresh jobs use this object: finish them first.
     m_catalogWorker.Stop();
@@ -2999,6 +3000,19 @@ LRESULT CALLBACK DockApp::OverflowWindowProcedure(HWND window, UINT message, WPA
         }
         return 0;
 
+    case kQsBatteryResultMessage:
+        if (app != nullptr) {
+            if (ApplyQuickSettingsBatteries(app->m_qsCache) && app->IsOverflowOpen()) {
+                if (app->m_qsPage == QuickSettingsPage::Battery) {
+                    app->QueueOverflowPaint(false);
+                } else if (app->m_qsPage == QuickSettingsPage::Home && app->m_qsBatteryStatusValid) {
+                    app->m_qsBatteryStatusDirty = true;
+                    app->PaintOverflowLiveFast();
+                }
+            }
+        }
+        return 0;
+
     case WM_TIMER:
         if (wParam == kQsFansAnimTimerId && app != nullptr) {
             app->StepFansAnim();
@@ -3512,6 +3526,7 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
     case WM_ENDSESSION:
         if (wParam != FALSE) {
             ShutdownFanControl();
+            ShutdownPeripheralBattery();
             FlushConfigSave();
             StopSearchServices();
             RestoreTaskbar();
@@ -7049,6 +7064,11 @@ void DockApp::FinishOverflowHide() noexcept {
     m_qsFansStatusDirty = false;
     m_qsFansStatusRect = {};
     SyncFanWorkerVisibility();
+    m_qsBatteryStatusValid = false;
+    m_qsBatteryStatusDirty = false;
+    m_qsBatteryStatusRect = {};
+    m_qsBatteryDiscRect = {};
+    SyncBatteryWorkerVisibility();
     m_qsMeterRect = {};
     m_qsScrubRect = {};
     m_qsMediaLiveRect = {};
@@ -7334,10 +7354,12 @@ void DockApp::BeginOverflowShow() {
         if (presented) {
             ArmOverflowLiveWorkers();
             qsOpenMark(L"ArmOverflowLiveWorkers");
-            // The kept Home frame may show a stale Bluetooth status (snapshots
+            // The kept Home frame may show a stale Bluetooth / Battery status (snapshots
             // that land while QS is hidden are not painted). One rect present.
-            if (m_qsBtStatusValid) {
-                m_qsBtStatusDirty = true;
+            static_cast<void>(ApplyQuickSettingsBatteries(m_qsCache));
+            if (m_qsBtStatusValid || m_qsBatteryStatusValid) {
+                m_qsBtStatusDirty = m_qsBtStatusValid;
+                m_qsBatteryStatusDirty = m_qsBatteryStatusValid;
                 PaintOverflowLiveFast();
                 qsOpenMark(L"BluetoothStatusLiveFast");
             }
@@ -7393,6 +7415,7 @@ void DockApp::ArmOverflowLiveWorkers() noexcept {
         m_qsPage == QuickSettingsPage::Microphone;
     SetTimer(m_overflowWindow, kQsLiveTimerId, fastMeter ? 40U : 500U, nullptr);
     EnsureQuickSettingsCaptureAsync();
+    SyncBatteryWorkerVisibility();
 }
 
 bool DockApp::TryPresentOverflowFromCache() noexcept {
@@ -7760,6 +7783,7 @@ void DockApp::ApplyUpdateResult(const UpdateReply& reply) {
             // Stop fan control and any elevated Dock.exe --cpu-sensor sibling so
             // no second instance keeps Dock.exe mapped when Setup / mover runs.
             ShutdownFanControl();
+            ShutdownPeripheralBattery();
             static_cast<void>(RequestCpuSensorShutdown(2500));
             // Give the status paint a beat, then exit cleanly so the
             // installer / mover can replace Dock.exe and reopen the build.
@@ -9572,11 +9596,36 @@ void DockApp::RepaintBluetoothStatus() {
     if (!IsOverflowOpen()) {
         return;
     }
+    // Only trigger a battery re-poll when BT radio or connected count actually
+    // changed (avoids pointless wakeups on every discovery tick).
+    size_t btConnectedNow = 0;
+    for (const BluetoothDeviceInfo& dev : m_bluetoothSnapshot.paired) {
+        if (dev.connected) {
+            ++btConnectedNow;
+        }
+    }
+    const bool btRadioNow = !m_bluetoothSnapshot.ready || !m_bluetoothSnapshot.radioPresent ||
+        m_bluetoothSnapshot.radioOn;
+    const bool btBatteryRelevantChange =
+        btRadioNow != m_qsBatteryLastBtRadioOn || btConnectedNow != m_qsBatteryLastBtConnected;
+    m_qsBatteryLastBtRadioOn = btRadioNow;
+    m_qsBatteryLastBtConnected = btConnectedNow;
+
     switch (m_qsPage) {
     case QuickSettingsPage::Home:
-        if (m_qsBtStatusValid) {
-            m_qsBtStatusDirty = true;
+        if (m_qsBtStatusValid || (m_qsBatteryStatusValid && btBatteryRelevantChange)) {
+            m_qsBtStatusDirty = m_qsBtStatusValid;
+            m_qsBatteryStatusDirty = m_qsBatteryStatusValid && btBatteryRelevantChange;
             PaintOverflowLiveFast();
+        }
+        if (m_qsBatteryStatusValid && btBatteryRelevantChange) {
+            TriggerPeripheralBatteryRefresh();
+        }
+        break;
+    case QuickSettingsPage::Battery:
+        if (btBatteryRelevantChange) {
+            TriggerPeripheralBatteryRefresh();
+            QueueOverflowPaint();
         }
         break;
     case QuickSettingsPage::Bluetooth:
@@ -9756,6 +9805,8 @@ void DockApp::HandleOverflowClick(const TrayFlyoutHit& hit, UINT message) {
                 if (mod == QsModule::Fans) {
                     LoadFanControlConfig(m_config.FanSettings());
                     SyncFanWorkerVisibility();
+                } else if (mod == QsModule::Battery) {
+                    SyncBatteryWorkerVisibility();
                 }
                 m_overflowHover = -1;
                 m_overflowHoverDirtyValid = false;
@@ -9777,6 +9828,8 @@ void DockApp::HandleOverflowClick(const TrayFlyoutHit& hit, UINT message) {
                     SetAllFansMode(fan_policy::FanControlMode::Auto);
                     SyncFanWorkerVisibility();
                     SyncFanConfigToIni();
+                } else if (mod == QsModule::Battery) {
+                    SyncBatteryWorkerVisibility();
                 }
                 m_overflowHover = -1;
                 m_overflowHoverDirtyValid = false;
@@ -9950,6 +10003,8 @@ void DockApp::HandleOverflowClick(const TrayFlyoutHit& hit, UINT message) {
     case TrayFlyoutHitKind::SpeedTest:
     case TrayFlyoutHitKind::FansToggle:
     case TrayFlyoutHitKind::FansPage:
+    case TrayFlyoutHitKind::BatteryPage:
+    case TrayFlyoutHitKind::BatteryRefresh:
     case TrayFlyoutHitKind::FanPreset:
     case TrayFlyoutHitKind::FanModeCycle:
     case TrayFlyoutHitKind::FanIdentify:
@@ -10093,6 +10148,7 @@ void DockApp::ApplyOverflowHoverHighlight(uint8_t* pixels, int width, int height
     case TrayFlyoutHitKind::BoostPage:
     case TrayFlyoutHitKind::FansToggle:
     case TrayFlyoutHitKind::FansPage:
+    case TrayFlyoutHitKind::BatteryPage:
         // The tile arrow fades separately (PaintQsTileChevrons); no plate.
         break;
     case TrayFlyoutHitKind::BluetoothRadio:
@@ -10133,6 +10189,7 @@ void DockApp::ApplyOverflowHoverHighlight(uint8_t* pixels, int width, int height
     case TrayFlyoutHitKind::FanModeCycle:
     case TrayFlyoutHitKind::FanIdentify:
     case TrayFlyoutHitKind::FanRescan:
+    case TrayFlyoutHitKind::BatteryRefresh:
     case TrayFlyoutHitKind::FanEnableElevated:
     case TrayFlyoutHitKind::FanCurveToggle:
     case TrayFlyoutHitKind::FanCurveReset: {
@@ -10256,6 +10313,8 @@ int DockApp::QsChevronTarget() const noexcept {
     case TrayFlyoutHitKind::FansToggle:
     case TrayFlyoutHitKind::FansPage:
         return 8;
+    case TrayFlyoutHitKind::BatteryPage:
+        return 9;
     default:
         return -1;
     }
@@ -10668,7 +10727,7 @@ void DockApp::PaintOverflowLiveFast() {
         m_overflowPresentSize.cy != m_overflowSize.cy ||
         (!m_qsMeterValid && !m_qsScrubValid && !m_qsTempsValid &&
             !m_qsBoostStatusValid && !m_qsBtStatusValid && !m_qsTrayStatusValid &&
-            !m_qsFansStatusValid) ||
+            !m_qsFansStatusValid && !m_qsBatteryStatusValid) ||
         m_overflowUnderlayBits.size() != m_overflowPresentBits.size() ||
         !OverflowScreenOrigin(origin, caret)) {
         PaintOverflowPopup();
@@ -10729,8 +10788,10 @@ void DockApp::PaintOverflowLiveFast() {
     m_qsTrayStatusDirty = false;
     const bool fans = m_qsFansStatusValid && m_qsFansStatusDirty;
     m_qsFansStatusDirty = false;
+    const bool battery = m_qsBatteryStatusValid && m_qsBatteryStatusDirty;
+    m_qsBatteryStatusDirty = false;
 
-    RECT targets[9]{};
+    RECT targets[11]{};
     size_t targetCount = 0;
     auto target = [&](bool use, const RECT& rect) {
         if (use && rect.right > rect.left && rect.bottom > rect.top) {
@@ -10746,6 +10807,8 @@ void DockApp::PaintOverflowLiveFast() {
     target(bluetooth, m_qsBtStatusRect);
     target(tray, m_qsTrayStatusRect);
     target(fans, m_qsFansStatusRect);
+    target(battery, m_qsBatteryDiscRect);
+    target(battery, m_qsBatteryStatusRect);
     if (targetCount == 0) {
         return;
     }
@@ -10776,7 +10839,7 @@ void DockApp::PaintOverflowLiveFast() {
     // otherwise meter ticks would DrawFlyoutText over existing glyphs
     // (fake-bold regression from PR #26).
     PaintQsLiveOverlays(m_overflowPresentBits.data(), width, height, scale, temps, boost, bluetooth, meter, scrub,
-        tray, mediaTime, fans);
+        tray, mediaTime, fans, battery);
     if (meter) {
         m_qsMeterPaintedSig = meterSig;
     }

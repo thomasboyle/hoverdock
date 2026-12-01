@@ -199,6 +199,8 @@ private:
     static constexpr UINT kTaskbarPinsSyncMessage = WM_APP + 47;
     // Fan control worker published an updated RPM / control snapshot.
     static constexpr UINT kQsFansResultMessage = WM_APP + 48;
+    // Wireless peripheral & AirPods battery worker published a new snapshot.
+    static constexpr UINT kQsBatteryResultMessage = WM_APP + 49;
     static constexpr UINT_PTR kWeatherTimerId = 10;
     static constexpr UINT_PTR kRefreshTimerId = 1;
     static constexpr UINT_PTR kDeferredRefreshTimerId = 2;
@@ -241,8 +243,8 @@ private:
     static constexpr UINT kQsChevronFadeIntervalMs = 16;
     static constexpr float kQsChevronFadeMs = 140.0F;
     // Home tiles with a hover arrow: Wi-Fi, Bluetooth, Boost, Power, Sound,
-    // Display, System Tray, Mic, Fans.
-    static constexpr size_t kQsChevronTiles = 9;
+    // Display, System Tray, Mic, Fans, Battery.
+    static constexpr size_t kQsChevronTiles = 10;
     // Pointer glint easing cadence (~60 Hz); the timer only runs while the
     // glint is still converging on the cursor, so an idle dock costs nothing.
     static constexpr UINT kGlintIntervalMs = 16;
@@ -346,6 +348,9 @@ private:
         // Home Fans tile: disc toggles Auto <-> Balanced; tile opens Fans page.
         FansToggle,
         FansPage,
+        // Home Battery tile & Battery drill-in page controls.
+        BatteryPage,
+        BatteryRefresh,
         // Fans drill-in page controls.
         FanPreset,
         FanSlider,
@@ -626,13 +631,18 @@ private:
     void PaintQsLiveOverlays(uint8_t* pixels, int width, int height, float scale,
         bool includeTemps = true, bool includeBoost = true, bool includeBluetooth = true,
         bool includeMeter = true, bool includeScrub = true, bool includeTray = true,
-        bool includeMediaTime = true, bool includeFans = true) const;
+        bool includeMediaTime = true, bool includeFans = true,
+        bool includeBattery = true) const;
     // Short live status text for the Home Fans tile.
     [[nodiscard]] std::wstring FansTileStatusText() const;
     // Persist non-default fan control rules when changed.
     void SyncFanConfigToIni();
     // Inform the fan worker of current tile/page visibility.
     void SyncFanWorkerVisibility() noexcept;
+    // Short live status text for the Home Battery tile.
+    [[nodiscard]] std::wstring BatteryTileStatusText() const;
+    // Inform the wireless peripheral battery worker of tile/page visibility.
+    void SyncBatteryWorkerVisibility() noexcept;
     // "N items" for the Home System Tray tile ("..." until the first scan).
     [[nodiscard]] std::wstring TrayItemCountText() const;
     // Scan tray icons on a worker; kTrayIconsMessage applies.
@@ -1555,6 +1565,16 @@ private:
     uint8_t m_qsFansStatusInkR = 0;
     uint8_t m_qsFansStatusInkG = 0;
     uint8_t m_qsFansStatusInkB = 0;
+    RECT m_qsBatteryStatusRect{};
+    RECT m_qsBatteryDiscRect{};
+    bool m_qsBatteryStatusValid = false;
+    bool m_qsBatteryStatusDirty = false;
+    uint8_t m_qsBatteryStatusInkR = 0;
+    uint8_t m_qsBatteryStatusInkG = 0;
+    uint8_t m_qsBatteryStatusInkB = 0;
+    bool m_qsBatteryStatusLight = false;
+    bool m_qsBatteryLastBtRadioOn = true;
+    size_t m_qsBatteryLastBtConnected = 0;
     // Fans page smooth scrolling, per-fan Balanced curve editor & animations.
     float m_qsFansScroll = 0.0F;
     float m_qsFansScrollTarget = 0.0F;

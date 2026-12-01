@@ -41,7 +41,7 @@ No Electron. No WebView. No Acrylic hacks. Just a single, fast native executable
 - ✨ **Ask AI from Search.** Type a question and press **Ctrl + Enter** for a streamed answer from Groq (Qwen 3.8 27B by default) with formatted text, tables, highlighted code, links and images. When it searches the web, a **Sources** badge lists every page it used.
 - 🤫 **Stays out of your way.** Per-user install (no admin), launch at startup, and silent auto-updates from GitHub Releases.
 
-**And more:** Quick Settings, a Start shortcut, Per-Monitor V2 DPI awareness, UWP app support, and a weather widget.
+**And more:** Quick Settings (including a macOS-style **Battery** control for wireless peripherals and AirPods Left/Right/Case levels), a Start shortcut, Per-Monitor V2 DPI awareness, UWP app support, and a weather widget.
 
 ## Get started in 30 seconds
 
