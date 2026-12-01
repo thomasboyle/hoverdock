@@ -378,7 +378,9 @@ struct AppleProximityBattery {
         const uint8_t type = data[off], len = data[off + 1U];
         if (type == 0x07U && len >= 0x12U && off + 2U + static_cast<size_t>(len) <= size) {
             const uint8_t* p = data + off;
-            if ((p[2] & 0x01U) == 0U) return false;
+            // Only 0x00 (pairing mode) uses a different layout; other non-zero mode
+            // bytes (0x01, 0x02, 0x04, ...) carry the standard battery fields.
+            if (p[2] == 0x00U) return false;
             // Real AirPods beacons send Model ID little-endian (e.g. 0x24, 0x20 -> 0x2024).
             uint16_t modelId = static_cast<uint16_t>(p[3] | (static_cast<uint16_t>(p[4]) << 8U));
             const AirPodsModelSpec* spec = LookupAppleAudioModel(modelId);
@@ -685,7 +687,10 @@ inline void ApplyBleProximityBattery(PeripheralBatteryDevice& dev,
         return;
     }
     dev.source = BatterySource::AppleBleBeacon;
-    if (dev.productId == 0U) { dev.vendorId = kAppleVendorId; dev.productId = ble.productId; }
+    if (dev.vendorId != kAppleVendorId || LookupAppleAudioModel(dev.productId) == nullptr) {
+        dev.vendorId = kAppleVendorId;
+        dev.productId = ble.productId;
+    }
     if (dev.kind == PeripheralKind::Unknown || dev.kind == PeripheralKind::Headphones) dev.kind = ble.kind;
     dev.hasSplitPods = ble.hasSplitPods;
     if (ble.hasSplitPods) {

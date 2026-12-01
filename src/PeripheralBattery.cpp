@@ -46,7 +46,7 @@ constexpr DEVPROPKEY kDevKeyBtClassOfDevice = {{0x2BD67D8B, 0x8BEB, 0x48D5, {0x8
 constexpr DEVPROPKEY kDevKeyAepIsConnected = {{0x83DA6326, 0x97A6, 0x4088, {0x94, 0x53, 0xA1, 0x92, 0x3F, 0x57, 0x3B, 0x29}}, 15};
 
 constexpr ULONGLONG kBlePodExpiryMs = 60000ULL;
-constexpr ULONGLONG kBleCaseExpiryMs = 600000ULL;
+constexpr ULONGLONG kBleCaseExpiryMs = 1800000ULL;  // Retain last seen case % for 30 min
 constexpr ULONGLONG kNegativeGattBasExpiryMs = 60000ULL;
 constexpr ULONGLONG kHidppCacheExpiryMs = 30000ULL;
 constexpr uint8_t kHidppSwId = 0x0BU;

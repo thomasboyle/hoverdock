@@ -147,6 +147,13 @@ void TestAppleBleContinuityProximityDecoding() {
     EXPECT(decoded.leftPercent == 90);
     EXPECT(decoded.rightPercent == -1 && decoded.casePercent == -1);
 
+    // Non-zero even mode byte (p[2]=0x02) must still decode (only 0x00 pairing mode is rejected).
+    std::array<uint8_t, 27> mode2Pkt = flippedPkt;
+    mode2Pkt[2] = 0x02U;
+    EXPECT(ParseAppleProximityBattery(mode2Pkt.data(), mode2Pkt.size(), decoded) && decoded.casePercent == 60);
+    mode2Pkt[2] = 0x00U;
+    EXPECT(!ParseAppleProximityBattery(mode2Pkt.data(), mode2Pkt.size(), decoded));
+
     // 15-byte 0x07/0x0F MAC-address frame and non-Proximity packets rejected cleanly.
     std::array<uint8_t, 17> macOnlyPkt{};
     macOnlyPkt[0] = 0x07U;
