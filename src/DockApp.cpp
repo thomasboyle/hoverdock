@@ -3684,9 +3684,6 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
         } else if (branch == 1) {
             FinishDrag(point);
         } else {
-            if (GetCapture() == m_inputWindow) {
-                ReleaseCapture();
-            }
             ActivatePressedApp();
         }
         if (GetCapture() == m_inputWindow) {
@@ -13004,6 +13001,11 @@ void DockApp::ActivatePressedApp() {
     m_suppressDragUntilRelease = true;
     m_launchClickInProgress = true;
     ClearPressState();
+    // Release capture only AFTER ClearPressState (ReleaseCapture synchronously
+    // sends WM_CAPTURECHANGED, which would clear m_pressedIcon if called earlier).
+    if (GetCapture() == m_inputWindow) {
+        ReleaseCapture();
+    }
     struct LaunchClickGuard {
         DockApp* app;
         ~LaunchClickGuard() { app->m_launchClickInProgress = false; }
