@@ -4641,11 +4641,20 @@ void DockApp::PaintQsLiveOverlays(uint8_t* pixels, int width, int height, float 
                 discR - ringStroke * 0.55F, ringStroke, pct,
                 ringColor.r, ringColor.g, ringColor.b, 0.98F,
                 m_qsBatteryStatusInkR, m_qsBatteryStatusInkG, m_qsBatteryStatusInkB, 0.22F);
+            auto toGlyphStyle = [](peripheral_battery::AirPodsStyle s) noexcept {
+                switch (s) {
+                case peripheral_battery::AirPodsStyle::Normal: return battery_glyph::AirPodsGlyphStyle::Normal;
+                case peripheral_battery::AirPodsStyle::Gen3: return battery_glyph::AirPodsGlyphStyle::Gen3;
+                case peripheral_battery::AirPodsStyle::Max: return battery_glyph::AirPodsGlyphStyle::Max;
+                default: return battery_glyph::AirPodsGlyphStyle::Pro;
+                }
+            };
             if (primary != nullptr &&
                 (primary->kind == peripheral_battery::PeripheralKind::AirPods ||
                  primary->kind == peripheral_battery::PeripheralKind::BeatsEarbuds)) {
                 battery_glyph::PaintAirPodsPairGlyph(pixels, width, height, cx, cy,
-                    discR * 0.52F, m_qsBatteryStatusInkR, m_qsBatteryStatusInkG, m_qsBatteryStatusInkB, 0.94F);
+                    discR * 0.56F, m_qsBatteryStatusInkR, m_qsBatteryStatusInkG, m_qsBatteryStatusInkB,
+                    0.94F, toGlyphStyle(primary->ResolvedAirPodsStyle()));
             } else if (primary != nullptr &&
                 primary->kind == peripheral_battery::PeripheralKind::AirPodsMax) {
                 battery_glyph::PaintAirPodsMaxGlyph(pixels, width, height, cx, cy,
@@ -7829,6 +7838,15 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
                 return std::wstring(buf, n + 1U);
             };
 
+            auto toAirPodsGlyphStyle = [](peripheral_battery::AirPodsStyle s) noexcept {
+                switch (s) {
+                case peripheral_battery::AirPodsStyle::Normal: return battery_glyph::AirPodsGlyphStyle::Normal;
+                case peripheral_battery::AirPodsStyle::Gen3: return battery_glyph::AirPodsGlyphStyle::Gen3;
+                case peripheral_battery::AirPodsStyle::Max: return battery_glyph::AirPodsGlyphStyle::Max;
+                default: return battery_glyph::AirPodsGlyphStyle::Pro;
+                }
+            };
+
             constexpr size_t kMaxBatteryCards = 8U;
             const size_t shown = std::min(snap.devices.size(), kMaxBatteryCards);
             const LONG cardGap = P(8.0F);
@@ -7848,9 +7866,10 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
                         const LONG innerR = devCard.right - P(12.0F);
                         const LONG hdrCy = devCard.top + headerH / 2L + P(2.0F);
                         const float hdrIconR = std::max(7.5F, static_cast<float>(P(9.0F)));
+                        const auto podStyle = toAirPodsGlyphStyle(dev.ResolvedAirPodsStyle());
                         battery_glyph::PaintAirPodsPairGlyph(pixels, width, height,
                             static_cast<float>(innerL) + hdrIconR, static_cast<float>(hdrCy),
-                            hdrIconR, inkR, inkG, inkB, 0.92F);
+                            hdrIconR, inkR, inkG, inkB, 0.92F, podStyle);
                         const wchar_t* badge = peripheral_battery::FormatDeviceSubtitle(dev);
                         const LONG badgeW = P(92.0F);
                         const LONG nameL = innerL + static_cast<LONG>(std::lround(hdrIconR * 2.0F)) + P(8.0F);
@@ -7896,13 +7915,13 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
                             const float glyphAlpha = avail ? 0.92F : 0.36F;
                             if (col == 0) {
                                 battery_glyph::PaintAirPodBudGlyph(pixels, width, height,
-                                    colCx, ringCy, ringR * 0.50F, true, inkR, inkG, inkB, glyphAlpha);
+                                    colCx, ringCy, ringR * 0.52F, true, inkR, inkG, inkB, glyphAlpha, podStyle);
                             } else if (col == 1) {
                                 battery_glyph::PaintAirPodBudGlyph(pixels, width, height,
-                                    colCx, ringCy, ringR * 0.50F, false, inkR, inkG, inkB, glyphAlpha);
+                                    colCx, ringCy, ringR * 0.52F, false, inkR, inkG, inkB, glyphAlpha, podStyle);
                             } else {
                                 battery_glyph::PaintAirPodsCaseGlyph(pixels, width, height,
-                                    colCx, ringCy, ringR * 0.50F, inkR, inkG, inkB, glyphAlpha);
+                                    colCx, ringCy, ringR * 0.52F, inkR, inkG, inkB, glyphAlpha, podStyle);
                             }
                             if (slot.charging) {
                                 // Charging lightning bolt badge at bottom of ring.

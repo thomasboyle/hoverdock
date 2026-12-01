@@ -11,6 +11,13 @@
 
 namespace battery_glyph {
 
+enum class AirPodsGlyphStyle : uint8_t {
+    Normal = 0, // AirPods 1 / 2 (slender long stem)
+    Gen3,       // AirPods 3 / 4 (short stem, contoured head, no silicone tip)
+    Pro,        // AirPods Pro 1 / 2 / 3 (two-tone tilted housing + silicone ear tip + short stem)
+    Max,        // AirPods Max (over-ear arch + tall rounded earcups)
+};
+
 namespace detail {
 
 inline constexpr float kPi = 3.14159265F;
@@ -87,21 +94,52 @@ inline void BlendPremulByte(uint8_t* px, uint32_t r, uint32_t g, uint32_t b, uin
     return std::min(d1, std::min(d2, d3)) * s;
 }
 
-[[nodiscard]] inline float SdAirPodBud(float px, float py, float r, float invR, float sign) noexcept {
-    const float nx = (px * invR) * sign, ny = py * invR;
-    const float head = SdEllipse(nx, ny, -0.02F, -0.34F, 0.44F, 0.36F);
-    const float tip = SdCircle(nx, ny, 0.30F, -0.36F, 0.22F);
-    const float stem = SdSegment(nx, ny, -0.22F, -0.18F, -0.22F, 0.68F) - 0.135F;
-    return std::min(std::min(head, tip), stem) * r;
+// Canonical LEFT-bud SDFs (sign = +1 -> ear tip points LEFT (-X), stem on RIGHT (+X);
+// sign = -1 mirrors for RIGHT bud -> ear tip points RIGHT (+X), stem on LEFT (-X)).
+struct TwoToneSdf {
+    float primary = 1e6F;    // Full-ink body + stem
+    float secondary = 1e6F;  // Mid-tone accent (silicone ear tip on Pro / cushion on Max)
+};
+
+[[nodiscard]] inline TwoToneSdf EvalAirPodBud(float px, float py, float r, float invR,
+    float sign, AirPodsGlyphStyle style) noexcept {
+    const float nx = (px * invR) * sign;
+    const float ny = py * invR;
+    if (style == AirPodsGlyphStyle::Pro) {
+        // Matches macOS SF Symbols `airpodspro`: tilted oval housing + vent cutout +
+        // short vertical inner stem + separated two-tone silicone ear tip pointing down-outward.
+        const float housing = SdSegment(nx, ny, -0.10F, -0.06F, 0.22F, -0.34F) - 0.30F;
+        const float vent = SdSegment(nx, ny, 0.08F, -0.26F, 0.24F, -0.38F) - 0.048F;
+        const float stem = SdSegment(nx, ny, 0.20F, 0.06F, 0.20F, 0.64F) - 0.135F;
+        const float body = std::min(std::max(housing, -vent), stem);
+        // Silicone ear tip protruding down-left with a clean separation gap from housing.
+        const float tipRaw = SdSegment(nx, ny, -0.34F, 0.04F, -0.44F, 0.10F) - 0.235F;
+        const float tip = std::max(tipRaw, -(housing - 0.075F));
+        return {body * r, tip * r};
+    }
+    if (style == AirPodsGlyphStyle::Gen3) {
+        // AirPods 3 / 4: shorter contoured housing facing outward + short stem (no silicone tip).
+        const float head = SdSegment(nx, ny, -0.24F, -0.16F, 0.14F, -0.34F) - 0.27F;
+        const float vent = SdSegment(nx, ny, 0.02F, -0.28F, 0.16F, -0.36F) - 0.042F;
+        const float stem = SdSegment(nx, ny, 0.18F, -0.04F, 0.18F, 0.62F) - 0.12F;
+        return {std::min(std::max(head, -vent), stem) * r, 1e6F};
+    }
+    // AirPods 1 / 2 (Normal): upright rounded head facing outward + long slender stem.
+    const float head = SdEllipse(nx, ny, -0.08F, -0.34F, 0.36F, 0.32F);
+    const float nozzle = SdCircle(nx, ny, -0.34F, -0.32F, 0.19F);
+    const float vent = SdSegment(nx, ny, -0.04F, -0.34F, 0.08F, -0.34F) - 0.038F;
+    const float stem = SdSegment(nx, ny, 0.16F, -0.18F, 0.16F, 0.76F) - 0.105F;
+    return {std::min(std::max(std::min(head, nozzle), -vent), stem) * r, 1e6F};
 }
 
-template <typename SdfFn>
-inline void RasterizeMonoSdf(uint8_t* dest, int width, int height,
+template <typename EvalFn>
+inline void RasterizeTwoToneSdf(uint8_t* dest, int width, int height,
     float cx, float cy, float span, uint8_t r, uint8_t g, uint8_t b, float alpha,
-    SdfFn&& evalSdf) noexcept {
+    EvalFn&& eval) noexcept {
     if (dest == nullptr || width <= 0 || height <= 0 || span <= 1.0F) return;
-    const uint32_t alphaScale = AlphaToByte(alpha);
-    if (alphaScale == 0U) return;
+    const uint32_t alphaPrimary = AlphaToByte(alpha);
+    const uint32_t alphaSecondary = AlphaToByte(alpha * 0.56F);
+    if (alphaPrimary == 0U) return;
     const int minX = std::max(0, static_cast<int>(std::floor(cx - span)));
     const int maxX = std::min(width - 1, static_cast<int>(std::ceil(cx + span)));
     const int minY = std::max(0, static_cast<int>(std::floor(cy - span)));
@@ -110,13 +148,26 @@ inline void RasterizeMonoSdf(uint8_t* dest, int width, int height,
         const float py = static_cast<float>(y) + 0.5F - cy;
         uint8_t* row = dest + static_cast<size_t>(y) * static_cast<size_t>(width) * 4U;
         for (int x = minX; x <= maxX; ++x) {
-            const uint32_t cov = CovToByte(SdfCoverage(evalSdf(static_cast<float>(x) + 0.5F - cx, py)));
-            if (cov != 0U) {
-                BlendPremulByte(row + static_cast<size_t>(x) * 4U, r, g, b,
-                    alphaScale == 255U ? cov : Div255Round(cov * alphaScale));
+            const TwoToneSdf sd = eval(static_cast<float>(x) + 0.5F - cx, py);
+            const uint32_t c1 = CovToByte(SdfCoverage(sd.primary));
+            const uint32_t c2 = sd.secondary < 1e4F ? CovToByte(SdfCoverage(sd.secondary)) : 0U;
+            uint8_t* dst = row + static_cast<size_t>(x) * 4U;
+            if (c2 != 0U && alphaSecondary != 0U) {
+                BlendPremulByte(dst, r, g, b, Div255Round(c2 * alphaSecondary));
+            }
+            if (c1 != 0U) {
+                BlendPremulByte(dst, r, g, b, alphaPrimary == 255U ? c1 : Div255Round(c1 * alphaPrimary));
             }
         }
     }
+}
+
+template <typename SdfFn>
+inline void RasterizeMonoSdf(uint8_t* dest, int width, int height,
+    float cx, float cy, float span, uint8_t r, uint8_t g, uint8_t b, float alpha,
+    SdfFn&& evalSdf) noexcept {
+    RasterizeTwoToneSdf(dest, width, height, cx, cy, span, r, g, b, alpha,
+        [&](float px, float py) noexcept { return TwoToneSdf{evalSdf(px, py), 1e6F}; });
 }
 
 }  // namespace detail
@@ -273,30 +324,41 @@ inline void PaintChargingBolt(uint8_t* dest, int width, int height,
 
 inline void PaintAirPodBudGlyph(uint8_t* dest, int width, int height,
     float cx, float cy, float radius, bool leftSide,
-    uint8_t r, uint8_t g, uint8_t b, float alpha = 0.95F) noexcept {
+    uint8_t r, uint8_t g, uint8_t b, float alpha = 0.95F,
+    AirPodsGlyphStyle style = AirPodsGlyphStyle::Pro) noexcept {
     if (radius <= 2.0F) return;
     const float invR = 1.0F / radius, sign = leftSide ? 1.0F : -1.0F;
-    detail::RasterizeMonoSdf(dest, width, height, cx, cy, radius + 2.0F, r, g, b, alpha,
-        [&](float px, float py) noexcept { return detail::SdAirPodBud(px, py, radius, invR, sign); });
+    detail::RasterizeTwoToneSdf(dest, width, height, cx, cy, radius + 2.0F, r, g, b, alpha,
+        [&](float px, float py) noexcept { return detail::EvalAirPodBud(px, py, radius, invR, sign, style); });
 }
 
 inline void PaintAirPodsPairGlyph(uint8_t* dest, int width, int height,
-    float cx, float cy, float radius, uint8_t r, uint8_t g, uint8_t b, float alpha = 0.95F) noexcept {
+    float cx, float cy, float radius, uint8_t r, uint8_t g, uint8_t b, float alpha = 0.95F,
+    AirPodsGlyphStyle style = AirPodsGlyphStyle::Pro) noexcept {
     if (radius <= 2.0F) return;
-    const float off = radius * 0.44F, subR = radius * 0.78F, invSubR = 1.0F / subR;
-    detail::RasterizeMonoSdf(dest, width, height, cx, cy, radius + 2.0F, r, g, b, alpha,
+    const float off = radius * (style == AirPodsGlyphStyle::Pro ? 0.50F : 0.46F);
+    const float subR = radius * 0.78F, invSubR = 1.0F / subR;
+    detail::RasterizeTwoToneSdf(dest, width, height, cx, cy, radius * 1.15F + 2.0F, r, g, b, alpha,
         [&](float px, float py) noexcept {
-            return std::min(detail::SdAirPodBud(px + off, py, subR, invSubR, 1.0F),
-                            detail::SdAirPodBud(px - off, py, subR, invSubR, -1.0F));
+            const detail::TwoToneSdf left = detail::EvalAirPodBud(px + off, py, subR, invSubR, 1.0F, style);
+            const detail::TwoToneSdf right = detail::EvalAirPodBud(px - off, py, subR, invSubR, -1.0F, style);
+            return detail::TwoToneSdf{std::min(left.primary, right.primary),
+                                      std::min(left.secondary, right.secondary)};
         });
 }
 
 inline void PaintAirPodsCaseGlyph(uint8_t* dest, int width, int height,
-    float cx, float cy, float radius, uint8_t r, uint8_t g, uint8_t b, float alpha = 0.95F) noexcept {
+    float cx, float cy, float radius, uint8_t r, uint8_t g, uint8_t b, float alpha = 0.95F,
+    AirPodsGlyphStyle style = AirPodsGlyphStyle::Pro) noexcept {
     if (radius <= 2.0F) return;
+    const bool tallNormalCase = (style == AirPodsGlyphStyle::Normal);
     const float stroke = std::max(1.1F, radius * 0.14F);
-    const float halfW = radius * 0.78F, halfH = radius * 0.62F, cornerR = radius * 0.28F;
-    const float seamY = -halfH * 0.28F, ledY = halfH * 0.22F, ledR = std::max(1.0F, radius * 0.11F);
+    const float halfW = radius * (tallNormalCase ? 0.56F : 0.80F);
+    const float halfH = radius * (tallNormalCase ? 0.76F : 0.58F);
+    const float cornerR = radius * 0.27F;
+    const float seamY = -halfH * (tallNormalCase ? 0.34F : 0.24F);
+    const float ledY = halfH * 0.22F;
+    const float ledR = std::max(1.0F, radius * 0.105F);
     detail::RasterizeMonoSdf(dest, width, height, cx, cy, radius + 2.0F, r, g, b, alpha,
         [&](float px, float py) noexcept {
             const float frame = std::abs(detail::SdRoundedBox(px, py, halfW, halfH, cornerR) + stroke * 0.5F) - stroke * 0.5F;
@@ -311,14 +373,16 @@ inline void PaintAirPodsMaxGlyph(uint8_t* dest, int width, int height,
     const float stroke = std::max(1.15F, radius * 0.14F), bandR = radius * 0.68F;
     const float cupW = radius * 0.24F, cupH = radius * 0.40F, cupR = radius * 0.16F;
     const float cupX = bandR - cupW * 0.25F, cupY = radius * 0.28F;
-    detail::RasterizeMonoSdf(dest, width, height, cx, cy, radius + 2.0F, r, g, b, alpha,
+    detail::RasterizeTwoToneSdf(dest, width, height, cx, cy, radius + 2.0F, r, g, b, alpha,
         [&](float px, float py) noexcept {
             const float bandY = py + radius * 0.06F;
             const float arch = py <= radius * 0.06F
                 ? (std::abs(std::sqrt(px * px + bandY * bandY) - bandR) - stroke * 0.5F) : 1e6F;
             const float lCup = detail::SdRoundedBox(px + cupX, py - cupY, cupW, cupH, cupR);
             const float rCup = detail::SdRoundedBox(px - cupX, py - cupY, cupW, cupH, cupR);
-            return std::min(arch, std::min(lCup, rCup));
+            const float lPad = detail::SdRoundedBox(px + cupX - cupW * 0.55F, py - cupY, cupW * 0.45F, cupH * 0.78F, cupR * 0.6F);
+            const float rPad = detail::SdRoundedBox(px - cupX + cupW * 0.55F, py - cupY, cupW * 0.45F, cupH * 0.78F, cupR * 0.6F);
+            return detail::TwoToneSdf{std::min(arch, std::min(lCup, rCup)), std::min(lPad, rPad)};
         });
 }
 

@@ -45,7 +45,8 @@ constexpr DEVPROPKEY kDevKeyBtAddress = {{0x2BD67D8B, 0x8BEB, 0x48D5, {0x87, 0xE
 constexpr DEVPROPKEY kDevKeyBtClassOfDevice = {{0x2BD67D8B, 0x8BEB, 0x48D5, {0x87, 0xE0, 0x6C, 0xDA, 0x34, 0x28, 0x04, 0x0A}}, 10};
 constexpr DEVPROPKEY kDevKeyAepIsConnected = {{0x83DA6326, 0x97A6, 0x4088, {0x94, 0x53, 0xA1, 0x92, 0x3F, 0x57, 0x3B, 0x29}}, 15};
 
-constexpr ULONGLONG kBleBeaconExpiryMs = 60000ULL;
+constexpr ULONGLONG kBlePodExpiryMs = 60000ULL;
+constexpr ULONGLONG kBleCaseExpiryMs = 600000ULL;
 constexpr ULONGLONG kNegativeGattBasExpiryMs = 60000ULL;
 constexpr ULONGLONG kHidppCacheExpiryMs = 30000ULL;
 constexpr uint8_t kHidppSwId = 0x0BU;
@@ -783,8 +784,6 @@ void CollectXInputWireless(std::vector<PeripheralBatteryDevice>& devices) {
     }
 }
 
-struct CachedBleBeacon { AppleProximityBattery data{}; ULONGLONG seenAt = 0; };
-
 struct BatteryEngine {
     std::mutex mutex;
     std::condition_variable cv;
@@ -794,7 +793,7 @@ struct BatteryEngine {
     UINT notifyMsg = 0;
     PeripheralBatterySnapshot published;
     std::mutex bleMutex;
-    std::unordered_map<uint16_t, CachedBleBeacon> bleBeacons;
+    std::unordered_map<uint16_t, AccumulatedAppleBeacon> bleBeacons;
     std::thread worker;
 };
 
@@ -837,13 +836,8 @@ private:
                         bool changed = false;
                         {
                             std::lock_guard<std::mutex> lock(eng.bleMutex);
-                            CachedBleBeacon& slot = eng.bleBeacons[parsed.productId];
-                            changed = slot.seenAt == 0ULL ||
-                                slot.data.leftPercent != parsed.leftPercent || slot.data.rightPercent != parsed.rightPercent ||
-                                slot.data.casePercent != parsed.casePercent || slot.data.leftCharging != parsed.leftCharging ||
-                                slot.data.rightCharging != parsed.rightCharging || slot.data.caseCharging != parsed.caseCharging ||
-                                slot.data.lidOpen != parsed.lidOpen;
-                            slot = {parsed, GetTickCount64()};
+                            changed = MergeAppleProximityBeacon(
+                                eng.bleBeacons[parsed.productId], parsed, GetTickCount64());
                         }
                         if (changed) {
                             { std::lock_guard<std::mutex> lock(eng.mutex); eng.bleDirty = true; }
@@ -968,8 +962,12 @@ void WorkerLoop() {
             const ULONGLONG now = GetTickCount64();
             std::lock_guard<std::mutex> lock(eng.bleMutex);
             for (auto it = eng.bleBeacons.begin(); it != eng.bleBeacons.end();) {
-                if (now - it->second.seenAt > kBleBeaconExpiryMs) it = eng.bleBeacons.erase(it);
-                else { activeBeacons.push_back(it->second.data); ++it; }
+                if (!PruneAppleBeacon(it->second, now, kBlePodExpiryMs, kBleCaseExpiryMs)) {
+                    it = eng.bleBeacons.erase(it);
+                } else {
+                    activeBeacons.push_back(it->second.data);
+                    ++it;
+                }
             }
         }
 

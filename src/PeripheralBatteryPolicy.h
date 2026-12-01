@@ -38,6 +38,14 @@ enum class PeripheralKind : uint8_t {
     Mouse, Keyboard, Trackpad, Gamepad, Speaker, Pen,
 };
 
+// Visual AirPods silhouette family for model-accurate icons.
+enum class AirPodsStyle : uint8_t {
+    Normal = 0, // AirPods 1 / 2 (slender long stem, tall vertical case)
+    Gen3,       // AirPods 3 / 4 (short contoured stem, wide horizontal case)
+    Pro,        // AirPods Pro 1 / 2 / 3 (angled housing + silicone ear tip + short stem, wide case)
+    Max,        // AirPods Max (over-ear arch headband + tall rounded earcups)
+};
+
 enum class BatterySource : uint8_t {
     Unknown = 0, AppleAap, AppleBleBeacon, BluetoothPnp,
     BluetoothGatt, WirelessXInput, WirelessHid,
@@ -50,35 +58,36 @@ struct AirPodsModelSpec {
     const wchar_t* name = L"AirPods";
     PeripheralKind kind = PeripheralKind::AirPods;
     bool hasSplitPods = true;
+    AirPodsStyle style = AirPodsStyle::Normal;
 };
 
 // Apple Bluetooth Product IDs (Vendor ID 0x004C).
 inline constexpr AirPodsModelSpec kAppleAudioModels[] = {
-    {0x2002U, L"AirPods", PeripheralKind::AirPods, true},
-    {0x200FU, L"AirPods (2nd gen)", PeripheralKind::AirPods, true},
-    {0x2013U, L"AirPods (3rd gen)", PeripheralKind::AirPods, true},
-    {0x2019U, L"AirPods 4", PeripheralKind::AirPods, true},
-    {0x201BU, L"AirPods 4 (ANC)", PeripheralKind::AirPods, true},
-    {0x200EU, L"AirPods Pro", PeripheralKind::AirPods, true},
-    {0x2014U, L"AirPods Pro 2", PeripheralKind::AirPods, true},
-    {0x2024U, L"AirPods Pro 2", PeripheralKind::AirPods, true},
-    {0x2027U, L"AirPods Pro 3", PeripheralKind::AirPods, true},
-    {0x200AU, L"AirPods Max", PeripheralKind::AirPodsMax, false},
-    {0x201FU, L"AirPods Max", PeripheralKind::AirPodsMax, false},
-    {0x200BU, L"Powerbeats Pro", PeripheralKind::BeatsEarbuds, true},
-    {0x201DU, L"Powerbeats Pro 2", PeripheralKind::BeatsEarbuds, true},
-    {0x2012U, L"Beats Fit Pro", PeripheralKind::BeatsEarbuds, true},
-    {0x2011U, L"Beats Studio Buds", PeripheralKind::BeatsEarbuds, true},
-    {0x2016U, L"Beats Studio Buds +", PeripheralKind::BeatsEarbuds, true},
-    {0x2026U, L"Beats Solo Buds", PeripheralKind::BeatsEarbuds, true},
-    {0x2010U, L"Beats Flex", PeripheralKind::Headphones, false},
-    {0x2003U, L"Powerbeats 3", PeripheralKind::Headphones, false},
-    {0x200DU, L"Powerbeats 4", PeripheralKind::Headphones, false},
-    {0x2006U, L"Beats Solo3", PeripheralKind::Headphones, false},
-    {0x200CU, L"Beats Solo Pro", PeripheralKind::Headphones, false},
-    {0x2009U, L"Beats Studio3", PeripheralKind::Headphones, false},
-    {0x2017U, L"Beats Studio Pro", PeripheralKind::Headphones, false},
-    {0x2025U, L"Beats Solo 4", PeripheralKind::Headphones, false},
+    {0x2002U, L"AirPods", PeripheralKind::AirPods, true, AirPodsStyle::Normal},
+    {0x200FU, L"AirPods (2nd gen)", PeripheralKind::AirPods, true, AirPodsStyle::Normal},
+    {0x2013U, L"AirPods (3rd gen)", PeripheralKind::AirPods, true, AirPodsStyle::Gen3},
+    {0x2019U, L"AirPods 4", PeripheralKind::AirPods, true, AirPodsStyle::Gen3},
+    {0x201BU, L"AirPods 4 (ANC)", PeripheralKind::AirPods, true, AirPodsStyle::Gen3},
+    {0x200EU, L"AirPods Pro", PeripheralKind::AirPods, true, AirPodsStyle::Pro},
+    {0x2014U, L"AirPods Pro 2", PeripheralKind::AirPods, true, AirPodsStyle::Pro},
+    {0x2024U, L"AirPods Pro 2", PeripheralKind::AirPods, true, AirPodsStyle::Pro},
+    {0x2027U, L"AirPods Pro 3", PeripheralKind::AirPods, true, AirPodsStyle::Pro},
+    {0x200AU, L"AirPods Max", PeripheralKind::AirPodsMax, false, AirPodsStyle::Max},
+    {0x201FU, L"AirPods Max", PeripheralKind::AirPodsMax, false, AirPodsStyle::Max},
+    {0x200BU, L"Powerbeats Pro", PeripheralKind::BeatsEarbuds, true, AirPodsStyle::Pro},
+    {0x201DU, L"Powerbeats Pro 2", PeripheralKind::BeatsEarbuds, true, AirPodsStyle::Pro},
+    {0x2012U, L"Beats Fit Pro", PeripheralKind::BeatsEarbuds, true, AirPodsStyle::Pro},
+    {0x2011U, L"Beats Studio Buds", PeripheralKind::BeatsEarbuds, true, AirPodsStyle::Pro},
+    {0x2016U, L"Beats Studio Buds +", PeripheralKind::BeatsEarbuds, true, AirPodsStyle::Pro},
+    {0x2026U, L"Beats Solo Buds", PeripheralKind::BeatsEarbuds, true, AirPodsStyle::Pro},
+    {0x2010U, L"Beats Flex", PeripheralKind::Headphones, false, AirPodsStyle::Normal},
+    {0x2003U, L"Powerbeats 3", PeripheralKind::Headphones, false, AirPodsStyle::Normal},
+    {0x200DU, L"Powerbeats 4", PeripheralKind::Headphones, false, AirPodsStyle::Normal},
+    {0x2006U, L"Beats Solo3", PeripheralKind::Headphones, false, AirPodsStyle::Max},
+    {0x200CU, L"Beats Solo Pro", PeripheralKind::Headphones, false, AirPodsStyle::Max},
+    {0x2009U, L"Beats Studio3", PeripheralKind::Headphones, false, AirPodsStyle::Max},
+    {0x2017U, L"Beats Studio Pro", PeripheralKind::Headphones, false, AirPodsStyle::Max},
+    {0x2025U, L"Beats Solo 4", PeripheralKind::Headphones, false, AirPodsStyle::Max},
 };
 
 [[nodiscard]] inline const AirPodsModelSpec* LookupAppleAudioModel(uint16_t productId) noexcept {
@@ -87,6 +96,9 @@ inline constexpr AirPodsModelSpec kAppleAudioModels[] = {
     }
     return nullptr;
 }
+
+[[nodiscard]] inline AirPodsStyle ResolveAirPodsStyle(uint16_t vendorId, uint16_t productId,
+    PeripheralKind kind, std::wstring_view name) noexcept;
 
 [[nodiscard]] inline constexpr wchar_t AsciiLower(wchar_t ch) noexcept {
     return (ch >= L'A' && ch <= L'Z') ? static_cast<wchar_t>(ch + (L'a' - L'A')) : ch;
@@ -162,6 +174,26 @@ inline constexpr AirPodsModelSpec kAppleAudioModels[] = {
         if (ContainsAsciiI(name, needle)) return true;
     }
     return false;
+}
+
+[[nodiscard]] inline AirPodsStyle ResolveAirPodsStyle(uint16_t vendorId, uint16_t productId,
+    PeripheralKind kind, std::wstring_view name) noexcept {
+    if (vendorId == kAppleVendorId) {
+        if (const AirPodsModelSpec* spec = LookupAppleAudioModel(productId)) return spec->style;
+    }
+    if (kind == PeripheralKind::AirPodsMax || ContainsAsciiI(name, L"airpods max")) {
+        return AirPodsStyle::Max;
+    }
+    if (kind == PeripheralKind::BeatsEarbuds || ContainsAsciiI(name, L"airpods pro") ||
+        ContainsAsciiI(name, L"pro 2") || ContainsAsciiI(name, L"pro 3")) {
+        return AirPodsStyle::Pro;
+    }
+    if (ContainsAsciiI(name, L"airpods 3") || ContainsAsciiI(name, L"airpods (3") ||
+        ContainsAsciiI(name, L"airpods 4") || ContainsAsciiI(name, L"3rd gen") ||
+        ContainsAsciiI(name, L"4th gen")) {
+        return AirPodsStyle::Gen3;
+    }
+    return AirPodsStyle::Normal;
 }
 
 // Classify a wireless peripheral from VID/PID, Bluetooth Class of Device, and name (zero heap allocs).
@@ -293,6 +325,10 @@ struct PeripheralBatteryDevice {
 
     [[nodiscard]] bool AnyCharging() const noexcept {
         return hasSplitPods ? (leftCharging || rightCharging || caseCharging || charging) : charging;
+    }
+
+    [[nodiscard]] AirPodsStyle ResolvedAirPodsStyle() const noexcept {
+        return ResolveAirPodsStyle(vendorId, productId, kind, name);
     }
 
     bool operator==(const PeripheralBatteryDevice&) const = default;
@@ -563,6 +599,82 @@ inline void ApplyAapBattery(PeripheralBatteryDevice& dev, const AppleAapBattery&
     }
 }
 
+// Merge a new BLE Continuity beacon into a per-model accumulator without
+// overwriting valid Left/Right/Case levels when a subsequent packet omits a
+// component (e.g., AirPods Pro 2 buds broadcast case=0x0F while the MagSafe
+// case broadcasts left=0x0F, right=0x0F, case=70% on its own schedule).
+struct AccumulatedAppleBeacon {
+    AppleProximityBattery data{};
+    uint64_t leftSeenAt = 0;
+    uint64_t rightSeenAt = 0;
+    uint64_t caseSeenAt = 0;
+    uint64_t lastSeenAt = 0;
+};
+
+inline bool MergeAppleProximityBeacon(AccumulatedAppleBeacon& acc,
+    const AppleProximityBattery& incoming, uint64_t nowMs) noexcept {
+    bool changed = acc.lastSeenAt == 0ULL;
+    acc.data.productId = incoming.productId;
+    acc.data.modelName = incoming.modelName;
+    acc.data.kind = incoming.kind;
+    acc.data.hasSplitPods = incoming.hasSplitPods;
+    acc.data.rssi = std::max(acc.data.rssi == 0 ? incoming.rssi : acc.data.rssi, incoming.rssi);
+    if (acc.lastSeenAt == 0ULL || nowMs - acc.lastSeenAt > 3000ULL) {
+        acc.data.rssi = incoming.rssi;
+    }
+    if (acc.data.lidOpen != incoming.lidOpen && (incoming.casePercent >= 0 || incoming.lidOpen)) {
+        acc.data.lidOpen = incoming.lidOpen;
+        changed = true;
+    }
+    if (incoming.leftPercent >= 0) {
+        if (acc.data.leftPercent != incoming.leftPercent || acc.data.leftCharging != incoming.leftCharging) {
+            changed = true;
+        }
+        acc.data.leftPercent = incoming.leftPercent;
+        acc.data.leftCharging = incoming.leftCharging;
+        acc.data.leftInEar = incoming.leftInEar;
+        acc.leftSeenAt = nowMs;
+    }
+    if (incoming.rightPercent >= 0) {
+        if (acc.data.rightPercent != incoming.rightPercent || acc.data.rightCharging != incoming.rightCharging) {
+            changed = true;
+        }
+        acc.data.rightPercent = incoming.rightPercent;
+        acc.data.rightCharging = incoming.rightCharging;
+        acc.data.rightInEar = incoming.rightInEar;
+        acc.rightSeenAt = nowMs;
+    }
+    if (incoming.casePercent >= 0) {
+        if (acc.data.casePercent != incoming.casePercent || acc.data.caseCharging != incoming.caseCharging) {
+            changed = true;
+        }
+        acc.data.casePercent = incoming.casePercent;
+        acc.data.caseCharging = incoming.caseCharging;
+        acc.caseSeenAt = nowMs;
+    }
+    acc.lastSeenAt = nowMs;
+    return changed;
+}
+
+// Expire stale components independently (buds: 60 s; case: 10 min since closed
+// cases sleep or broadcast infrequently). Returns false when nothing remains.
+inline bool PruneAppleBeacon(AccumulatedAppleBeacon& acc, uint64_t nowMs,
+    uint64_t podExpiryMs = 60000ULL, uint64_t caseExpiryMs = 600000ULL) noexcept {
+    if (acc.data.leftPercent >= 0 && nowMs - acc.leftSeenAt > podExpiryMs) {
+        acc.data.leftPercent = -1;
+        acc.data.leftCharging = false;
+    }
+    if (acc.data.rightPercent >= 0 && nowMs - acc.rightSeenAt > podExpiryMs) {
+        acc.data.rightPercent = -1;
+        acc.data.rightCharging = false;
+    }
+    if (acc.data.casePercent >= 0 && nowMs - acc.caseSeenAt > caseExpiryMs) {
+        acc.data.casePercent = -1;
+        acc.data.caseCharging = false;
+    }
+    return acc.data.leftPercent >= 0 || acc.data.rightPercent >= 0 || acc.data.casePercent >= 0;
+}
+
 inline void ApplyBleProximityBattery(PeripheralBatteryDevice& dev,
     const AppleProximityBattery& ble, bool overwriteAap = false) noexcept {
     if (!overwriteAap && dev.source == BatterySource::AppleAap) {
@@ -577,9 +689,9 @@ inline void ApplyBleProximityBattery(PeripheralBatteryDevice& dev,
     if (dev.kind == PeripheralKind::Unknown || dev.kind == PeripheralKind::Headphones) dev.kind = ble.kind;
     dev.hasSplitPods = ble.hasSplitPods;
     if (ble.hasSplitPods) {
-        dev.leftPercent = ble.leftPercent; dev.rightPercent = ble.rightPercent; dev.casePercent = ble.casePercent;
-        dev.leftCharging = ble.leftCharging; dev.rightCharging = ble.rightCharging; dev.caseCharging = ble.caseCharging;
-        dev.leftInEar = ble.leftInEar; dev.rightInEar = ble.rightInEar;
+        if (ble.leftPercent >= 0) { dev.leftPercent = ble.leftPercent; dev.leftCharging = ble.leftCharging; dev.leftInEar = ble.leftInEar; }
+        if (ble.rightPercent >= 0) { dev.rightPercent = ble.rightPercent; dev.rightCharging = ble.rightCharging; dev.rightInEar = ble.rightInEar; }
+        if (ble.casePercent >= 0) { dev.casePercent = ble.casePercent; dev.caseCharging = ble.caseCharging; }
         if (const int s = dev.SummaryPercent(); s >= 0) dev.batteryPercent = s;
         dev.charging = dev.leftCharging || dev.rightCharging;
     } else if (ble.leftPercent >= 0) {

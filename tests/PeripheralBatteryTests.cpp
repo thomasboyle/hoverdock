@@ -418,6 +418,66 @@ void TestBatteryModuleLayoutAndGlyphs() {
     // Nearby AirPods with lid closed (in-ear, strong RSSI) also surface even with no PnP entry.
     const auto nearbyOnly = MergePeripheralDevices({}, {inEarBeacon});
     EXPECT(nearbyOnly.size() == 1U && nearbyOnly[0].leftPercent == 90 && nearbyOnly[0].casePercent == 70);
+
+    // Per-component BLE accumulation: AirPods Pro 2 case beacon followed by bud-only beacon
+    // (case=-1) must preserve the case battery instead of wiping it out.
+    AccumulatedAppleBeacon acc{};
+    AppleProximityBattery caseBeacon{};
+    caseBeacon.productId = 0x2024U;
+    caseBeacon.modelName = L"AirPods Pro 2";
+    caseBeacon.kind = PeripheralKind::AirPods;
+    caseBeacon.hasSplitPods = true;
+    caseBeacon.casePercent = 70;
+    caseBeacon.caseCharging = true;
+    caseBeacon.rssi = -65;
+
+    AppleProximityBattery budsOnlyBeacon{};
+    budsOnlyBeacon.productId = 0x2024U;
+    budsOnlyBeacon.modelName = L"AirPods Pro 2";
+    budsOnlyBeacon.kind = PeripheralKind::AirPods;
+    budsOnlyBeacon.hasSplitPods = true;
+    budsOnlyBeacon.leftPercent = 90;
+    budsOnlyBeacon.rightPercent = 80;
+    budsOnlyBeacon.casePercent = -1;
+    budsOnlyBeacon.rssi = -68;
+
+    EXPECT(MergeAppleProximityBeacon(acc, caseBeacon, 1000ULL));
+    EXPECT(MergeAppleProximityBeacon(acc, budsOnlyBeacon, 1500ULL));
+    EXPECT(acc.data.leftPercent == 90 && acc.data.rightPercent == 80 &&
+        acc.data.casePercent == 70 && acc.data.caseCharging);
+    // After 70 s with no bud packets, buds expire while case stays valid for 10 min.
+    EXPECT(PruneAppleBeacon(acc, 72000ULL));
+    EXPECT(acc.data.leftPercent == -1 && acc.data.rightPercent == -1 && acc.data.casePercent == 70);
+
+    // AirPods model style detection (Normal / Gen3 / Pro / Max) by PID and by name.
+    EXPECT(ResolveAirPodsStyle(kAppleVendorId, 0x200FU, PeripheralKind::AirPods, L"My Buds") == AirPodsStyle::Normal);
+    EXPECT(ResolveAirPodsStyle(kAppleVendorId, 0x2013U, PeripheralKind::AirPods, L"My Buds") == AirPodsStyle::Gen3);
+    EXPECT(ResolveAirPodsStyle(kAppleVendorId, 0x2024U, PeripheralKind::AirPods, L"My Buds") == AirPodsStyle::Pro);
+    EXPECT(ResolveAirPodsStyle(kAppleVendorId, 0x201FU, PeripheralKind::AirPodsMax, L"My Cans") == AirPodsStyle::Max);
+    EXPECT(ResolveAirPodsStyle(0U, 0U, PeripheralKind::AirPods, L"Thomas's AirPods Pro") == AirPodsStyle::Pro);
+    EXPECT(ResolveAirPodsStyle(0U, 0U, PeripheralKind::AirPods, L"AirPods 4") == AirPodsStyle::Gen3);
+    EXPECT(ResolveAirPodsStyle(0U, 0U, PeripheralKind::AirPods, L"AirPods") == AirPodsStyle::Normal);
+
+    // Left vs Right AirPods bud orientation: Left bud's ear tip extends LEFT (x < cx),
+    // Right bud's ear tip extends RIGHT (x > cx).
+    std::vector<uint8_t> leftBud(48 * 48 * 4, 0);
+    std::vector<uint8_t> rightBud(48 * 48 * 4, 0);
+    battery_glyph::PaintAirPodBudGlyph(leftBud.data(), 48, 48, 24.0F, 24.0F, 14.0F, true,
+        255, 255, 255, 1.0F, battery_glyph::AirPodsGlyphStyle::Pro);
+    battery_glyph::PaintAirPodBudGlyph(rightBud.data(), 48, 48, 24.0F, 24.0F, 14.0F, false,
+        255, 255, 255, 1.0F, battery_glyph::AirPodsGlyphStyle::Pro);
+    // Check mid-tone silicone ear tip pixels (alpha between 40 and 180) sit on the outward side.
+    double leftTipSumX = 0.0, leftTipW = 0.0, rightTipSumX = 0.0, rightTipW = 0.0;
+    for (int y = 0; y < 48; ++y) {
+        for (int x = 0; x < 48; ++x) {
+            const uint8_t la = leftBud[(y * 48 + x) * 4 + 3];
+            const uint8_t ra = rightBud[(y * 48 + x) * 4 + 3];
+            if (la > 60U && la < 170U) { leftTipSumX += static_cast<double>(x) * la; leftTipW += la; }
+            if (ra > 60U && ra < 170U) { rightTipSumX += static_cast<double>(x) * ra; rightTipW += ra; }
+        }
+    }
+    EXPECT(leftTipW > 0.0 && (leftTipSumX / leftTipW) < 24.0);
+    EXPECT(rightTipW > 0.0 && (rightTipSumX / rightTipW) > 24.0);
 }
 
 }  // namespace
