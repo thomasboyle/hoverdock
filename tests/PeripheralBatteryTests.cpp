@@ -66,7 +66,7 @@ void TestAirPodsModelCatalogAndHardwareIds() {
 void TestAppleBleContinuityProximityDecoding() {
     using namespace peripheral_battery;
 
-    // AirPods Pro 2 USB-C (0x2024), flipped=true (byte[5] bit 5 == 0):
+    // AirPods Pro 2 USB-C (0x2024 little-endian = 0x24, 0x20), flipped=true (byte[5] bit 5 == 0):
     //   Left = high nibble (0x08 -> 80%), Right = low nibble (0x07 -> 70%)
     //   Case = low nibble of byte[7] (0x06 -> 60%)
     //   Charging flags = high nibble of byte[7] (0x06 = 0b0110 -> Left charging + Case charging)
@@ -75,8 +75,8 @@ void TestAppleBleContinuityProximityDecoding() {
     flippedPkt[0] = 0x07U;
     flippedPkt[1] = 0x19U;
     flippedPkt[2] = 0x01U;
-    flippedPkt[3] = 0x20U;
-    flippedPkt[4] = 0x24U;
+    flippedPkt[3] = 0x24U;
+    flippedPkt[4] = 0x20U;
     flippedPkt[5] = 0x02U;  // bit 5 == 0 (flipped), bit 1 == 1 (Left in ear)
     flippedPkt[6] = 0x87U;  // high=8 (Left 80%), low=7 (Right 70%)
     flippedPkt[7] = 0x66U;  // high=0b0110 (Left + Case charging), low=6 (Case 60%)
@@ -97,34 +97,47 @@ void TestAppleBleContinuityProximityDecoding() {
     EXPECT(!decoded.rightInEar);
     EXPECT(decoded.lidOpen);
 
-    // Unflipped packet (byte[5] bit 5 == 1):
-    //   Left = low nibble (0x0F -> disconnected), Right = high nibble (0x0A -> 100%)
-    //   Case = 0x0F (closed/unavailable), Right charging (0x02)
+    // 18-byte (len=0x12) AirPods Pro 1 packet (little-endian 0x0E, 0x20 = 0x200E).
+    std::array<uint8_t, 20> shortAirPodsPkt{};
+    shortAirPodsPkt[0] = 0x07U;
+    shortAirPodsPkt[1] = 0x12U;
+    shortAirPodsPkt[2] = 0x01U;
+    shortAirPodsPkt[3] = 0x0EU;
+    shortAirPodsPkt[4] = 0x20U;
+    shortAirPodsPkt[5] = 0x62U;
+    shortAirPodsPkt[6] = 0xA7U;  // unflipped (bit 5 == 1): Right=100%, Left=70%
+    shortAirPodsPkt[7] = 0x05U;  // Case=50%
+    shortAirPodsPkt[8] = 0x08U;  // lid closed
+    EXPECT(ParseAppleProximityBattery(shortAirPodsPkt.data(), shortAirPodsPkt.size(), decoded));
+    EXPECT(decoded.productId == 0x200EU && decoded.leftPercent == 70 && decoded.rightPercent == 100 && decoded.casePercent == 50);
+
+    // Unflipped packet (byte[5] bit 5 == 1): AirPods 3 (0x13, 0x20 = 0x2013).
     std::array<uint8_t, 27> unflippedPkt{};
     unflippedPkt[0] = 0x07U;
     unflippedPkt[1] = 0x19U;
     unflippedPkt[2] = 0x01U;
-    unflippedPkt[3] = 0x20U;
-    unflippedPkt[4] = 0x13U;  // AirPods 3
+    unflippedPkt[3] = 0x13U;
+    unflippedPkt[4] = 0x20U;
     unflippedPkt[5] = 0x20U;  // bit 5 == 1 (unflipped)
     unflippedPkt[6] = 0xAFU;  // high=10 (Right 100%), low=15 (Left unavailable)
     unflippedPkt[7] = 0x2FU;  // high=0b0010 (Right charging), low=15 (Case unavailable)
     unflippedPkt[8] = 0x08U;  // bit 3 == 1 (lid closed)
 
     EXPECT(ParseAppleProximityBattery(unflippedPkt.data(), unflippedPkt.size(), decoded));
+    EXPECT(decoded.productId == 0x2013U);
     EXPECT(decoded.leftPercent == -1);
     EXPECT(decoded.rightPercent == 100);
     EXPECT(decoded.casePercent == -1);
     EXPECT(!decoded.leftCharging && decoded.rightCharging && !decoded.caseCharging);
     EXPECT(!decoded.lidOpen);
 
-    // AirPods Max USB-C (0x201F): single battery without case.
+    // AirPods Max USB-C (0x1F, 0x20 = 0x201F): single battery without case.
     std::array<uint8_t, 27> maxPkt{};
     maxPkt[0] = 0x07U;
     maxPkt[1] = 0x19U;
     maxPkt[2] = 0x01U;
-    maxPkt[3] = 0x20U;
-    maxPkt[4] = 0x1FU;
+    maxPkt[3] = 0x1FU;
+    maxPkt[4] = 0x20U;
     maxPkt[5] = 0x00U;
     maxPkt[6] = 0x9FU;  // 90%
     maxPkt[7] = 0x0FU;
@@ -134,10 +147,47 @@ void TestAppleBleContinuityProximityDecoding() {
     EXPECT(decoded.leftPercent == 90);
     EXPECT(decoded.rightPercent == -1 && decoded.casePercent == -1);
 
-    // Truncated or non-Proximity packet rejected cleanly.
-    const std::array<uint8_t, 12> badPkt = {0x10, 0x05, 0x01, 0x20, 0x24, 0x00, 0x88, 0x08, 0, 0, 0, 0};
+    // 15-byte 0x07/0x0F MAC-address frame and non-Proximity packets rejected cleanly.
+    std::array<uint8_t, 17> macOnlyPkt{};
+    macOnlyPkt[0] = 0x07U;
+    macOnlyPkt[1] = 0x0FU;
+    macOnlyPkt[2] = 0x01U;
+    macOnlyPkt[3] = 0x24U;
+    macOnlyPkt[4] = 0x20U;
+    EXPECT(!ParseAppleProximityBattery(macOnlyPkt.data(), macOnlyPkt.size(), decoded));
+    const std::array<uint8_t, 12> badPkt = {0x10, 0x05, 0x01, 0x24, 0x20, 0x00, 0x88, 0x08, 0, 0, 0, 0};
     EXPECT(!ParseAppleProximityBattery(badPkt.data(), badPkt.size(), decoded));
     EXPECT(!ParseAppleProximityBattery(flippedPkt.data(), 10U, decoded));
+}
+
+void TestLogitechHidpp20Decoders() {
+    using namespace peripheral_battery;
+
+    HidppBatteryReading r{};
+    // 0x1004 Unified Battery: exact percentage + discharging.
+    const uint8_t uExact[3] = {78, 4, 0};
+    EXPECT(ParseHidppUnifiedBattery(uExact, 3, r) && r.percent == 78 && !r.charging);
+
+    // 0x1004 Unified Battery: coarse level fallback (pct=0, level=2=Low, charging).
+    const uint8_t uCoarse[3] = {0, 2, 1};
+    EXPECT(ParseHidppUnifiedBattery(uCoarse, 3, r) && r.percent == 20 && r.charging);
+
+    // 0x1000 Battery Status: 55% discharging and full charging.
+    const uint8_t s55[3] = {55, 20, 0};
+    EXPECT(ParseHidppBatteryStatus(s55, 3, r) && r.percent == 55 && !r.charging);
+    const uint8_t sFull[3] = {0, 0, 3};
+    EXPECT(ParseHidppBatteryStatus(sFull, 3, r) && r.percent == 100 && r.charging);
+
+    // 0x1001 Battery Voltage (G-series Lightspeed): 3950 mV discharging -> 80%; external power + full -> 100% charging.
+    const uint8_t v80[3] = {0x0F, 0x6E, 0x00};  // 3950 mV
+    EXPECT(ParseHidppBatteryVoltage(v80, 3, r) && r.percent == 80 && !r.charging);
+    const uint8_t vFull[3] = {0x10, 0x40, 0x81};  // 4160 mV, extPower + Full
+    EXPECT(ParseHidppBatteryVoltage(vFull, 3, r) && r.percent == 100 && r.charging);
+    const uint8_t vChg[3] = {0x0E, 0xEC, 0x80};  // 3820 mV -> 50%, extPower + Charging
+    EXPECT(ParseHidppBatteryVoltage(vChg, 3, r) && r.percent == 50 && r.charging);
+
+    EXPECT(HidppDeviceTypeToKind(3U) == PeripheralKind::Mouse);
+    EXPECT(HidppDeviceTypeToKind(0U) == PeripheralKind::Keyboard);
 }
 
 void TestAppleAapBatteryPacketDecoding() {
@@ -337,6 +387,37 @@ void TestBatteryModuleLayoutAndGlyphs() {
         if (maxBuf[i] > 64U) ++litMaxPx;
     }
     EXPECT(litMaxPx > 40U);
+
+    // Connected AirPods without PnP productId still match a lid-closed in-ear BLE beacon.
+    using namespace peripheral_battery;
+    PeripheralBatteryDevice classicAirPods;
+    classicAirPods.id = L"bt:1234567890AB";
+    classicAirPods.name = L"Thomas's AirPods";
+    classicAirPods.bluetoothAddress = 0x1234567890ABULL;
+    classicAirPods.kind = PeripheralKind::AirPods;
+    classicAirPods.hasSplitPods = true;
+    classicAirPods.connected = true;
+
+    AppleProximityBattery inEarBeacon{};
+    inEarBeacon.productId = 0x2024U;
+    inEarBeacon.modelName = L"AirPods Pro 2";
+    inEarBeacon.kind = PeripheralKind::AirPods;
+    inEarBeacon.hasSplitPods = true;
+    inEarBeacon.leftPercent = 90;
+    inEarBeacon.rightPercent = 80;
+    inEarBeacon.casePercent = 70;
+    inEarBeacon.lidOpen = false;
+    inEarBeacon.rssi = -72;
+
+    const auto inEarMerged = MergePeripheralDevices({classicAirPods}, {inEarBeacon});
+    EXPECT(inEarMerged.size() == 1U && inEarMerged[0].connected &&
+        inEarMerged[0].name == L"Thomas's AirPods" &&
+        inEarMerged[0].leftPercent == 90 && inEarMerged[0].rightPercent == 80 &&
+        inEarMerged[0].casePercent == 70);
+
+    // Nearby AirPods with lid closed (in-ear, strong RSSI) also surface even with no PnP entry.
+    const auto nearbyOnly = MergePeripheralDevices({}, {inEarBeacon});
+    EXPECT(nearbyOnly.size() == 1U && nearbyOnly[0].leftPercent == 90 && nearbyOnly[0].casePercent == 70);
 }
 
 }  // namespace
@@ -344,6 +425,7 @@ void TestBatteryModuleLayoutAndGlyphs() {
 int main() {
     TestAirPodsModelCatalogAndHardwareIds();
     TestAppleBleContinuityProximityDecoding();
+    TestLogitechHidpp20Decoders();
     TestAppleAapBatteryPacketDecoding();
     TestMergeDeduplicationAndTileFormatting();
     TestBatteryModuleLayoutAndGlyphs();

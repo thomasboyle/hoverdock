@@ -20,8 +20,10 @@
 namespace peripheral_battery {
 
 inline constexpr uint16_t kAppleVendorId = 0x004CU;
+inline constexpr uint16_t kLogitechVendorId = 0x046DU;
 inline constexpr int kLowBatteryThreshold = 20;
-inline constexpr int kBleMinRssiDbm = -75;
+inline constexpr int kBleMinRssiDbm = -90;
+inline constexpr int kBleUnmatchedMinRssiDbm = -84;
 
 inline constexpr std::array<uint8_t, 16> kAapHandshakePacket = {
     0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x02, 0x00,
@@ -320,20 +322,35 @@ struct AppleProximityBattery {
     int leftPercent = -1, rightPercent = -1, casePercent = -1;
     bool leftCharging = false, rightCharging = false, caseCharging = false;
     bool leftInEar = false, rightInEar = false, lidOpen = false;
+    int rssi = -60;
 };
 
-// Parse Apple Continuity BLE Manufacturer Data (0x004C), Proximity Pairing (type 0x07, len >= 0x19).
+// Parse Apple Continuity BLE Manufacturer Data (0x004C), Proximity Pairing (type 0x07).
+// Wire format (bytes [0..1] = 0x07, len >= 0x12):
+//   [2]     = prefix/status (bit 0 set on paired beacons, typically 0x01)
+//   [3..4]  = Apple Bluetooth Product ID, little-endian (e.g. 0x0E 0x20 = 0x200E AirPods Pro)
+//   [5]     = status flags (bit 5 == 0 => flipped nibbles; in-ear bits 0x02/0x08)
+//   [6]     = pod battery nibbles (0..10 -> 0..100%, 0x0F -> unavailable)
+//   [7]     = high nibble: charging flags (L/R/Case); low nibble: case battery
+//   [8]     = lid open counter (bit 3 == 0 => lid open)
+// Rejects 15-byte 0x07/0x0F MAC-address frames (len < 0x12).
 [[nodiscard]] inline bool ParseAppleProximityBattery(const uint8_t* data, size_t size,
     AppleProximityBattery& out) noexcept {
     out = {};
     if (data == nullptr || size < 10U) return false;
     for (size_t off = 0; off + 2U <= size;) {
         const uint8_t type = data[off], len = data[off + 1U];
-        if (type == 0x07U && len >= 0x19U && off + 2U + static_cast<size_t>(len) <= size) {
+        if (type == 0x07U && len >= 0x12U && off + 2U + static_cast<size_t>(len) <= size) {
             const uint8_t* p = data + off;
-            if (p[2] != 0x01U) return false;
-            const uint16_t modelId = static_cast<uint16_t>((static_cast<uint16_t>(p[3]) << 8U) | p[4]);
+            if ((p[2] & 0x01U) == 0U) return false;
+            // Real AirPods beacons send Model ID little-endian (e.g. 0x24, 0x20 -> 0x2024).
+            uint16_t modelId = static_cast<uint16_t>(p[3] | (static_cast<uint16_t>(p[4]) << 8U));
             const AirPodsModelSpec* spec = LookupAppleAudioModel(modelId);
+            if (spec == nullptr) {
+                const uint16_t beId = static_cast<uint16_t>((static_cast<uint16_t>(p[3]) << 8U) | p[4]);
+                spec = LookupAppleAudioModel(beId);
+                if (spec != nullptr) modelId = beId;
+            }
             if (spec == nullptr) return false;
             const uint8_t status = p[5];
             const bool flipped = (status & 0x20U) == 0U;
@@ -411,6 +428,101 @@ struct AppleAapBattery {
 [[nodiscard]] inline int XInputLevelToPercent(uint8_t xinputLevel) noexcept {
     static constexpr int kLevels[4] = {5, 25, 65, 100};
     return xinputLevel < 4U ? kLevels[xinputLevel] : -1;
+}
+
+// ---- Logitech HID++ 2.0 Battery Decoders (Unifying / Logi Bolt / Lightspeed) ----
+struct HidppBatteryReading {
+    int percent = -1;
+    bool charging = false;
+};
+
+// Feature 0x1004 (Unified Battery), fn 1 get_battery_info: payload [pct, level, status].
+[[nodiscard]] inline bool ParseHidppUnifiedBattery(const uint8_t* payload, size_t len,
+    HidppBatteryReading& out) noexcept {
+    out = {};
+    if (payload == nullptr || len < 3U) return false;
+    const uint8_t pct = payload[0], level = payload[1], status = payload[2];
+    if (status > 7U) return false;
+    out.charging = (status == 1U || status == 2U || status == 3U || status == 4U);
+    if (pct >= 1U && pct <= 100U) {
+        out.percent = static_cast<int>(pct);
+    } else if (status == 3U) {
+        out.percent = 100;
+    } else if (level == 8U) {
+        out.percent = 100;
+    } else if (level == 4U) {
+        out.percent = 60;
+    } else if (level == 2U) {
+        out.percent = 20;
+    } else if (level == 1U) {
+        out.percent = 5;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+// Feature 0x1000 (Legacy Battery Status), fn 0 get_battery_level_status: payload [pct, next, status].
+[[nodiscard]] inline bool ParseHidppBatteryStatus(const uint8_t* payload, size_t len,
+    HidppBatteryReading& out) noexcept {
+    out = {};
+    if (payload == nullptr || len < 3U) return false;
+    const uint8_t pct = payload[0], status = payload[2];
+    if (status > 7U || pct > 100U) return false;
+    out.charging = (status == 1U || status == 2U || status == 3U || status == 4U);
+    if (pct > 0U || status == 0U) {
+        out.percent = static_cast<int>(pct);
+    } else if (status == 3U) {
+        out.percent = 100;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+// Single-cell Li-Po discharge curve (mV -> 0..100%) matching Linux hid-logitech-hidpp.
+[[nodiscard]] inline int LipoMvToPercent(int mv) noexcept {
+    struct Pt { int mv; int pct; };
+    static constexpr Pt kCurve[] = {
+        {3500, 0}, {3650, 5}, {3700, 10}, {3740, 20}, {3780, 35},
+        {3820, 50}, {3880, 65}, {3950, 80}, {4050, 92}, {4180, 100},
+    };
+    if (mv <= kCurve[0].mv) return 0;
+    constexpr size_t kN = sizeof(kCurve) / sizeof(kCurve[0]);
+    if (mv >= kCurve[kN - 1U].mv) return 100;
+    for (size_t i = 0; i + 1U < kN; ++i) {
+        if (mv <= kCurve[i + 1U].mv) {
+            const int dMv = kCurve[i + 1U].mv - kCurve[i].mv;
+            const int dPct = kCurve[i + 1U].pct - kCurve[i].pct;
+            return kCurve[i].pct + ((mv - kCurve[i].mv) * dPct + dMv / 2) / dMv;
+        }
+    }
+    return 100;
+}
+
+// Feature 0x1001 (Battery Voltage, G-series Lightspeed), fn 0: payload [mvHi, mvLo, flags].
+[[nodiscard]] inline bool ParseHidppBatteryVoltage(const uint8_t* payload, size_t len,
+    HidppBatteryReading& out) noexcept {
+    out = {};
+    if (payload == nullptr || len < 3U) return false;
+    const int mv = (static_cast<int>(payload[0]) << 8) | static_cast<int>(payload[1]);
+    if (mv < 2000 || mv > 5500) return false;
+    const uint8_t flags = payload[2];
+    const bool extPower = (flags & 0x80U) != 0U;
+    const uint8_t chgCode = flags & 0x07U;
+    out.charging = extPower && (chgCode == 0U || chgCode == 1U);
+    out.percent = (extPower && chgCode == 1U) ? 100 : LipoMvToPercent(mv);
+    return true;
+}
+
+[[nodiscard]] inline PeripheralKind HidppDeviceTypeToKind(uint8_t devType) noexcept {
+    switch (devType) {
+    case 0U: return PeripheralKind::Keyboard;
+    case 3U: case 5U: return PeripheralKind::Mouse;
+    case 4U: return PeripheralKind::Trackpad;
+    case 8U: return PeripheralKind::Headphones;
+    default: return PeripheralKind::Unknown;
+    }
 }
 
 [[nodiscard]] inline BatteryLevelBand ClassifyBatteryBand(int percent, bool charging) noexcept {
@@ -556,7 +668,7 @@ inline size_t AppendUint(wchar_t* dst, size_t val) noexcept {
         }
         if (matched != nullptr) {
             ApplyBleProximityBattery(*matched, beacon, false);
-        } else if (beacon.lidOpen) {
+        } else if (beacon.lidOpen || beacon.rssi >= kBleUnmatchedMinRssiDbm) {
             PeripheralBatteryDevice nearby;
             wchar_t idBuf[24] = L"ble-apple:";
             const size_t n = 10U + detail::AppendUint(idBuf + 10U, beacon.productId);

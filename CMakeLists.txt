@@ -150,6 +150,7 @@ target_link_libraries(Dock PRIVATE
     wbemuuid
     pdh
     setupapi
+    hid
     winmm
     dbghelp
     crypt32

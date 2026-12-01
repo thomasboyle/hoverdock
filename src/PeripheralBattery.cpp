@@ -1,11 +1,12 @@
-#include <winsock2.h>
-#include <ws2bth.h>
-
 #include "PeripheralBattery.h"
 
 #include <bluetoothapis.h>
 #include <cfgmgr32.h>
 #include <setupapi.h>
+
+extern "C" {
+#include <hidsdi.h>
+}
 
 #pragma warning(push)
 #pragma warning(disable : 4100 4265 4458 4996 5204 5220 26495)
@@ -43,12 +44,11 @@ constexpr DEVPROPKEY kDevKeyBtBattery = {{0x104EA319, 0x6EE2, 0x4701, {0xBD, 0x4
 constexpr DEVPROPKEY kDevKeyBtAddress = {{0x2BD67D8B, 0x8BEB, 0x48D5, {0x87, 0xE0, 0x6C, 0xDA, 0x34, 0x28, 0x04, 0x0A}}, 1};
 constexpr DEVPROPKEY kDevKeyBtClassOfDevice = {{0x2BD67D8B, 0x8BEB, 0x48D5, {0x87, 0xE0, 0x6C, 0xDA, 0x34, 0x28, 0x04, 0x0A}}, 10};
 constexpr DEVPROPKEY kDevKeyAepIsConnected = {{0x83DA6326, 0x97A6, 0x4088, {0x94, 0x53, 0xA1, 0x92, 0x3F, 0x57, 0x3B, 0x29}}, 15};
-constexpr GUID kAppleAapRfcommGuid = {0x74EC2172, 0x0BAD, 0x4D01, {0x8F, 0x77, 0x99, 0x7B, 0x2B, 0xE0, 0x72, 0x2A}};
 
-constexpr ULONGLONG kBleBeaconExpiryMs = 45000ULL;
-constexpr ULONGLONG kAapRetryCooldownMs = 15000ULL;
-constexpr ULONGLONG kAapReadingExpiryMs = 30000ULL;
+constexpr ULONGLONG kBleBeaconExpiryMs = 60000ULL;
 constexpr ULONGLONG kNegativeGattBasExpiryMs = 60000ULL;
+constexpr ULONGLONG kHidppCacheExpiryMs = 30000ULL;
+constexpr uint8_t kHidppSwId = 0x0BU;
 
 struct XInputStateStub { DWORD dwPacketNumber; BYTE gamepad[12]; };
 struct XInputBatteryInfoStub { BYTE BatteryType; BYTE BatteryLevel; };
@@ -107,7 +107,7 @@ std::wstring FormatBtAddrKey(uint64_t addr) {
 std::wstring CleanPeripheralName(std::wstring name) {
     static constexpr std::wstring_view kSuffixes[] = {
         L" hands-free ag audio", L" hands-free hf audio", L" hands-free audio",
-        L" hands-free", L" avrcp transport", L" stereo",
+        L" hands-free ag", L" hands-free", L" avrcp transport", L" stereo",
         L" battery service", L" hid device", L" le",
     };
     for (const std::wstring_view s : kSuffixes) {
@@ -205,7 +205,8 @@ struct ClassicBtConnected {
 bool QueryClassicConnectedBluetooth(std::vector<ClassicBtConnected>& out, bool& radioPresent) {
     out.clear();
     radioPresent = false;
-    BLUETOOTH_FIND_RADIO_PARAMS radioParams{sizeof(radioParams)};
+    BLUETOOTH_FIND_RADIO_PARAMS radioParams{};
+    radioParams.dwSize = sizeof(radioParams);
     HANDLE radio = nullptr;
     HBLUETOOTH_RADIO_FIND radioFind = BluetoothFindFirstRadio(&radioParams, &radio);
     if (radioFind == nullptr) return false;
@@ -213,7 +214,8 @@ bool QueryClassicConnectedBluetooth(std::vector<ClassicBtConnected>& out, bool& 
     bool radioActive = false;
     do {
         if (radio != nullptr) {
-            BLUETOOTH_RADIO_INFO radioInfo{sizeof(radioInfo)};
+            BLUETOOTH_RADIO_INFO radioInfo{};
+            radioInfo.dwSize = sizeof(radioInfo);
             if (BluetoothGetRadioInfo(radio, &radioInfo) == ERROR_SUCCESS) radioActive = true;
             CloseHandle(radio);
             radio = nullptr;
@@ -226,7 +228,8 @@ bool QueryClassicConnectedBluetooth(std::vector<ClassicBtConnected>& out, bool& 
     search.fReturnAuthenticated = TRUE;
     search.fReturnRemembered = TRUE;
     search.fReturnConnected = TRUE;
-    BLUETOOTH_DEVICE_INFO info{sizeof(info)};
+    BLUETOOTH_DEVICE_INFO info{};
+    info.dwSize = sizeof(info);
     HBLUETOOTH_DEVICE_FIND find = BluetoothFindFirstDevice(&search, &info);
     if (find != nullptr) {
         do {
@@ -240,6 +243,9 @@ bool QueryClassicConnectedBluetooth(std::vector<ClassicBtConnected>& out, bool& 
     return radioActive;
 }
 
+// Enumerate Windows PnP Bluetooth & Hands-Free AG devices grouped by ContainerId.
+// BTHHFENUM is essential: Windows stores DEVPKEY_Bluetooth_Battery for HFP
+// headsets and AirPods on the BTHHFENUM\BthHfAud child node sharing ContainerId.
 std::vector<PeripheralBatteryDevice> CollectBluetoothPnpDevices(
     const std::vector<ClassicBtConnected>& classicConnected) {
     struct Bucket {
@@ -263,10 +269,11 @@ std::vector<PeripheralBatteryDevice> CollectBluetoothPnpDevices(
 
     std::wstring scratch;
     scratch.reserve(256U);
-    for (const wchar_t* enumerator : {L"BTHENUM", L"BTHLE", L"BTHLEDEVICE"}) {
+    for (const wchar_t* enumerator : {L"BTHENUM", L"BTHHFENUM", L"BTHLE", L"BTHLEDEVICE"}) {
         HDEVINFO devInfo = SetupDiGetClassDevsW(nullptr, enumerator, nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
         if (devInfo == INVALID_HANDLE_VALUE) continue;
-        SP_DEVINFO_DATA devData{sizeof(devData)};
+        SP_DEVINFO_DATA devData{};
+        devData.cbSize = sizeof(devData);
         for (DWORD idx = 0; SetupDiEnumDeviceInfo(devInfo, idx, &devData) != FALSE; ++idx) {
             GUID container{};
             if (!ReadDevPropPod(devInfo, devData, kDevKeyContainerId, DEVPROP_TYPE_GUID, container)) continue;
@@ -361,7 +368,8 @@ std::vector<PeripheralBatteryDevice> CollectBluetoothPnpDevices(
         devices.push_back(std::move(dev));
     }
 
-    // Ensure connected Classic AirPods remain AAP candidates even without PnP battery.
+    // Ensure connected Classic AirPods are always present so BLE beacons enrich
+    // them with the user's real paired name and "Connected" status.
     for (const ClassicBtConnected& c : classicConnected) {
         const PeripheralKind kind = ClassifyPeripheral(0U, 0U, c.classOfDevice, c.name);
         if (kind != PeripheralKind::AirPods && kind != PeripheralKind::AirPodsMax &&
@@ -382,6 +390,297 @@ std::vector<PeripheralBatteryDevice> CollectBluetoothPnpDevices(
         }
     }
     return devices;
+}
+
+// ---- Logitech 2.4 GHz Wireless HID++ 2.0 (Unifying / Logi Bolt / Lightspeed) ----
+struct HidppDeviceCacheEntry {
+    PeripheralBatteryDevice device;
+    ULONGLONG seenAt = 0;
+};
+
+bool HidWriteOverlapped(HANDLE h, HANDLE ev, const uint8_t* data, DWORD len) noexcept {
+    ResetEvent(ev);
+    OVERLAPPED ov{};
+    ov.hEvent = ev;
+    DWORD written = 0;
+    if (WriteFile(h, data, len, &written, &ov) != FALSE) return written == len;
+    if (GetLastError() != ERROR_IO_PENDING) return false;
+    if (WaitForSingleObject(ev, 100) != WAIT_OBJECT_0) {
+        CancelIoEx(h, &ov);
+        GetOverlappedResult(h, &ov, &written, TRUE);
+        return false;
+    }
+    return GetOverlappedResult(h, &ov, &written, FALSE) != FALSE && written == len;
+}
+
+bool HidReadOverlapped(HANDLE h, HANDLE ev, uint8_t* buf, DWORD len, DWORD timeoutMs, DWORD& outRead) noexcept {
+    outRead = 0;
+    ResetEvent(ev);
+    OVERLAPPED ov{};
+    ov.hEvent = ev;
+    if (ReadFile(h, buf, len, &outRead, &ov) != FALSE) return outRead > 0;
+    if (GetLastError() != ERROR_IO_PENDING) return false;
+    if (WaitForSingleObject(ev, timeoutMs) != WAIT_OBJECT_0) {
+        CancelIoEx(h, &ov);
+        GetOverlappedResult(h, &ov, &outRead, TRUE);
+        return false;
+    }
+    return GetOverlappedResult(h, &ov, &outRead, FALSE) != FALSE && outRead > 0;
+}
+
+// Send one HID++ 2.0 command and wait for the matching reply (skipping unrelated
+// input notifications on the shared HID interface).
+bool HidppRequest(HANDLE h, HANDLE ev, USHORT outLen, USHORT inLen,
+    uint8_t devIdx, uint8_t featIdx, uint8_t funcId,
+    const uint8_t* params, size_t paramLen,
+    std::array<uint8_t, 64>& resp, const std::atomic<bool>& stopping,
+    ULONGLONG timeoutMs = 140ULL) noexcept {
+    if (outLen < 7U || outLen > 64U || inLen < 7U || inLen > 64U) return false;
+    std::array<uint8_t, 64> req{};
+    req[0] = (outLen >= 20U) ? 0x11U : 0x10U;
+    req[1] = devIdx;
+    req[2] = featIdx;
+    req[3] = static_cast<uint8_t>((funcId << 4U) | (kHidppSwId & 0x0FU));
+    if (params != nullptr && paramLen > 0U) {
+        const size_t maxParams = static_cast<size_t>(outLen) - 4U;
+        std::memcpy(req.data() + 4U, params, std::min(paramLen, maxParams));
+    }
+    if (!HidWriteOverlapped(h, ev, req.data(), outLen)) return false;
+
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    while (!stopping.load(std::memory_order_acquire)) {
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) return false;
+        DWORD got = 0;
+        if (!HidReadOverlapped(h, ev, resp.data(), inLen,
+                static_cast<DWORD>(std::min<ULONGLONG>(deadline - now, 60ULL)), got)) {
+            return false;
+        }
+        if (got < 7U || (resp[0] != 0x10U && resp[0] != 0x11U) || resp[1] != devIdx) continue;
+        if (resp[2] == 0xFFU && resp[3] == featIdx && (resp[4] & 0x0FU) == kHidppSwId) return false;
+        if (resp[2] == 0x8FU) return false;  // HID++ 1.0 error (device offline / unsupported)
+        if (resp[2] == featIdx && (resp[3] & 0x0FU) == kHidppSwId) return true;
+    }
+    return false;
+}
+
+uint8_t HidppFindFeature(HANDLE h, HANDLE ev, USHORT outLen, USHORT inLen,
+    uint8_t devIdx, uint16_t featureId, const std::atomic<bool>& stopping,
+    ULONGLONG timeoutMs = 120ULL) noexcept {
+    const uint8_t params[2] = {
+        static_cast<uint8_t>((featureId >> 8U) & 0xFFU),
+        static_cast<uint8_t>(featureId & 0xFFU),
+    };
+    std::array<uint8_t, 64> resp{};
+    if (!HidppRequest(h, ev, outLen, inLen, devIdx, 0x00U, 0x00U, params, 2U, resp, stopping, timeoutMs)) {
+        return 0U;
+    }
+    return resp[4];
+}
+
+void ProbeLogitechSlot(HANDLE h, HANDLE ev, USHORT outLen, USHORT inLen,
+    uint16_t usbPid, uint8_t devIdx, const std::wstring& fallbackName,
+    std::unordered_map<std::wstring, HidppDeviceCacheEntry>& cache,
+    const std::atomic<bool>& stopping) {
+    // Fast-ping IRoot.getProtocolVersion (0x0000 fn 1) with a short 55 ms budget
+    // so empty or powered-off receiver slots fail immediately without 3x timeouts.
+    std::array<uint8_t, 64> resp{};
+    const uint8_t pingParams[3] = {0x00U, 0x00U, 0xAAU};
+    if (!HidppRequest(h, ev, outLen, inLen, devIdx, 0x00U, 0x01U, pingParams, 3U, resp, stopping, 55ULL)) {
+        return;
+    }
+
+    HidppBatteryReading reading{};
+    bool gotBattery = false;
+    if (const uint8_t idx = HidppFindFeature(h, ev, outLen, inLen, devIdx, 0x1004U, stopping); idx != 0U) {
+        if (HidppRequest(h, ev, outLen, inLen, devIdx, idx, 0x01U, nullptr, 0U, resp, stopping)) {
+            gotBattery = ParseHidppUnifiedBattery(resp.data() + 4U, 3U, reading);
+        }
+    }
+    if (!gotBattery) {
+        if (const uint8_t idx = HidppFindFeature(h, ev, outLen, inLen, devIdx, 0x1000U, stopping); idx != 0U) {
+            if (HidppRequest(h, ev, outLen, inLen, devIdx, idx, 0x00U, nullptr, 0U, resp, stopping)) {
+                gotBattery = ParseHidppBatteryStatus(resp.data() + 4U, 3U, reading);
+            }
+        }
+    }
+    if (!gotBattery) {
+        if (const uint8_t idx = HidppFindFeature(h, ev, outLen, inLen, devIdx, 0x1001U, stopping); idx != 0U) {
+            if (HidppRequest(h, ev, outLen, inLen, devIdx, idx, 0x00U, nullptr, 0U, resp, stopping)) {
+                gotBattery = ParseHidppBatteryVoltage(resp.data() + 4U, 3U, reading);
+            }
+        }
+    }
+    if (!gotBattery || reading.percent < 0) return;
+
+    // Resolve friendly device name & type via 0x0005 (deviceTypeAndName).
+    std::wstring name;
+    PeripheralKind kind = PeripheralKind::Unknown;
+    if (const uint8_t nameIdx = HidppFindFeature(h, ev, outLen, inLen, devIdx, 0x0005U, stopping); nameIdx != 0U) {
+        if (HidppRequest(h, ev, outLen, inLen, devIdx, nameIdx, 0x00U, nullptr, 0U, resp, stopping)) {
+            const size_t totalLen = std::min<size_t>(resp[4], 48U);
+            const size_t chunkCap = (resp[0] == 0x11U) ? 16U : 3U;
+            size_t offset = 0;
+            while (offset < totalLen && !stopping.load(std::memory_order_acquire)) {
+                const uint8_t offByte = static_cast<uint8_t>(offset);
+                if (!HidppRequest(h, ev, outLen, inLen, devIdx, nameIdx, 0x01U, &offByte, 1U, resp, stopping)) break;
+                const size_t take = std::min(chunkCap, totalLen - offset);
+                for (size_t k = 0; k < take; ++k) {
+                    const char ch = static_cast<char>(resp[4U + k]);
+                    if (ch == '\0') break;
+                    name.push_back(static_cast<wchar_t>(static_cast<unsigned char>(ch)));
+                }
+                offset += take;
+            }
+        }
+        if (HidppRequest(h, ev, outLen, inLen, devIdx, nameIdx, 0x02U, nullptr, 0U, resp, stopping)) {
+            kind = HidppDeviceTypeToKind(resp[4]);
+        }
+    }
+    if (name.empty()) {
+        name = !fallbackName.empty() ? fallbackName : L"Logitech Wireless Device";
+    }
+    if (kind == PeripheralKind::Unknown) {
+        kind = ClassifyPeripheral(kLogitechVendorId, usbPid, 0U, name);
+    }
+
+    wchar_t keyBuf[48]{};
+    swprintf_s(keyBuf, L"logi:%04X:%02X", static_cast<unsigned>(usbPid), static_cast<unsigned>(devIdx));
+    PeripheralBatteryDevice dev;
+    dev.id = keyBuf;
+    dev.name = std::move(name);
+    dev.vendorId = kLogitechVendorId;
+    dev.productId = usbPid;
+    dev.kind = kind;
+    dev.source = BatterySource::WirelessHid;
+    dev.connected = true;
+    dev.batteryPercent = reading.percent;
+    dev.charging = reading.charging;
+    cache[dev.id] = {std::move(dev), GetTickCount64()};
+}
+
+void CollectLogitechHidppDevices(std::vector<PeripheralBatteryDevice>& outDevices,
+    std::unordered_map<std::wstring, HidppDeviceCacheEntry>& cache,
+    const std::atomic<bool>& stopping) {
+    GUID hidGuid{};
+    HidD_GetHidGuid(&hidGuid);
+    HDEVINFO devInfo = SetupDiGetClassDevsW(&hidGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (devInfo == INVALID_HANDLE_VALUE) return;
+
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (ev == nullptr) {
+        SetupDiDestroyDeviceInfoList(devInfo);
+        return;
+    }
+
+    // Track one HID++ interface per physical Logitech USB device instance,
+    // preferring the 20-byte Long (0x11) collection over 7-byte Short (0x10)
+    // and strictly ignoring 32/64-byte DJ/Very-Long (0x12) collections.
+    struct CandidateIf {
+        std::wstring groupKey;
+        std::wstring path;
+        uint16_t pid = 0;
+        USHORT outLen = 0;
+        USHORT inLen = 0;
+    };
+    std::vector<CandidateIf> candidates;
+
+    auto stripColSuffix = [](std::wstring_view path) -> std::wstring {
+        std::wstring key(path);
+        for (size_t i = 0; i + 6U <= key.size(); ++i) {
+            if (EqualsAsciiI(std::wstring_view(key).substr(i, 4U), L"&col")) {
+                key.erase(i, 6U);
+                break;
+            }
+        }
+        return key;
+    };
+
+    SP_DEVICE_INTERFACE_DATA ifData{};
+    ifData.cbSize = sizeof(ifData);
+    for (DWORD idx = 0; SetupDiEnumDeviceInterfaces(devInfo, nullptr, &hidGuid, idx, &ifData) != FALSE; ++idx) {
+        if (stopping.load(std::memory_order_acquire)) break;
+        DWORD reqBytes = 0;
+        SetupDiGetDeviceInterfaceDetailW(devInfo, &ifData, nullptr, 0, &reqBytes, nullptr);
+        if (reqBytes < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W) || reqBytes > 2048U) continue;
+        std::vector<uint8_t> detailBuf(reqBytes, 0);
+        auto* detail = reinterpret_cast<PSP_DEVICE_INTERFACE_DETAIL_DATA_W>(detailBuf.data());
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        if (SetupDiGetDeviceInterfaceDetailW(devInfo, &ifData, detail, reqBytes, nullptr, nullptr) == FALSE) continue;
+
+        const std::wstring_view pathView(detail->DevicePath);
+        if (!ContainsAsciiI(pathView, L"vid_046d") && !ContainsAsciiI(pathView, L"vid&02046d")) continue;
+
+        HANDLE h = CreateFileW(detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+
+        HIDD_ATTRIBUTES attrs{};
+        attrs.Size = sizeof(attrs);
+        PHIDP_PREPARSED_DATA ppd = nullptr;
+        HIDP_CAPS caps{};
+        const bool ok = HidD_GetAttributes(h, &attrs) != FALSE &&
+            attrs.VendorID == kLogitechVendorId &&
+            HidD_GetPreparsedData(h, &ppd) != FALSE &&
+            HidP_GetCaps(ppd, &caps) == HIDP_STATUS_SUCCESS;
+        if (ppd != nullptr) HidD_FreePreparsedData(ppd);
+        CloseHandle(h);
+        const bool validPage = (caps.UsagePage == 0xFF00U || caps.UsagePage == 0xFF43U);
+        const bool isLong = (caps.OutputReportByteLength == 20U && caps.InputReportByteLength == 20U);
+        const bool isShort = (caps.OutputReportByteLength == 7U && caps.InputReportByteLength == 7U);
+        if (!ok || !validPage || (!isLong && !isShort)) {
+            continue;
+        }
+        std::wstring groupKey = stripColSuffix(pathView);
+        bool replaced = false;
+        for (CandidateIf& existing : candidates) {
+            if (EqualsAsciiI(existing.groupKey, groupKey)) {
+                if (isLong && existing.outLen != 20U) {
+                    existing = {std::move(groupKey), std::wstring(pathView), attrs.ProductID,
+                        caps.OutputReportByteLength, caps.InputReportByteLength};
+                }
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            candidates.push_back({std::move(groupKey), std::wstring(pathView), attrs.ProductID,
+                caps.OutputReportByteLength, caps.InputReportByteLength});
+        }
+    }
+    SetupDiDestroyDeviceInfoList(devInfo);
+
+    for (const CandidateIf& cand : candidates) {
+        if (stopping.load(std::memory_order_acquire)) break;
+        HANDLE h = CreateFileW(cand.path.c_str(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        wchar_t prodBuf[128]{};
+        std::wstring prodName;
+        if (HidD_GetProductString(h, prodBuf, static_cast<ULONG>(sizeof(prodBuf))) != FALSE) {
+            prodBuf[127] = L'\0';
+            prodName = prodBuf;
+        }
+        // Probe direct device index (0xFF) and paired wireless receiver slots (1..6).
+        for (const uint8_t devIdx : {uint8_t{0xFFU}, uint8_t{1U}, uint8_t{2U}, uint8_t{3U},
+                                     uint8_t{4U}, uint8_t{5U}, uint8_t{6U}}) {
+            if (stopping.load(std::memory_order_acquire)) break;
+            ProbeLogitechSlot(h, ev, cand.outLen, cand.inLen, cand.pid, devIdx, prodName, cache, stopping);
+        }
+        CloseHandle(h);
+    }
+    CloseHandle(ev);
+
+    // Emit fresh cached Logitech devices (keeps sleeping mice visible for 30 s).
+    const ULONGLONG now = GetTickCount64();
+    for (auto it = cache.begin(); it != cache.end();) {
+        if (now - it->second.seenAt > kHidppCacheExpiryMs) {
+            it = cache.erase(it);
+        } else {
+            outDevices.push_back(it->second.device);
+            ++it;
+        }
+    }
 }
 
 void CollectBleGattFallback(const std::vector<PeripheralBatteryDevice>& knownPnp,
@@ -470,7 +769,7 @@ void CollectXInputWireless(std::vector<PeripheralBatteryDevice>& devices) {
         XInputStateStub st{};
         XInputBatteryInfoStub info{};
         if (getState(slot, &st) != ERROR_SUCCESS || getBatt(slot, 0x00, &info) != ERROR_SUCCESS) continue;
-        if (info.BatteryType != 0x02 && info.BatteryType != 0x03) continue;  // ALKALINE / NIMH only
+        if (info.BatteryType != 0x02 && info.BatteryType != 0x03) continue;
         const int pct = XInputLevelToPercent(info.BatteryLevel);
         if (pct < 0) continue;
         PeripheralBatteryDevice dev;
@@ -484,68 +783,7 @@ void CollectXInputWireless(std::vector<PeripheralBatteryDevice>& devices) {
     }
 }
 
-bool PollSocketUntil(SOCKET sock, SHORT events, ULONGLONG deadline,
-    const std::atomic<bool>& stopping) noexcept {
-    while (!stopping.load(std::memory_order_acquire)) {
-        const ULONGLONG now = GetTickCount64();
-        if (now >= deadline) return false;
-        WSAPOLLFD pfd{sock, events, 0};
-        const int rc = WSAPoll(&pfd, 1, static_cast<int>(std::min<ULONGLONG>(deadline - now, 150ULL)));
-        if (rc > 0) return (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) == 0;
-        if (rc < 0) return false;
-    }
-    return false;
-}
-
-bool ProbeAppleAapBattery(uint64_t btAddress, const std::atomic<bool>& stopping, AppleAapBattery& out) {
-    out = {};
-    if (btAddress == 0ULL || stopping.load(std::memory_order_acquire)) return false;
-    SOCKET sock = socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM);
-    if (sock == INVALID_SOCKET) return false;
-    struct SocketCloser { SOCKET s; ~SocketCloser() { closesocket(s); } } closer{sock};
-
-    u_long nonBlocking = 1;
-    ioctlsocket(sock, FIONBIO, &nonBlocking);
-    SOCKADDR_BTH addr{};
-    addr.addressFamily = AF_BTH;
-    addr.btAddr = btAddress;
-    addr.serviceClassId = kAppleAapRfcommGuid;
-
-    if (connect(sock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
-        if (WSAGetLastError() != WSAEWOULDBLOCK ||
-            !PollSocketUntil(sock, POLLWRNORM, GetTickCount64() + 1200ULL, stopping)) {
-            return false;
-        }
-        int sockErr = 0, len = sizeof(sockErr);
-        if (getsockopt(sock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&sockErr), &len) != 0 || sockErr != 0) {
-            return false;
-        }
-    }
-
-    auto sendAll = [&](const uint8_t* p, size_t n) {
-        return send(sock, reinterpret_cast<const char*>(p), static_cast<int>(n), 0) == static_cast<int>(n);
-    };
-    if (!sendAll(kAapHandshakePacket.data(), kAapHandshakePacket.size())) return false;
-    Sleep(45);
-    if (stopping.load(std::memory_order_acquire) ||
-        !sendAll(kAapSubscribeNotificationsPacket.data(), kAapSubscribeNotificationsPacket.size())) {
-        return false;
-    }
-
-    const ULONGLONG deadline = GetTickCount64() + 900ULL;
-    uint8_t buf[256]{};
-    while (PollSocketUntil(sock, POLLRDNORM, deadline, stopping)) {
-        const int n = recv(sock, reinterpret_cast<char*>(buf), sizeof(buf), 0);
-        if (n <= 0) break;
-        for (int off = 0; off + 12 <= n; ++off) {
-            if (ParseAppleAapBatteryPacket(buf + off, static_cast<size_t>(n - off), out)) return true;
-        }
-    }
-    return false;
-}
-
 struct CachedBleBeacon { AppleProximityBattery data{}; ULONGLONG seenAt = 0; };
-struct CachedAapEntry { AppleAapBattery data{}; ULONGLONG validAt = 0, lastAttemptAt = 0; bool valid = false; };
 
 struct BatteryEngine {
     std::mutex mutex;
@@ -557,7 +795,6 @@ struct BatteryEngine {
     PeripheralBatterySnapshot published;
     std::mutex bleMutex;
     std::unordered_map<uint16_t, CachedBleBeacon> bleBeacons;
-    std::unordered_map<uint64_t, CachedAapEntry> aapCache;
     std::thread worker;
 };
 
@@ -565,22 +802,26 @@ BatteryEngine& Engine() { static BatteryEngine eng; return eng; }
 
 class BleAppleWatcher {
 public:
-    void SetRunning(bool want) { if (want != m_running) { want ? Start() : Stop(); } }
+    void SetRunning(bool want, bool activeScan) {
+        if (want == m_running && (!want || activeScan == m_activeScan)) return;
+        Stop();
+        if (want) Start(activeScan);
+    }
     ~BleAppleWatcher() { Stop(); }
 
 private:
-    void Start() {
+    void Start(bool activeScan) {
         namespace adv = winrt::Windows::Devices::Bluetooth::Advertisement;
         namespace streams = winrt::Windows::Storage::Streams;
         try {
             adv::BluetoothLEAdvertisementWatcher watcher;
-            watcher.ScanningMode(adv::BluetoothLEScanningMode::Passive);
-            adv::BluetoothLEManufacturerData filter;
-            filter.CompanyId(kAppleVendorId);
-            watcher.AdvertisementFilter().Advertisement().ManufacturerData().Append(filter);
+            watcher.ScanningMode(activeScan ? adv::BluetoothLEScanningMode::Active
+                                            : adv::BluetoothLEScanningMode::Passive);
+            try { watcher.AllowExtendedAdvertisements(true); } catch (...) {}
             m_token = watcher.Received([](const auto&, const adv::BluetoothLEAdvertisementReceivedEventArgs& args) {
                 try {
-                    if (args.RawSignalStrengthInDBm() < kBleMinRssiDbm) return;
+                    const int rssi = static_cast<int>(args.RawSignalStrengthInDBm());
+                    if (rssi < kBleMinRssiDbm) return;
                     const auto mdList = args.Advertisement().ManufacturerData();
                     if (!mdList) return;
                     for (const auto& md : mdList) {
@@ -591,6 +832,7 @@ private:
                         streams::DataReader::FromBuffer(buf).ReadBytes(winrt::array_view<uint8_t>(raw.data(), len));
                         AppleProximityBattery parsed{};
                         if (!ParseAppleProximityBattery(raw.data(), len, parsed)) continue;
+                        parsed.rssi = rssi;
                         BatteryEngine& eng = Engine();
                         bool changed = false;
                         {
@@ -614,6 +856,7 @@ private:
             watcher.Start();
             m_watcher = std::move(watcher);
             m_running = true;
+            m_activeScan = activeScan;
         } catch (...) {
             m_running = false;
         }
@@ -631,11 +874,13 @@ private:
         m_token = {};
         m_watcher = nullptr;
         m_running = false;
+        m_activeScan = false;
     }
 
     winrt::Windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisementWatcher m_watcher{nullptr};
     winrt::event_token m_token{};
     bool m_running = false;
+    bool m_activeScan = false;
 };
 
 void PublishSnapshot(PeripheralBatterySnapshot next) {
@@ -659,13 +904,12 @@ void PublishSnapshot(PeripheralBatterySnapshot next) {
 void WorkerLoop() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
-    WSADATA wsaData{};
-    const bool wsaOk = (WSAStartup(MAKEWORD(2, 2), &wsaData) == 0);
 
     BleAppleWatcher bleWatcher;
     BatteryEngine& eng = Engine();
     std::vector<PeripheralBatteryDevice> cachedAux;
     std::unordered_map<uint64_t, ULONGLONG> negativeBasCache;
+    std::unordered_map<std::wstring, HidppDeviceCacheEntry> hidppCache;
 
     for (;;) {
         bool homeVisible = false, pageOpen = false, force = false, bleWake = false, firstRun = false;
@@ -675,7 +919,7 @@ void WorkerLoop() {
                 const uint32_t intervalMs = DesiredBatteryPollIntervalMs(eng.homeVisible, eng.pageOpen);
                 if (intervalMs == 0U) {
                     lock.unlock();
-                    bleWatcher.SetRunning(false);
+                    bleWatcher.SetRunning(false, false);
                     lock.lock();
                     if (eng.stopping) break;
                     if (DesiredBatteryPollIntervalMs(eng.homeVisible, eng.pageOpen) == 0U) {
@@ -694,8 +938,8 @@ void WorkerLoop() {
             bleWake = std::exchange(eng.bleDirty, false);
             firstRun = !eng.hasPublished;
         }
-        if (!homeVisible && !pageOpen) { bleWatcher.SetRunning(false); continue; }
-        bleWatcher.SetRunning(true);
+        if (!homeVisible && !pageOpen) { bleWatcher.SetRunning(false, false); continue; }
+        bleWatcher.SetRunning(true, pageOpen);
 
         if (force || firstRun) {
             PeripheralBatterySnapshot scanSnap;
@@ -713,36 +957,11 @@ void WorkerLoop() {
         if (!bleWake || force || firstRun) {
             if (force) negativeBasCache.clear();
             cachedAux.clear();
+            CollectLogitechHidppDevices(cachedAux, hidppCache, eng.stopping);
             CollectBleGattFallback(collected, cachedAux, negativeBasCache, eng.stopping);
             CollectXInputWireless(cachedAux);
         }
         collected.insert(collected.end(), cachedAux.begin(), cachedAux.end());
-
-        if (wsaOk && (pageOpen || force || !bleWake)) {
-            const ULONGLONG now = GetTickCount64();
-            for (PeripheralBatteryDevice& dev : collected) {
-                if (eng.stopping.load(std::memory_order_acquire)) break;
-                if (dev.bluetoothAddress == 0ULL || (dev.kind != PeripheralKind::AirPods &&
-                    dev.kind != PeripheralKind::AirPodsMax && dev.kind != PeripheralKind::BeatsEarbuds)) {
-                    continue;
-                }
-                CachedAapEntry& cache = eng.aapCache[dev.bluetoothAddress];
-                const bool fresh = cache.valid && (now - cache.validAt) < kAapReadingExpiryMs;
-                const bool cooled = cache.lastAttemptAt == 0ULL || (now - cache.lastAttemptAt) >= kAapRetryCooldownMs;
-                if (force || (!fresh && cooled)) {
-                    cache.lastAttemptAt = now;
-                    AppleAapBattery aap{};
-                    if (ProbeAppleAapBattery(dev.bluetoothAddress, eng.stopping, aap)) {
-                        cache.data = aap;
-                        cache.valid = true;
-                        cache.validAt = GetTickCount64();
-                    }
-                }
-                if (cache.valid && (GetTickCount64() - cache.validAt) < kAapReadingExpiryMs * 2ULL) {
-                    ApplyAapBattery(dev, cache.data);
-                }
-            }
-        }
 
         std::vector<AppleProximityBattery> activeBeacons;
         {
@@ -763,8 +982,7 @@ void WorkerLoop() {
         PublishSnapshot(std::move(snap));
     }
 
-    bleWatcher.SetRunning(false);
-    if (wsaOk) WSACleanup();
+    bleWatcher.SetRunning(false, false);
 }
 
 void EnsureWorkerStarted() noexcept {
