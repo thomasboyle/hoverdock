@@ -1776,7 +1776,8 @@ bool InjectStartHotkey(bool useCtrlEsc = false) {
         foregroundThread = GetWindowThreadProcessId(foreground, nullptr);
     }
     const DWORD thisThread = GetCurrentThreadId();
-    const bool attached = foregroundThread != 0 && foregroundThread != thisThread &&
+    const bool attached = foreground != nullptr && IsHungAppWindow(foreground) == FALSE &&
+        foregroundThread != 0 && foregroundThread != thisThread &&
         AttachThreadInput(thisThread, foregroundThread, TRUE) != FALSE;
 
     HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
@@ -3484,7 +3485,9 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
             m_renderer.ResetAfterWake();
         }
         RebuildLayout(true);
-        HideTaskbar();
+        // Defer taskbar suppression off the synchronous WM_DISPLAYCHANGE send
+        // so fullscreen game mode switches cannot deadlock on Explorer.
+        PostMessageW(m_window, kStartupTaskbarMessage, 0, 0);
         SyncSearchHotkeyForFullscreen();
         ScheduleWakeLayoutSettle();
         return 0;
@@ -3681,6 +3684,9 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
         } else if (branch == 1) {
             FinishDrag(point);
         } else {
+            if (GetCapture() == m_inputWindow) {
+                ReleaseCapture();
+            }
             ActivatePressedApp();
         }
         if (GetCapture() == m_inputWindow) {
@@ -14497,7 +14503,7 @@ void DockApp::RestoreTaskbar() {
             }
         }
         SetWindowPos(taskbar, HWND_BOTTOM, 0, 0, 0, 0,
-            SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     }
     if (m_taskbarHidden) {
         Log(L"Native taskbar restored.");
@@ -14704,7 +14710,7 @@ bool DockApp::ExpandSecondaryMonitorWorkAreas(bool force) {
             HideTaskbarWindow(tray);
             SetWindowPos(tray, HWND_BOTTOM, information.rcMonitor.left, information.rcMonitor.bottom,
                 information.rcMonitor.right - information.rcMonitor.left, 0,
-                SWP_NOACTIVATE | SWP_HIDEWINDOW);
+                SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_ASYNCWINDOWPOS);
             changed = true;
         }
     }
@@ -14887,7 +14893,8 @@ bool DockApp::CollapseNativeTaskbarAppBar(bool force) {
         SHAppBarMessage(ABM_SETPOS, &data);
         SHAppBarMessage(ABM_WINDOWPOSCHANGED, &data);
         SetWindowPos(tray, HWND_BOTTOM, monitorBounds.left, monitorBounds.bottom,
-            monitorBounds.right - monitorBounds.left, 0, SWP_NOACTIVATE | SWP_HIDEWINDOW);
+            monitorBounds.right - monitorBounds.left, 0,
+            SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_ASYNCWINDOWPOS);
         RECT collapsedRect = trayRect;
         GetWindowRect(tray, &collapsedRect);
         m_collapsedTaskbarScratch.emplace_back(tray, collapsedRect);

@@ -2926,15 +2926,21 @@ bool Renderer::Render(const DockRenderState& state) {
     Check(m_commandList->Close(), "Close command list");
     ID3D12CommandList* lists[] = {m_commandList.Get()};
     m_queue->ExecuteCommandLists(1, lists);
+    HRESULT presentResult = S_OK;
     {
         ProfileScope presentScope("Renderer::Present");
-        Check(m_swapChain->Present(state.allowBlockingGpuWait ? 1 : 0, 0), "Present composition frame");
+        presentResult = m_swapChain->Present(state.allowBlockingGpuWait ? 1 : 0, 0);
     }
-    m_lastDockSelfPresentMs = GetTickCount64();
     SignalFrame(frame);
     if (uploadedBackdrop) {
         m_backdropCopyFenceValue = frame.fenceValue;
     }
+    if (presentResult == DXGI_ERROR_WAS_STILL_DRAWING ||
+        presentResult == DXGI_ERROR_MODE_CHANGE_IN_PROGRESS) {
+        return false;
+    }
+    Check(presentResult, "Present composition frame");
+    m_lastDockSelfPresentMs = GetTickCount64();
     return true;
 }
 

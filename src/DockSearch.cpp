@@ -400,7 +400,8 @@ bool ForceForeground(HWND window) {
     const HWND foreground = GetForegroundWindow();
     const DWORD foregroundThread = foreground != nullptr ? GetWindowThreadProcessId(foreground, nullptr) : 0;
     const DWORD thisThread = GetCurrentThreadId();
-    const bool attached = foregroundThread != 0 && foregroundThread != thisThread &&
+    const bool attached = foreground != nullptr && IsHungAppWindow(foreground) == FALSE &&
+        foregroundThread != 0 && foregroundThread != thisThread &&
         AttachThreadInput(thisThread, foregroundThread, TRUE) != FALSE;
     SetForegroundWindow(window);
     BringWindowToTop(window);

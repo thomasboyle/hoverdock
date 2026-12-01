@@ -1526,27 +1526,49 @@ bool WindowCatalog::TryActivate(const PinnedApp& app, HWND preferredWindow) cons
         foreground = preferredWindow;
     }
     // Restore minimized windows bottom-first (async: never blocks on a hung
-    // app), then reassert the z-order bottom-first without activating, so the
-    // final foreground handoff lands on the intended window. One deliberate
-    // deviation from macOS: minimized windows are restored, since Windows
-    // users expect click-to-restore and there is no thumbnail strip here.
+    // app). For multi-window apps, raise sibling windows asynchronously
+    // (SWP_ASYNCWINDOWPOS) so a hung or fullscreen-restoring game (e.g.
+    // cs2.exe during mode switch) can never block or deadlock the dock UI
+    // thread (AppHangXProcB1). Single-window apps go straight to
+    // ShowWindowAsync + SetForegroundWindow without a redundant SetWindowPos
+    // racing SW_RESTORE.
+    constexpr UINT kAsyncRaiseFlags =
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
     for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
         if (IsIconic(*it) != FALSE) {
             ShowWindowAsync(*it, SW_RESTORE);
         }
     }
-    for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
-        SetWindowPos(*it, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (windows.size() > 1U) {
+        for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
+            if (*it == foreground || IsHungAppWindow(*it) != FALSE) {
+                continue;
+            }
+            SetWindowPos(*it, HWND_TOP, 0, 0, 0, 0, kAsyncRaiseFlags);
+        }
+        if (IsHungAppWindow(foreground) == FALSE) {
+            SetWindowPos(foreground, HWND_TOP, 0, 0, 0, 0, kAsyncRaiseFlags);
+        }
+    }
+    DWORD foregroundPid = 0;
+    GetWindowThreadProcessId(foreground, &foregroundPid);
+    if (foregroundPid != 0) {
+        AllowSetForegroundWindow(foregroundPid);
     }
     if (SetForegroundWindow(foreground) != FALSE) {
         return true;
     }
 
-    FLASHWINFO flash{sizeof(flash)};
-    flash.hwnd = foreground;
-    flash.dwFlags = FLASHW_TRAY;
-    flash.uCount = 3;
-    FlashWindowEx(&flash);
+    if (IsHungAppWindow(foreground) == FALSE) {
+        if (windows.size() == 1U) {
+            SetWindowPos(foreground, HWND_TOP, 0, 0, 0, 0, kAsyncRaiseFlags);
+        }
+        FLASHWINFO flash{sizeof(flash)};
+        flash.hwnd = foreground;
+        flash.dwFlags = FLASHW_TRAY;
+        flash.uCount = 3;
+        FlashWindowEx(&flash);
+    }
     // The app is running and was brought forward: a denied foreground grab
     // (foreground-lock timeout) must not read as "not running" and launch a
     // duplicate.

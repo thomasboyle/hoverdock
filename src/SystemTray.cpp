@@ -1473,34 +1473,44 @@ bool ForceForegroundWindow(HWND target, bool showWindow) {
     if (target == nullptr || IsWindow(target) == FALSE) {
         return false;
     }
+    const bool targetHung = IsHungAppWindow(target) != FALSE;
+    constexpr UINT kAsyncRaiseFlags =
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
     if (showWindow) {
         if (IsIconic(target) != FALSE) {
             ShowWindowAsync(target, SW_RESTORE);
         } else if (IsWindowVisible(target) == FALSE) {
             ShowWindowAsync(target, SW_SHOW);
         }
-        SetWindowPos(target, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if (!targetHung) {
+            SetWindowPos(target, HWND_TOP, 0, 0, 0, 0, kAsyncRaiseFlags);
+        }
     }
     DWORD pid = 0;
     GetWindowThreadProcessId(target, &pid);
     if (pid != 0) {
         AllowSetForegroundWindow(pid);
     }
-    BringWindowToTop(target);
+    if (!showWindow && !targetHung) {
+        SetWindowPos(target, HWND_TOP, 0, 0, 0, 0, kAsyncRaiseFlags);
+    }
     if (SetForegroundWindow(target) != FALSE) {
         return true;
     }
-    const HWND fg = GetForegroundWindow();
-    const DWORD fgThread = fg != nullptr ? GetWindowThreadProcessId(fg, nullptr) : 0;
-    const DWORD curThread = GetCurrentThreadId();
-    if (fgThread != 0 && fgThread != curThread &&
-        AttachThreadInput(curThread, fgThread, TRUE) != FALSE) {
-        BringWindowToTop(target);
-        SetForegroundWindow(target);
-        AttachThreadInput(curThread, fgThread, FALSE);
-    }
-    if (showWindow && GetForegroundWindow() != target) {
-        SwitchToThisWindow(target, TRUE);
+    if (!targetHung) {
+        const HWND fg = GetForegroundWindow();
+        const DWORD fgThread = fg != nullptr ? GetWindowThreadProcessId(fg, nullptr) : 0;
+        const DWORD curThread = GetCurrentThreadId();
+        if (fg != nullptr && IsHungAppWindow(fg) == FALSE &&
+            fgThread != 0 && fgThread != curThread &&
+            AttachThreadInput(curThread, fgThread, TRUE) != FALSE) {
+            SetWindowPos(target, HWND_TOP, 0, 0, 0, 0, kAsyncRaiseFlags);
+            SetForegroundWindow(target);
+            AttachThreadInput(curThread, fgThread, FALSE);
+        }
+        if (showWindow && GetForegroundWindow() != target) {
+            SwitchToThisWindow(target, TRUE);
+        }
     }
     return true;
 }
@@ -1918,12 +1928,12 @@ void HideShellTrayIfShown(bool hideShellTray = true) noexcept {
         HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
         if (tray != nullptr && IsWindowVisible(tray) != FALSE) {
             SetWindowPos(tray, HWND_BOTTOM, 0, 0, 0, 0,
-                SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         }
     }
     HWND overflow = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
     if (overflow != nullptr && IsWindowVisible(overflow) != FALSE) {
-        ShowWindow(overflow, SW_HIDE);
+        ShowWindowAsync(overflow, SW_HIDE);
     }
 }
 
@@ -2101,7 +2111,8 @@ std::vector<TrayNotifyIcon> EnumerateShellButtons(bool assignIcons = true) {
                     HideShellTrayIfShown(!trayWasVisible);
                 } else if (!trayWasVisible && IsWindowVisible(trayWindow) != FALSE) {
                     SetWindowPos(trayWindow, HWND_BOTTOM, 0, 0, 0, 0,
-                        SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                        SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+                            SWP_ASYNCWINDOWPOS);
                 }
                 const HWND currentFg = GetForegroundWindow();
                 if (prevForeground != nullptr && currentFg != prevForeground &&
