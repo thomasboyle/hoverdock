@@ -968,4 +968,15 @@ inline void AppendSmallUnsigned(std::wstring& dst, int value) {
     return out;
 }
 
+// True when Boost should temporarily shift a fan channel to the Performance
+// curve: never overrides non-controllable fans, Manual fixed speeds, channels
+// already on Performance, or channels where the user configured a custom curve.
+[[nodiscard]] constexpr bool ShouldBoostFanChannel(FanControlMode mode, bool controllable,
+    bool hasCustomCurve) noexcept {
+    if (!controllable || hasCustomCurve) {
+        return false;
+    }
+    return mode != FanControlMode::Performance && mode != FanControlMode::Manual;
+}
+
 }  // namespace fan_policy

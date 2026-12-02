@@ -1,23 +1,41 @@
 #include "PerfBoost.h"
+#include "PerfBoostPolicy.h"
+#include "FanControl.h"
 
 #include <Psapi.h>
 #include <TlHelp32.h>
 #include <WtsApi32.h>
 #include <WinReg.h>
 #include <ShlObj.h>
+#include <ShObjIdl.h>
+#include <dwmapi.h>
+#include <mmdeviceapi.h>
+#include <powrprof.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cwctype>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 
 namespace {
 
+using namespace perf_boost_policy;
+
 constexpr size_t kMaxCandidates = 40;
-constexpr size_t kCpuSampleCap = 60;
 constexpr DWORD kCpuSampleDelayMs = 400;
+
+// Ultimate Performance source GUID & Windows 11 Best Performance overlay GUID.
+constexpr GUID kUltimatePowerSchemeSource = {
+    0xe9a42b02, 0xd5df, 0x448d, {0xaa, 0x00, 0x03, 0xf1, 0x47, 0x49, 0xeb, 0x61}
+};
+constexpr GUID kBestPerformanceOverlayGuid = {
+    0xded574b5, 0x45a0, 0x4f42, {0x87, 0x37, 0x46, 0x34, 0x5c, 0x09, 0xc2, 0x38}
+};
 
 std::wstring ToLower(std::wstring value) {
     _wcslwr_s(value.data(), value.size() + 1);
@@ -28,7 +46,7 @@ bool EqualInsensitive(const std::wstring& left, const std::wstring& right) {
     return left.size() == right.size() && _wcsicmp(left.c_str(), right.c_str()) == 0;
 }
 
-std::wstring FileNameOf(const std::wstring& path) {
+std::wstring FileNameOfStr(const std::wstring& path) {
     const size_t slash = path.find_last_of(L"\\/");
     return slash == std::wstring::npos ? path : path.substr(slash + 1);
 }
@@ -43,59 +61,13 @@ std::wstring SystemRootDirectory() {
     return ToLower(root);
 }
 
-bool PathUnderDirectory(const std::wstring& lowerPath, const std::wstring& lowerDirectory) {
-    if (lowerDirectory.empty() || lowerPath.size() <= lowerDirectory.size()) {
-        return false;
-    }
-    if (lowerPath.compare(0, lowerDirectory.size(), lowerDirectory) != 0) {
-        return false;
-    }
-    const wchar_t next = lowerPath[lowerDirectory.size()];
-    return next == L'\\' || next == L'/';
+const std::wstring& CachedSystemRoot() {
+    static const std::wstring root = SystemRootDirectory();
+    return root;
 }
 
-// OS-critical, shell-hosting, security, and console processes. Anything here
-// is never a boost candidate, regardless of what Jev says.
-bool IsCriticalFileName(const std::wstring& lowerName) {
-    static const wchar_t* const kCritical[] = {
-        L"dock.exe", L"explorer.exe", L"dwm.exe", L"sihost.exe", L"ctfmon.exe",
-        L"csrss.exe", L"smss.exe", L"wininit.exe", L"winlogon.exe", L"services.exe",
-        L"lsass.exe", L"lsaiso.exe", L"fontdrvhost.exe", L"conhost.exe",
-        L"dllhost.exe", L"rundll32.exe", L"taskhostw.exe", L"svchost.exe",
-        L"shellexperiencehost.exe", L"startmenuexperiencehost.exe", L"searchhost.exe",
-        L"searchapp.exe", L"textinputhost.exe", L"applicationframehost.exe",
-        L"audiodg.exe", L"wudfhost.exe", L"smartscreen.exe", L"msmpeng.exe",
-        L"nissrv.exe", L"spoolsv.exe", L"registry",
-        L"securityhealthsystray.exe",
-    };
-    for (const wchar_t* critical : kCritical) {
-        if (lowerName == critical) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool IsUiHelperProcess(const std::wstring& lowerName) {
-    static const wchar_t* const kHelperSubstrings[] = {
-        L"webhelper", L"crashpad", L"crashhandler", L"crashreporter",
-        L"gpu-process", L"renderer", L"utility", L"plugin-container",
-        L"sandbox", L"subprocess", L"subproc",
-    };
-    for (const wchar_t* substring : kHelperSubstrings) {
-        if (lowerName.find(substring) != std::wstring::npos) {
-            return true;
-        }
-    }
-    static const wchar_t* const kHelperSuffixes[] = {
-        L" helper", L" helper.exe", L"helper.exe",
-    };
-    for (const wchar_t* suffix : kHelperSuffixes) {
-        if (lowerName.ends_with(suffix)) {
-            return true;
-        }
-    }
-    return false;
+bool IsUnderSystemRoot(const std::wstring& exePath) {
+    return PathUnderDirectory(exePath, CachedSystemRoot());
 }
 
 DWORD ForegroundProcessId() {
@@ -108,8 +80,18 @@ DWORD ForegroundProcessId() {
 }
 
 std::wstring ProcessImagePath(HANDLE process) {
+    // 512-wchar stack buffer covers >99.9% of Windows paths with zero transient
+    // 64 KB heap allocation per enumerated process.
+    wchar_t stackBuf[512]{};
+    DWORD length = static_cast<DWORD>(std::size(stackBuf));
+    if (QueryFullProcessImageNameW(process, 0, stackBuf, &length) != FALSE) {
+        return std::wstring(stackBuf, length);
+    }
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+        return {};
+    }
     std::wstring path(32768, L'\0');
-    DWORD length = static_cast<DWORD>(path.size());
+    length = static_cast<DWORD>(path.size());
     if (QueryFullProcessImageNameW(process, 0, path.data(), &length) == FALSE) {
         return {};
     }
@@ -117,89 +99,62 @@ std::wstring ProcessImagePath(HANDLE process) {
     return path;
 }
 
-uint64_t ProcessAgeSeconds(HANDLE process) {
+bool ProcessCreationTime(HANDLE process, uint64_t& outCreation100ns) {
     FILETIME created{};
     FILETIME exited{};
     FILETIME kernel{};
     FILETIME user{};
     if (GetProcessTimes(process, &created, &exited, &kernel, &user) == FALSE) {
+        return false;
+    }
+    ULARGE_INTEGER start{};
+    start.LowPart = created.dwLowDateTime;
+    start.HighPart = created.dwHighDateTime;
+    outCreation100ns = start.QuadPart;
+    return true;
+}
+
+uint64_t ProcessAgeSeconds(HANDLE process) {
+    uint64_t start = 0;
+    if (!ProcessCreationTime(process, start)) {
         return 0;
     }
     FILETIME now{};
     GetSystemTimeAsFileTime(&now);
-    ULARGE_INTEGER start{};
-    start.LowPart = created.dwLowDateTime;
-    start.HighPart = created.dwHighDateTime;
     ULARGE_INTEGER current{};
     current.LowPart = now.dwLowDateTime;
     current.HighPart = now.dwHighDateTime;
-    if (current.QuadPart <= start.QuadPart) {
+    if (current.QuadPart <= start) {
         return 0;
     }
-    return (current.QuadPart - start.QuadPart) / 10000000ULL;
+    return (current.QuadPart - start) / 10000000ULL;
 }
 
-uint64_t ProcessMemoryBytes(HANDLE process) {
-    // Reuse caller's handle when possible; skip a second OpenProcess per PID.
-    PROCESS_MEMORY_COUNTERS counters{};
-    if (GetProcessMemoryInfo(process, &counters, sizeof(counters)) != FALSE) {
-        return static_cast<uint64_t>(counters.WorkingSetSize);
+// Prefer private commit bytes (PrivateUsage) so shared DLLs are not
+// double-counted across multi-process Chromium/Electron apps.
+uint64_t ProcessPrivateMemoryBytes(HANDLE process) {
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    counters.cb = sizeof(counters);
+    if (GetProcessMemoryInfo(process, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
+            sizeof(counters)) != FALSE) {
+        return counters.PrivateUsage > 0
+            ? static_cast<uint64_t>(counters.PrivateUsage)
+            : static_cast<uint64_t>(counters.WorkingSetSize);
     }
     HANDLE memoryProcess = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE,
         GetProcessId(process));
     if (memoryProcess == nullptr) {
         return 0;
     }
-    const BOOL ok = GetProcessMemoryInfo(memoryProcess, &counters, sizeof(counters));
+    const BOOL ok = GetProcessMemoryInfo(memoryProcess,
+        reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters));
     CloseHandle(memoryProcess);
-    return ok == FALSE ? 0 : static_cast<uint64_t>(counters.WorkingSetSize);
-}
-
-struct WindowBucket {
-    bool hasWindow = false;
-    std::wstring visibleTitle;
-    std::wstring anyTitle;
-};
-
-struct WindowWalk {
-    std::unordered_map<DWORD, WindowBucket>* buckets = nullptr;
-};
-
-BOOL CALLBACK CollectTopWindows(HWND window, LPARAM data) {
-    auto* walk = reinterpret_cast<WindowWalk*>(data);
-    if (GetWindow(window, GW_OWNER) != nullptr) {
-        return TRUE;
+    if (ok == FALSE) {
+        return 0;
     }
-    // Skip the dock's own windows; the dock PID is filtered separately, but
-    // this keeps helper hosts out of other processes' buckets.
-    wchar_t className[64]{};
-    GetClassNameW(window, className, static_cast<int>(std::size(className)));
-    DWORD pid = 0;
-    GetWindowThreadProcessId(window, &pid);
-    if (pid == 0) {
-        return TRUE;
-    }
-    auto& bucket = (*walk->buckets)[pid];
-    bucket.hasWindow = true;
-    // Never use GetWindowTextW / GetWindowTextLengthW: both send WM_GETTEXT
-    // cross-process and can block forever on a hung UI thread, which froze
-    // Boost on "Startup apps..." after startup Jev had already returned.
-    wchar_t titleBuf[513]{};
-    DWORD_PTR sent = 0;
-    if (SendMessageTimeoutW(window, WM_GETTEXT, static_cast<WPARAM>(std::size(titleBuf)),
-            reinterpret_cast<LPARAM>(titleBuf), SMTO_ABORTIFHUNG | SMTO_BLOCK, 50,
-            &sent) == 0 ||
-        sent == 0 || titleBuf[0] == 0) {
-        return TRUE;
-    }
-    const std::wstring title = titleBuf;
-    if (bucket.anyTitle.empty()) {
-        bucket.anyTitle = title;
-    }
-    if (bucket.visibleTitle.empty() && IsWindowVisible(window) != FALSE) {
-        bucket.visibleTitle = title;
-    }
-    return TRUE;
+    return counters.PrivateUsage > 0
+        ? static_cast<uint64_t>(counters.PrivateUsage)
+        : static_cast<uint64_t>(counters.WorkingSetSize);
 }
 
 uint64_t CpuTime100ns(HANDLE process) {
@@ -217,6 +172,946 @@ uint64_t CpuTime100ns(HANDLE process) {
     userTime.LowPart = user.dwLowDateTime;
     userTime.HighPart = user.dwHighDateTime;
     return kernelTime.QuadPart + userTime.QuadPart;
+}
+
+bool QuerySystemMemory(uint64_t& availOut, uint64_t& totalOut) {
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status) == FALSE) {
+        return false;
+    }
+    availOut = static_cast<uint64_t>(status.ullAvailPhys);
+    totalOut = static_cast<uint64_t>(status.ullTotalPhys);
+    return true;
+}
+
+// Local WASAPI session interfaces matching Windows' audiopolicy.h ABI
+// (avoids case-insensitive header collision with src/AudioPolicy.h).
+constexpr int kWasapiSessionStateActive = 1;
+constexpr GUID kIidAudioSessionManager2 = {
+    0x77aa99a0, 0x1bd6, 0x484f, {0x8b, 0xc7, 0x2c, 0x65, 0x4c, 0x9a, 0x9b, 0x6f}
+};
+constexpr GUID kIidAudioSessionControl2 = {
+    0xbfb7ff88, 0x7239, 0x4fc9, {0x8f, 0xa2, 0x07, 0xc9, 0x50, 0xbe, 0x9c, 0x6d}
+};
+
+struct IWasapiSessionControl : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetState(int* pRetVal) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDisplayName(LPWSTR* pRetVal) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDisplayName(LPCWSTR value, LPCGUID eventContext) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetIconPath(LPWSTR* pRetVal) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetIconPath(LPCWSTR value, LPCGUID eventContext) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetGroupingParam(GUID* pRetVal) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetGroupingParam(LPCGUID overrideParam, LPCGUID eventContext) = 0;
+    virtual HRESULT STDMETHODCALLTYPE RegisterAudioSessionNotification(IUnknown* notifications) = 0;
+    virtual HRESULT STDMETHODCALLTYPE UnregisterAudioSessionNotification(IUnknown* notifications) = 0;
+};
+
+struct IWasapiSessionControl2 : public IWasapiSessionControl {
+    virtual HRESULT STDMETHODCALLTYPE GetSessionIdentifier(LPWSTR* pRetVal) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetSessionInstanceIdentifier(LPWSTR* pRetVal) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetProcessId(DWORD* pRetVal) = 0;
+    virtual HRESULT STDMETHODCALLTYPE IsSystemSoundsSession() = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDuckingPreference(BOOL optOut) = 0;
+};
+
+struct IWasapiSessionEnumerator : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetCount(int* sessionCount) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetSession(int sessionIndex, IWasapiSessionControl** session) = 0;
+};
+
+struct IWasapiSessionManager : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetAudioSessionControl(LPCGUID audioSessionGuid,
+        DWORD streamFlags, IWasapiSessionControl** sessionControl) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetSimpleAudioVolume(LPCGUID audioSessionGuid,
+        DWORD streamFlags, IUnknown** audioVolume) = 0;
+};
+
+struct IWasapiSessionManager2 : public IWasapiSessionManager {
+    virtual HRESULT STDMETHODCALLTYPE GetSessionEnumerator(
+        IWasapiSessionEnumerator** sessionEnum) = 0;
+    virtual HRESULT STDMETHODCALLTYPE RegisterSessionNotification(IUnknown* notification) = 0;
+    virtual HRESULT STDMETHODCALLTYPE UnregisterSessionNotification(IUnknown* notification) = 0;
+    virtual HRESULT STDMETHODCALLTYPE RegisterDuckNotification(LPCWSTR sessionId,
+        IUnknown* duckNotification) = 0;
+    virtual HRESULT STDMETHODCALLTYPE UnregisterDuckNotification(IUnknown* duckNotification) = 0;
+};
+
+// Collect all PIDs currently owning an active WASAPI audio session (render or
+// capture) so music, Discord voice, calls, and recording apps are never
+// throttled, trimmed, or closed.
+std::unordered_set<DWORD> CollectActiveAudioPids() {
+    std::unordered_set<DWORD> pids;
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool comOwned = SUCCEEDED(comHr);
+    if (FAILED(comHr) && comHr != RPC_E_CHANGED_MODE) {
+        return pids;
+    }
+
+    IMMDeviceEnumerator* enumerator = nullptr;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+            IID_PPV_ARGS(&enumerator))) &&
+        enumerator != nullptr) {
+        constexpr EDataFlow kFlows[2] = {eRender, eCapture};
+        for (EDataFlow flow : kFlows) {
+            IMMDeviceCollection* collection = nullptr;
+            if (FAILED(enumerator->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &collection)) ||
+                collection == nullptr) {
+                continue;
+            }
+            UINT deviceCount = 0;
+            if (SUCCEEDED(collection->GetCount(&deviceCount))) {
+                for (UINT i = 0; i < deviceCount; ++i) {
+                    IMMDevice* device = nullptr;
+                    if (FAILED(collection->Item(i, &device)) || device == nullptr) {
+                        continue;
+                    }
+                    IWasapiSessionManager2* manager = nullptr;
+                    if (SUCCEEDED(device->Activate(kIidAudioSessionManager2, CLSCTX_ALL,
+                            nullptr, reinterpret_cast<void**>(&manager))) &&
+                        manager != nullptr) {
+                        IWasapiSessionEnumerator* sessions = nullptr;
+                        if (SUCCEEDED(manager->GetSessionEnumerator(&sessions)) &&
+                            sessions != nullptr) {
+                            int sessionCount = 0;
+                            if (SUCCEEDED(sessions->GetCount(&sessionCount))) {
+                                for (int s = 0; s < sessionCount; ++s) {
+                                    IWasapiSessionControl* control = nullptr;
+                                    if (FAILED(sessions->GetSession(s, &control)) ||
+                                        control == nullptr) {
+                                        continue;
+                                    }
+                                    int state = 0;
+                                    if (SUCCEEDED(control->GetState(&state)) &&
+                                        state == kWasapiSessionStateActive) {
+                                        IWasapiSessionControl2* control2 = nullptr;
+                                        if (SUCCEEDED(control->QueryInterface(
+                                                kIidAudioSessionControl2,
+                                                reinterpret_cast<void**>(&control2))) &&
+                                            control2 != nullptr) {
+                                            DWORD pid = 0;
+                                            if (SUCCEEDED(control2->GetProcessId(&pid)) &&
+                                                pid != 0) {
+                                                pids.insert(pid);
+                                            }
+                                            control2->Release();
+                                        }
+                                    }
+                                    control->Release();
+                                }
+                            }
+                            sessions->Release();
+                        }
+                        manager->Release();
+                    }
+                    device->Release();
+                }
+            }
+            collection->Release();
+        }
+        enumerator->Release();
+    }
+
+    if (comOwned) {
+        CoUninitialize();
+    }
+    return pids;
+}
+
+bool IsWindowCloaked(HWND window) {
+    DWORD cloaked = 0;
+    return SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+        cloaked != 0;
+}
+
+struct WindowBucket {
+    bool hasWindow = false;
+    bool hasVisibleWindow = false;
+    bool hasNonMinimizedVisible = false;
+    bool hasUnoccludedVisible = false;
+    std::wstring visibleTitle;
+    std::wstring anyTitle;
+};
+
+struct WindowWalk {
+    std::unordered_map<DWORD, WindowBucket>* buckets = nullptr;
+    bool hasFullscreenOccluder = false;
+    DWORD occluderPid = 0;
+    HMONITOR occluderMonitor = nullptr;
+    RECT occluderRect{};
+    bool readTitles = true;
+};
+
+bool RectMostlyCoveredBy(const RECT& inner, const RECT& outer) {
+    if (inner.right <= inner.left || inner.bottom <= inner.top) {
+        return true;
+    }
+    return inner.left >= outer.left - 8 && inner.top >= outer.top - 8 &&
+        inner.right <= outer.right + 8 && inner.bottom <= outer.bottom + 8;
+}
+
+BOOL CALLBACK CollectTopWindows(HWND window, LPARAM data) {
+    auto* walk = reinterpret_cast<WindowWalk*>(data);
+    if (GetWindow(window, GW_OWNER) != nullptr) {
+        return TRUE;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (pid == 0) {
+        return TRUE;
+    }
+    auto& bucket = (*walk->buckets)[pid];
+    bucket.hasWindow = true;
+
+    const bool visible = IsWindowVisible(window) != FALSE && !IsWindowCloaked(window);
+    if (visible) {
+        bucket.hasVisibleWindow = true;
+        const bool minimized = IsIconic(window) != FALSE;
+        if (!minimized) {
+            bucket.hasNonMinimizedVisible = true;
+            bool occluded = false;
+            if (walk->hasFullscreenOccluder && pid != walk->occluderPid) {
+                RECT wr{};
+                if (GetWindowRect(window, &wr) != FALSE) {
+                    const HMONITOR mon = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+                    if (mon == walk->occluderMonitor && RectMostlyCoveredBy(wr, walk->occluderRect)) {
+                        occluded = true;
+                    }
+                }
+            }
+            if (!occluded) {
+                bucket.hasUnoccludedVisible = true;
+            }
+        }
+    }
+
+    if (!walk->readTitles) {
+        return TRUE;
+    }
+    // Never use GetWindowTextW / GetWindowTextLengthW: both send WM_GETTEXT
+    // cross-process and can block forever on a hung UI thread.
+    wchar_t titleBuf[513]{};
+    DWORD_PTR sent = 0;
+    if (SendMessageTimeoutW(window, WM_GETTEXT, static_cast<WPARAM>(std::size(titleBuf)),
+            reinterpret_cast<LPARAM>(titleBuf), SMTO_ABORTIFHUNG | SMTO_BLOCK, 50,
+            &sent) == 0 ||
+        sent == 0 || titleBuf[0] == 0) {
+        return TRUE;
+    }
+    const std::wstring title = titleBuf;
+    if (bucket.anyTitle.empty()) {
+        bucket.anyTitle = title;
+    }
+    if (bucket.visibleTitle.empty() && visible) {
+        bucket.visibleTitle = title;
+    }
+    return TRUE;
+}
+
+void PopulateFullscreenOccluder(DWORD detectedGamePid, WindowWalk& walk) {
+    if (detectedGamePid == 0) {
+        return;
+    }
+    struct GameWinSearch {
+        DWORD pid = 0;
+        HWND best = nullptr;
+        RECT bestRect{};
+        HMONITOR bestMonitor = nullptr;
+    } search{detectedGamePid};
+    EnumWindows(
+        [](HWND hwnd, LPARAM data) -> BOOL {
+            auto* st = reinterpret_cast<GameWinSearch*>(data);
+            if (GetWindow(hwnd, GW_OWNER) != nullptr || IsWindowVisible(hwnd) == FALSE ||
+                IsIconic(hwnd) != FALSE) {
+                return TRUE;
+            }
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (pid != st->pid) {
+                return TRUE;
+            }
+            RECT wr{};
+            if (GetWindowRect(hwnd, &wr) == FALSE) {
+                return TRUE;
+            }
+            const HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{sizeof(mi)};
+            if (mon != nullptr && GetMonitorInfoW(mon, &mi) != FALSE) {
+                const RECT& m = mi.rcMonitor;
+                if (wr.left <= m.left + 8 && wr.top <= m.top + 8 &&
+                    wr.right >= m.right - 8 && wr.bottom >= m.bottom - 8) {
+                    st->best = hwnd;
+                    st->bestRect = m;
+                    st->bestMonitor = mon;
+                    return FALSE;
+                }
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&search));
+    if (search.best != nullptr) {
+        walk.hasFullscreenOccluder = true;
+        walk.occluderPid = detectedGamePid;
+        walk.occluderMonitor = search.bestMonitor;
+        walk.occluderRect = search.bestRect;
+    }
+}
+
+struct LiveProcessInfo {
+    DWORD pid = 0;
+    DWORD parentPid = 0;
+    std::wstring name;
+    std::wstring exePath;
+    uint64_t privateBytes = 0;
+    double cpuPercent = 0.0;
+    uint64_t ageSeconds = 0;
+    bool isSystemRoot = false;
+    bool hasWindow = false;
+    bool hasVisibleWindow = false;
+    bool isMinimized = false;
+    bool isOccluded = false;
+    bool hasActiveAudio = false;
+    bool isRecentlyFocused = false;
+    bool inProtectedTree = false;
+    std::wstring windowTitle;
+};
+
+struct SystemProcessSnapshot {
+    std::vector<LiveProcessInfo> processes;
+    std::vector<uint32_t> protectedPidsSorted;
+    std::unordered_set<std::wstring> exesWithVisibleWindows;
+
+    [[nodiscard]] bool IsProtectedPid(DWORD pid) const noexcept {
+        return std::binary_search(protectedPidsSorted.begin(), protectedPidsSorted.end(),
+            static_cast<uint32_t>(pid));
+    }
+};
+
+SystemProcessSnapshot CaptureSessionSnapshot(DWORD protectedForegroundPid, DWORD detectedGamePid,
+    bool readWindowTitles, const std::vector<DWORD>* recentForegroundPids = nullptr,
+    DWORD cpuSampleMs = 0, bool needAge = false, bool needVisibleExeSet = false,
+    const std::unordered_set<DWORD>* skipCpuSamplePids = nullptr) {
+    SystemProcessSnapshot snap;
+    const DWORD selfPid = GetCurrentProcessId();
+    DWORD selfSession = 0;
+    ProcessIdToSessionId(selfPid, &selfSession);
+    const DWORD currentFgPid = ForegroundProcessId();
+
+    const std::unordered_set<DWORD> activeAudioPids = CollectActiveAudioPids();
+
+    std::unordered_map<DWORD, WindowBucket> buckets;
+    WindowWalk walk{&buckets};
+    walk.readTitles = readWindowTitles;
+    PopulateFullscreenOccluder(detectedGamePid, walk);
+    EnumWindows(&CollectTopWindows, reinterpret_cast<LPARAM>(&walk));
+
+    HANDLE toolhelp = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (toolhelp == INVALID_HANDLE_VALUE) {
+        return snap;
+    }
+
+    std::vector<ProcessLink> links;
+    links.reserve(256);
+
+    struct PendingCpuSample {
+        size_t procIndex = 0;
+        HANDLE handle = nullptr;
+        uint64_t firstCpu = 0;
+    };
+    std::vector<PendingCpuSample> cpuSamples;
+    if (cpuSampleMs > 0) {
+        cpuSamples.reserve(64);
+    }
+
+    std::unordered_set<DWORD> recentSet;
+    if (recentForegroundPids != nullptr) {
+        recentSet.reserve(recentForegroundPids->size());
+        for (DWORD recentPid : *recentForegroundPids) {
+            if (recentPid != 0 && recentPid != selfPid) {
+                recentSet.insert(recentPid);
+            }
+        }
+    }
+
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    for (BOOL more = Process32FirstW(toolhelp, &entry); more != FALSE;
+         more = Process32NextW(toolhelp, &entry)) {
+        const DWORD pid = entry.th32ProcessID;
+        if (pid == 0 || pid == 4) {
+            continue;
+        }
+        DWORD session = 0;
+        if (ProcessIdToSessionId(pid, &session) == FALSE || session != selfSession) {
+            continue;
+        }
+        const std::wstring shortName = entry.szExeFile;
+        links.push_back({static_cast<uint32_t>(pid), static_cast<uint32_t>(entry.th32ParentProcessID),
+            IsShellRootProcessName(shortName)});
+
+        if (pid == selfPid) {
+            continue;
+        }
+
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (process == nullptr) {
+            continue;
+        }
+        LiveProcessInfo info;
+        info.pid = pid;
+        info.parentPid = entry.th32ParentProcessID;
+        info.exePath = ProcessImagePath(process);
+        info.name = info.exePath.empty() ? shortName : FileNameOfStr(info.exePath);
+        info.privateBytes = ProcessPrivateMemoryBytes(process);
+        if (needAge) {
+            info.ageSeconds = ProcessAgeSeconds(process);
+        }
+        info.isSystemRoot = !info.exePath.empty() && IsUnderSystemRoot(info.exePath);
+        info.hasActiveAudio = activeAudioPids.contains(pid);
+        info.isRecentlyFocused = recentSet.contains(pid);
+
+        const auto winIt = buckets.find(pid);
+        if (winIt != buckets.end() && winIt->second.hasWindow) {
+            info.hasWindow = true;
+            info.hasVisibleWindow = winIt->second.hasVisibleWindow;
+            info.isMinimized = winIt->second.hasVisibleWindow && !winIt->second.hasNonMinimizedVisible;
+            info.isOccluded = winIt->second.hasNonMinimizedVisible && !winIt->second.hasUnoccludedVisible;
+            if (readWindowTitles) {
+                info.windowTitle = !winIt->second.visibleTitle.empty()
+                    ? winIt->second.visibleTitle
+                    : winIt->second.anyTitle;
+            }
+            if (needVisibleExeSet && winIt->second.hasNonMinimizedVisible && !info.exePath.empty()) {
+                snap.exesWithVisibleWindows.insert(ToLower(info.exePath));
+            }
+        }
+
+        // Reuse the already-open handle for CPU sampling (1x OpenProcess vs 3x).
+        const bool wantCpu = cpuSampleMs > 0 &&
+            !info.isSystemRoot && !info.hasActiveAudio && !info.isRecentlyFocused &&
+            pid != currentFgPid && pid != protectedForegroundPid && pid != detectedGamePid &&
+            !(info.hasVisibleWindow && !info.isMinimized && !info.isOccluded) &&
+            !IsCriticalProcessName(info.name) && !IsEssentialUserAppName(info.name) &&
+            (skipCpuSamplePids == nullptr || !skipCpuSamplePids->contains(pid));
+        const size_t procIndex = snap.processes.size();
+        snap.processes.push_back(std::move(info));
+        if (wantCpu) {
+            cpuSamples.push_back({procIndex, process, CpuTime100ns(process)});
+        } else {
+            CloseHandle(process);
+        }
+    }
+    CloseHandle(toolhelp);
+
+    std::vector<uint32_t> seeds;
+    seeds.reserve(activeAudioPids.size() + recentSet.size() + 4U);
+    if (currentFgPid != 0 && currentFgPid != selfPid) {
+        seeds.push_back(static_cast<uint32_t>(currentFgPid));
+    }
+    if (protectedForegroundPid != 0 && protectedForegroundPid != selfPid) {
+        seeds.push_back(static_cast<uint32_t>(protectedForegroundPid));
+    }
+    if (detectedGamePid != 0 && detectedGamePid != selfPid) {
+        seeds.push_back(static_cast<uint32_t>(detectedGamePid));
+    }
+    for (DWORD recentPid : recentSet) {
+        seeds.push_back(static_cast<uint32_t>(recentPid));
+    }
+    for (DWORD audioPid : activeAudioPids) {
+        if (audioPid != 0 && audioPid != selfPid) {
+            seeds.push_back(static_cast<uint32_t>(audioPid));
+        }
+    }
+    CollectProtectedPids(links, seeds, snap.protectedPidsSorted);
+    std::sort(snap.protectedPidsSorted.begin(), snap.protectedPidsSorted.end());
+
+    for (LiveProcessInfo& info : snap.processes) {
+        info.inProtectedTree = snap.IsProtectedPid(info.pid);
+    }
+
+    // Filter out any handle whose process turned out to be in the protected tree
+    // before sleeping, so RefreshSession sleeps 0 ms when no new candidates exist.
+    bool anyPendingCpu = false;
+    for (PendingCpuSample& sample : cpuSamples) {
+        if (snap.processes[sample.procIndex].inProtectedTree) {
+            CloseHandle(sample.handle);
+            sample.handle = nullptr;
+        } else {
+            anyPendingCpu = true;
+        }
+    }
+
+    if (anyPendingCpu) {
+        Sleep(cpuSampleMs);
+        SYSTEM_INFO sysInfo{};
+        GetSystemInfo(&sysInfo);
+        const DWORD cpus = (std::max)(1UL, sysInfo.dwNumberOfProcessors);
+        for (PendingCpuSample& sample : cpuSamples) {
+            if (sample.handle == nullptr) {
+                continue;
+            }
+            const uint64_t second = CpuTime100ns(sample.handle);
+            CloseHandle(sample.handle);
+            if (second >= sample.firstCpu) {
+                const double deltaMs = static_cast<double>(second - sample.firstCpu) / 10000.0;
+                snap.processes[sample.procIndex].cpuPercent =
+                    deltaMs / static_cast<double>(cpuSampleMs) * 100.0 /
+                    static_cast<double>(cpus);
+            }
+        }
+    }
+    return snap;
+}
+
+// ---- Dynamic ntdll I/O priority & powrprof overlay helpers -----------------
+constexpr ULONG kProcessIoPriorityClass = 33;
+constexpr ULONG kIoPriorityVeryLow = 0;
+
+using NtQueryInfoProcessFn = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+using NtSetInfoProcessFn = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG);
+using PowerGetEffectiveOverlayFn = DWORD(WINAPI*)(GUID*);
+using PowerSetActiveOverlayFn = DWORD(WINAPI*)(const GUID*);
+
+NtQueryInfoProcessFn ResolveNtQueryInfoProcess() noexcept {
+    static NtQueryInfoProcessFn fn = []() -> NtQueryInfoProcessFn {
+        const HMODULE mod = GetModuleHandleW(L"ntdll.dll");
+        return mod != nullptr
+            ? reinterpret_cast<NtQueryInfoProcessFn>(GetProcAddress(mod, "NtQueryInformationProcess"))
+            : nullptr;
+    }();
+    return fn;
+}
+
+NtSetInfoProcessFn ResolveNtSetInfoProcess() noexcept {
+    static NtSetInfoProcessFn fn = []() -> NtSetInfoProcessFn {
+        const HMODULE mod = GetModuleHandleW(L"ntdll.dll");
+        return mod != nullptr
+            ? reinterpret_cast<NtSetInfoProcessFn>(GetProcAddress(mod, "NtSetInformationProcess"))
+            : nullptr;
+    }();
+    return fn;
+}
+
+PowerGetEffectiveOverlayFn ResolvePowerGetOverlay() noexcept {
+    static PowerGetEffectiveOverlayFn fn = []() -> PowerGetEffectiveOverlayFn {
+        HMODULE mod = GetModuleHandleW(L"powrprof.dll");
+        if (mod == nullptr) {
+            mod = LoadLibraryW(L"powrprof.dll");
+        }
+        return mod != nullptr
+            ? reinterpret_cast<PowerGetEffectiveOverlayFn>(
+                  GetProcAddress(mod, "PowerGetEffectiveOverlayScheme"))
+            : nullptr;
+    }();
+    return fn;
+}
+
+PowerSetActiveOverlayFn ResolvePowerSetOverlay() noexcept {
+    static PowerSetActiveOverlayFn fn = []() -> PowerSetActiveOverlayFn {
+        HMODULE mod = GetModuleHandleW(L"powrprof.dll");
+        if (mod == nullptr) {
+            mod = LoadLibraryW(L"powrprof.dll");
+        }
+        return mod != nullptr
+            ? reinterpret_cast<PowerSetActiveOverlayFn>(
+                  GetProcAddress(mod, "PowerSetActiveOverlayScheme"))
+            : nullptr;
+    }();
+    return fn;
+}
+
+bool FindUltimatePowerScheme(GUID& outScheme) {
+    for (DWORD index = 0; index <= 255; ++index) {
+        GUID candidate{};
+        DWORD bytes = sizeof(candidate);
+        if (PowerEnumerate(nullptr, nullptr, nullptr, ACCESS_SCHEME, static_cast<UCHAR>(index),
+                reinterpret_cast<UCHAR*>(&candidate), &bytes) != ERROR_SUCCESS) {
+            break;
+        }
+        if (IsEqualGUID(candidate, kUltimatePowerSchemeSource) != FALSE) {
+            outScheme = candidate;
+            return true;
+        }
+        DWORD nameBytes = 0;
+        if (PowerReadFriendlyName(nullptr, &candidate, nullptr, nullptr, nullptr, &nameBytes) ==
+                ERROR_SUCCESS &&
+            nameBytes >= sizeof(wchar_t)) {
+            std::wstring name(nameBytes / sizeof(wchar_t), L'\0');
+            if (PowerReadFriendlyName(nullptr, &candidate, nullptr, nullptr,
+                    reinterpret_cast<UCHAR*>(name.data()), &nameBytes) == ERROR_SUCCESS) {
+                name.resize(wcslen(name.c_str()));
+                if (EqualsIgnoreCase(name, L"Ultimate Performance")) {
+                    outScheme = candidate;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// ---- Reversible Boost Session State ----------------------------------------
+
+struct SavedProcessState {
+    DWORD pid = 0;
+    DWORD parentPid = 0;
+    uint64_t creationTime100ns = 0;
+    std::wstring name;
+    uint64_t privateBytes = 0;
+    bool isGameBoost = false;
+    bool changedPriority = false;
+    DWORD originalPriorityClass = NORMAL_PRIORITY_CLASS;
+    bool changedEcoQos = false;
+    bool changedMemoryPriority = false;
+    ULONG originalMemoryPriority = MEMORY_PRIORITY_NORMAL;
+    bool changedIoPriority = false;
+    ULONG originalIoPriority = 2;  // IoPriorityNormal
+};
+
+struct BoostSessionState {
+    std::mutex mutex;
+    std::atomic<bool> active{false};
+    std::atomic<bool> hasThrottledProcesses{false};
+    bool autoActivated = false;
+    ULONGLONG startedTick = 0;
+    uint64_t activationMs = 0;
+    std::unordered_map<DWORD, SavedProcessState> managedProcesses;
+    std::unordered_set<DWORD> throttledParentPids;
+    size_t shieldedCount = 0;
+    size_t trimmedCount = 0;
+    uint64_t reclaimedBytes = 0;
+    std::wstring boostedGameName;
+
+    bool savedPowerSchemeValid = false;
+    GUID savedPowerScheme{};
+    bool savedPowerOverlayValid = false;
+    GUID savedPowerOverlay{};
+    bool powerPlanBoosted = false;
+    std::wstring activePowerLabel;
+
+    bool savedGameModeValid = false;
+    bool savedGameModeExisted = false;
+    DWORD savedGameModeValue = 1;
+    bool gameModeEnabled = false;
+
+    FanBoostSavedState savedFans;
+    bool standbyPurged = false;
+    std::wstring summaryNote;
+};
+
+BoostSessionState& SessionState() {
+    static BoostSessionState* state = new BoostSessionState();
+    return *state;
+}
+
+bool RestoreOneProcess(const SavedProcessState& saved) {
+    HANDLE process = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+        FALSE, saved.pid);
+    if (process == nullptr) {
+        return false;
+    }
+    uint64_t liveCreation = 0;
+    if (!ProcessCreationTime(process, liveCreation) || liveCreation != saved.creationTime100ns) {
+        // PID was reused by a different process: never touch it.
+        CloseHandle(process);
+        return false;
+    }
+    if (saved.changedPriority) {
+        static_cast<void>(SetPriorityClass(process, saved.originalPriorityClass));
+    }
+#ifdef PROCESS_POWER_THROTTLING_CURRENT_VERSION
+    if (saved.changedEcoQos) {
+        PROCESS_POWER_THROTTLING_STATE throttle{};
+        throttle.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        // Clearing ControlMask hands EcoQoS control cleanly back to Windows.
+        throttle.ControlMask = 0;
+        throttle.StateMask = 0;
+        static_cast<void>(SetProcessInformation(process, ProcessPowerThrottling, &throttle,
+            sizeof(throttle)));
+    }
+#endif
+#ifdef MEMORY_PRIORITY_NORMAL
+    if (saved.changedMemoryPriority) {
+        MEMORY_PRIORITY_INFORMATION mem{};
+        mem.MemoryPriority = saved.originalMemoryPriority;
+        static_cast<void>(SetProcessInformation(process, ProcessMemoryPriority, &mem, sizeof(mem)));
+    }
+#endif
+    if (saved.changedIoPriority) {
+        if (auto* setInfo = ResolveNtSetInfoProcess(); setInfo != nullptr) {
+            ULONG io = saved.originalIoPriority;
+            static_cast<void>(setInfo(process, kProcessIoPriorityClass, &io, sizeof(io)));
+        }
+    }
+    CloseHandle(process);
+    return true;
+}
+
+bool ApplyProcessAction(const LiveProcessInfo& info, SessionProcessAction action,
+    SavedProcessState& outSaved, bool& outTrimmed) {
+    outTrimmed = false;
+    const DWORD access = PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION |
+        (action == SessionProcessAction::ThrottleAndTrim ? PROCESS_SET_QUOTA : 0);
+    HANDLE process = OpenProcess(access, FALSE, info.pid);
+    if (process == nullptr && action == SessionProcessAction::ThrottleAndTrim) {
+        process = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+            info.pid);
+        action = SessionProcessAction::ThrottleBackground;
+    }
+    if (process == nullptr) {
+        return false;
+    }
+
+    uint64_t created = 0;
+    if (!ProcessCreationTime(process, created)) {
+        CloseHandle(process);
+        return false;
+    }
+
+    SavedProcessState saved;
+    saved.pid = info.pid;
+    saved.parentPid = info.parentPid;
+    saved.creationTime100ns = created;
+    saved.name = info.name;
+    saved.privateBytes = info.privateBytes;
+    saved.isGameBoost = (action == SessionProcessAction::BoostGame);
+
+    bool anyApplied = false;
+    const DWORD origPriority = GetPriorityClass(process);
+    if (action == SessionProcessAction::BoostGame) {
+        if (origPriority != 0 && origPriority != ABOVE_NORMAL_PRIORITY_CLASS &&
+            origPriority != HIGH_PRIORITY_CLASS && origPriority != REALTIME_PRIORITY_CLASS) {
+            if (SetPriorityClass(process, ABOVE_NORMAL_PRIORITY_CLASS) != FALSE) {
+                saved.changedPriority = true;
+                saved.originalPriorityClass = origPriority;
+                anyApplied = true;
+            }
+        }
+#ifdef PROCESS_POWER_THROTTLING_CURRENT_VERSION
+        PROCESS_POWER_THROTTLING_STATE throttle{};
+        throttle.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        throttle.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        throttle.StateMask = 0;
+        if (SetProcessInformation(process, ProcessPowerThrottling, &throttle, sizeof(throttle)) !=
+            FALSE) {
+            saved.changedEcoQos = true;
+            anyApplied = true;
+        }
+#endif
+#ifdef MEMORY_PRIORITY_NORMAL
+        MEMORY_PRIORITY_INFORMATION origMem{};
+        if (GetProcessInformation(process, ProcessMemoryPriority, &origMem, sizeof(origMem)) !=
+            FALSE && origMem.MemoryPriority < MEMORY_PRIORITY_NORMAL) {
+            MEMORY_PRIORITY_INFORMATION targetMem{};
+            targetMem.MemoryPriority = MEMORY_PRIORITY_NORMAL;
+            if (SetProcessInformation(process, ProcessMemoryPriority, &targetMem,
+                    sizeof(targetMem)) != FALSE) {
+                saved.changedMemoryPriority = true;
+                saved.originalMemoryPriority = origMem.MemoryPriority;
+                anyApplied = true;
+            }
+        }
+#endif
+    } else {
+        if (origPriority != 0 && origPriority != BELOW_NORMAL_PRIORITY_CLASS &&
+            origPriority != IDLE_PRIORITY_CLASS) {
+            if (SetPriorityClass(process, BELOW_NORMAL_PRIORITY_CLASS) != FALSE) {
+                saved.changedPriority = true;
+                saved.originalPriorityClass = origPriority;
+                anyApplied = true;
+            }
+        }
+#ifdef PROCESS_POWER_THROTTLING_CURRENT_VERSION
+        PROCESS_POWER_THROTTLING_STATE throttle{};
+        throttle.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        throttle.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        throttle.StateMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        if (SetProcessInformation(process, ProcessPowerThrottling, &throttle, sizeof(throttle)) !=
+            FALSE) {
+            saved.changedEcoQos = true;
+            anyApplied = true;
+        }
+#endif
+#ifdef MEMORY_PRIORITY_LOW
+        MEMORY_PRIORITY_INFORMATION origMem{};
+        if (GetProcessInformation(process, ProcessMemoryPriority, &origMem, sizeof(origMem)) !=
+            FALSE && origMem.MemoryPriority > MEMORY_PRIORITY_LOW) {
+            MEMORY_PRIORITY_INFORMATION targetMem{};
+            targetMem.MemoryPriority = MEMORY_PRIORITY_LOW;
+            if (SetProcessInformation(process, ProcessMemoryPriority, &targetMem,
+                    sizeof(targetMem)) != FALSE) {
+                saved.changedMemoryPriority = true;
+                saved.originalMemoryPriority = origMem.MemoryPriority;
+                anyApplied = true;
+            }
+        }
+#endif
+        if (auto* queryIo = ResolveNtQueryInfoProcess(); queryIo != nullptr) {
+            if (auto* setIo = ResolveNtSetInfoProcess(); setIo != nullptr) {
+                ULONG origIo = 2;
+                if (queryIo(process, kProcessIoPriorityClass, &origIo, sizeof(origIo), nullptr) == 0 &&
+                    origIo > kIoPriorityVeryLow) {
+                    ULONG lowIo = kIoPriorityVeryLow;
+                    if (setIo(process, kProcessIoPriorityClass, &lowIo, sizeof(lowIo)) == 0) {
+                        saved.changedIoPriority = true;
+                        saved.originalIoPriority = origIo;
+                        anyApplied = true;
+                    }
+                }
+            }
+        }
+        if (action == SessionProcessAction::ThrottleAndTrim) {
+            if (EmptyWorkingSet(process) != FALSE) {
+                outTrimmed = true;
+                anyApplied = true;
+            }
+        }
+    }
+
+    CloseHandle(process);
+    if (anyApplied) {
+        outSaved = std::move(saved);
+    }
+    return anyApplied;
+}
+
+void ActivatePowerAndGameModeLocked(BoostSessionState& st, bool wantPowerPlan) {
+    st.powerPlanBoosted = false;
+    st.activePowerLabel = L"Unchanged";
+    if (wantPowerPlan) {
+        SYSTEM_POWER_STATUS power{};
+        const bool onAc = GetSystemPowerStatus(&power) == FALSE || power.ACLineStatus == 1;
+        if (!onAc) {
+            st.activePowerLabel = L"Battery (kept)";
+        } else {
+            GUID* currentScheme = nullptr;
+            if (PowerGetActiveScheme(nullptr, &currentScheme) == ERROR_SUCCESS &&
+                currentScheme != nullptr) {
+                const GUID orig = *currentScheme;
+                LocalFree(currentScheme);
+                GUID targetScheme{};
+                std::wstring label;
+                if (FindUltimatePowerScheme(targetScheme)) {
+                    label = L"Ultimate";
+                } else {
+                    targetScheme = GUID_MIN_POWER_SAVINGS;
+                    label = L"High Perf";
+                }
+                if (IsEqualGUID(orig, targetScheme) == FALSE) {
+                    if (PowerSetActiveScheme(nullptr, &targetScheme) == ERROR_SUCCESS) {
+                        st.savedPowerScheme = orig;
+                        st.savedPowerSchemeValid = true;
+                        st.powerPlanBoosted = true;
+                        st.activePowerLabel = label;
+                    }
+                } else {
+                    st.activePowerLabel = label;
+                }
+            }
+            // Also apply Windows 11 Best Performance overlay (critical on Modern
+            // Standby laptops where only Balanced exists as a scheme).
+            auto* getOverlay = ResolvePowerGetOverlay();
+            auto* setOverlay = ResolvePowerSetOverlay();
+            if (getOverlay != nullptr && setOverlay != nullptr) {
+                GUID origOverlay{};
+                if (getOverlay(&origOverlay) == ERROR_SUCCESS &&
+                    IsEqualGUID(origOverlay, kBestPerformanceOverlayGuid) == FALSE) {
+                    if (setOverlay(&kBestPerformanceOverlayGuid) == ERROR_SUCCESS) {
+                        st.savedPowerOverlay = origOverlay;
+                        st.savedPowerOverlayValid = true;
+                        st.powerPlanBoosted = true;
+                        if (st.activePowerLabel == L"Unchanged") {
+                            st.activePowerLabel = L"Best Perf";
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Ensure Windows Game Mode is enabled while Boost is active.
+    HKEY gameBarKey = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\GameBar", 0, nullptr, 0,
+            KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &gameBarKey, nullptr) == ERROR_SUCCESS) {
+        DWORD val = 0;
+        DWORD size = sizeof(val);
+        DWORD type = 0;
+        const LONG queried = RegQueryValueExW(gameBarKey, L"AutoGameModeEnabled", nullptr, &type,
+            reinterpret_cast<BYTE*>(&val), &size);
+        const bool alreadyEnabled = (queried == ERROR_SUCCESS && type == REG_DWORD && val == 1);
+        if (!alreadyEnabled) {
+            const DWORD enable = 1;
+            if (RegSetValueExW(gameBarKey, L"AutoGameModeEnabled", 0, REG_DWORD,
+                    reinterpret_cast<const BYTE*>(&enable), sizeof(enable)) == ERROR_SUCCESS) {
+                st.savedGameModeValid = true;
+                st.savedGameModeExisted = (queried == ERROR_SUCCESS && type == REG_DWORD);
+                st.savedGameModeValue = val;
+                st.gameModeEnabled = true;
+            }
+        } else {
+            st.gameModeEnabled = true;
+        }
+        RegCloseKey(gameBarKey);
+    }
+}
+
+void RestorePowerAndGameModeLocked(BoostSessionState& st) noexcept {
+    if (st.savedPowerSchemeValid) {
+        static_cast<void>(PowerSetActiveScheme(nullptr, &st.savedPowerScheme));
+        st.savedPowerSchemeValid = false;
+    }
+    if (st.savedPowerOverlayValid) {
+        if (auto* setOverlay = ResolvePowerSetOverlay(); setOverlay != nullptr) {
+            static_cast<void>(setOverlay(&st.savedPowerOverlay));
+        }
+        st.savedPowerOverlayValid = false;
+    }
+    if (st.savedGameModeValid) {
+        HKEY gameBarKey = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\GameBar", 0, KEY_SET_VALUE,
+                &gameBarKey) == ERROR_SUCCESS) {
+            if (st.savedGameModeExisted) {
+                static_cast<void>(RegSetValueExW(gameBarKey, L"AutoGameModeEnabled", 0, REG_DWORD,
+                    reinterpret_cast<const BYTE*>(&st.savedGameModeValue),
+                    sizeof(st.savedGameModeValue)));
+            } else {
+                static_cast<void>(RegDeleteValueW(gameBarKey, L"AutoGameModeEnabled"));
+            }
+            RegCloseKey(gameBarKey);
+        }
+        st.savedGameModeValid = false;
+    }
+    st.powerPlanBoosted = false;
+    st.gameModeEnabled = false;
+}
+
+BoostSessionSnapshot BuildSessionSnapshotLocked(const BoostSessionState& st) {
+    BoostSessionSnapshot out;
+    out.active = st.active.load(std::memory_order_acquire);
+    out.autoActivated = st.autoActivated;
+    out.startedTick = st.startedTick;
+    out.activationMs = st.activationMs;
+    out.shieldedCount = st.shieldedCount;
+    out.trimmedCount = st.trimmedCount;
+    out.reclaimedBytes = st.reclaimedBytes;
+    out.gameBoosted = !st.boostedGameName.empty();
+    out.boostedGameName = st.boostedGameName;
+    out.powerPlanBoosted = st.powerPlanBoosted;
+    out.activePowerLabel = st.activePowerLabel;
+    out.fansBoosted = st.savedFans.active;
+    out.gameModeEnabled = st.gameModeEnabled;
+    out.standbyPurged = st.standbyPurged;
+    out.summaryNote = st.summaryNote;
+
+    for (const auto& [pid, saved] : st.managedProcesses) {
+        if (saved.isGameBoost) {
+            continue;
+        }
+        out.throttledCount += 1;
+        MergeBoostReportItem(out.throttledApps, saved.name, saved.privateBytes);
+    }
+    std::ranges::sort(out.throttledApps, std::greater{}, &BoostReportItem::bytes);
+    return out;
 }
 
 }  // namespace
@@ -238,116 +1133,512 @@ bool PerfBoost::IsProtectedExecutable(const std::wstring& exePath) noexcept {
         if (exePath.empty()) {
             return true;
         }
-        const std::wstring lower = ToLower(exePath);
-        const std::wstring lowerName = FileNameOf(lower);
-        if (IsCriticalFileName(lowerName)) {
+        const std::wstring_view name = FileNameOf(exePath);
+        if (IsCriticalProcessName(name) || IsUiHelperProcessName(name) ||
+            IsEssentialUserAppName(name)) {
             return true;
         }
-        if (IsUiHelperProcess(lowerName)) {
-            return true;
-        }
-        static const std::wstring systemRoot = SystemRootDirectory();
-        return PathUnderDirectory(lower, systemRoot);
+        return IsUnderSystemRoot(exePath);
     } catch (...) {
         return true;
     }
 }
 
 std::wstring PerfBoost::FormatMegabytes(uint64_t bytes) {
-    const uint64_t megabytes = (bytes + 524288ULL) / 1048576ULL;
-    // Quick Settings tiles are ~70px wide (~12 chars at 11px Segoe UI), so a
-    // 4-digit MB value ("Freed 5790 MB", 13 chars) ellipsizes to "Freed 5790 ...".
-    // Switch to GB at 1000 MB to stay inside the tile: 5790 MB -> "5.7 GB".
-    // "%.0f" above 9.95 GB keeps "10 GB" (5 chars) instead of "10.0 GB" (6).
-    if (megabytes >= 1000ULL) {
-        const double gigabytes = static_cast<double>(bytes) / 1073741824.0;
-        wchar_t buffer[32]{};
-        if (gigabytes >= 9.95) {
-            std::swprintf(buffer, sizeof(buffer) / sizeof(buffer[0]), L"%.0f GB", gigabytes);
-        } else {
-            std::swprintf(buffer, sizeof(buffer) / sizeof(buffer[0]), L"%.1f GB", gigabytes);
-        }
-        return buffer;
-    }
-    return std::to_wstring(megabytes) + L" MB";
+    return FormatMemoryShort(bytes);
 }
 
-std::vector<BoostProcess> PerfBoost::EnumerateClosableCandidates() {
-    const DWORD selfPid = GetCurrentProcessId();
-    DWORD selfSession = 0;
-    ProcessIdToSessionId(selfPid, &selfSession);
-    const DWORD foregroundPid = ForegroundProcessId();
+namespace {
 
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) {
+void SyncSessionFlagsLocked(BoostSessionState& st) noexcept {
+    bool anyThrottled = false;
+    st.throttledParentPids.clear();
+    for (const auto& [pid, saved] : st.managedProcesses) {
+        if (!saved.isGameBoost) {
+            anyThrottled = true;
+            if (saved.parentPid != 0 && saved.parentPid != 4) {
+                st.throttledParentPids.insert(saved.parentPid);
+            }
+        }
+    }
+    st.hasThrottledProcesses.store(anyThrottled, std::memory_order_release);
+    const bool anyLiveEffect = !st.managedProcesses.empty() || st.powerPlanBoosted ||
+        st.savedFans.active || st.savedGameModeValid;
+    st.active.store(anyLiveEffect, std::memory_order_release);
+}
+
+}  // namespace
+
+BoostSessionSnapshot PerfBoost::ActivateSession(const BoostSessionOptions& options) {
+    constexpr DWORD kBoostCpuSampleMs = 150;
+    const auto started = std::chrono::steady_clock::now();
+    uint64_t availBefore = 0;
+    uint64_t totalMem = 0;
+    const bool haveMemBefore = QuerySystemMemory(availBefore, totalMem);
+    const bool pressureTrim = haveMemBefore && ShouldTrimWorkingSets(availBefore, totalMem);
+    const bool pressureStandby = haveMemBefore && ShouldPurgeStandbyList(availBefore, totalMem);
+
+    const SystemProcessSnapshot snap = CaptureSessionSnapshot(
+        options.protectedForegroundPid, options.detectedGamePid, false,
+        &options.recentForegroundPids, kBoostCpuSampleMs);
+
+    BoostSessionState& st = SessionState();
+    std::lock_guard<std::mutex> lock(st.mutex);
+
+    st.autoActivated = options.autoActivated;
+    if (!st.active.load(std::memory_order_acquire)) {
+        st.startedTick = GetTickCount64();
+    }
+    st.shieldedCount = 0;
+    st.trimmedCount = 0;
+    st.standbyPurged = false;
+    st.summaryNote.clear();
+
+    std::unordered_map<DWORD, const LiveProcessInfo*> liveByPid;
+    liveByPid.reserve(snap.processes.size());
+    for (const LiveProcessInfo& info : snap.processes) {
+        liveByPid.emplace(info.pid, &info);
+    }
+
+    const DWORD selfPid = GetCurrentProcessId();
+
+    // Idempotent pass: restore any previously managed process that exited or
+    // became active/recent/audio/busy; keep already-isolated idle ones untouched.
+    for (auto it = st.managedProcesses.begin(); it != st.managedProcesses.end();) {
+        const auto liveIt = liveByPid.find(it->first);
+        if (liveIt == liveByPid.end()) {
+            if (it->second.isGameBoost) {
+                st.boostedGameName.clear();
+            }
+            it = st.managedProcesses.erase(it);
+            continue;
+        }
+        const LiveProcessInfo& info = *liveIt->second;
+        ProcessBoostSignals sig{};
+        sig.pid = static_cast<uint32_t>(info.pid);
+        sig.exeName = info.name;
+        sig.isSelf = (info.pid == selfPid);
+        sig.isSystemRoot = info.isSystemRoot;
+        sig.isDetectedGame = (options.detectedGamePid != 0 && info.pid == options.detectedGamePid);
+        sig.inProtectedTree = info.inProtectedTree;
+        sig.isRecentlyFocused = info.isRecentlyFocused;
+        sig.hasActiveAudio = info.hasActiveAudio;
+        sig.hasWindow = info.hasWindow;
+        sig.hasVisibleWindow = info.hasVisibleWindow;
+        sig.isMinimized = info.isMinimized;
+        sig.isOccluded = info.isOccluded;
+        sig.memoryPressureHigh = pressureTrim;
+        sig.cpuPercent = info.cpuPercent;
+        sig.privateBytes = info.privateBytes;
+
+        const SessionProcessAction desired = ClassifyProcessForSession(sig);
+        const bool keep = it->second.isGameBoost
+            ? (desired == SessionProcessAction::BoostGame)
+            : (desired == SessionProcessAction::ThrottleBackground ||
+               desired == SessionProcessAction::ThrottleAndTrim);
+        if (!keep) {
+            RestoreOneProcess(it->second);
+            if (it->second.isGameBoost) {
+                st.boostedGameName.clear();
+            }
+            it = st.managedProcesses.erase(it);
+        } else {
+            it->second.privateBytes = info.privateBytes;
+            if (!it->second.isGameBoost && desired == SessionProcessAction::ThrottleAndTrim) {
+                HANDLE trimProc = OpenProcess(
+                    PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, info.pid);
+                if (trimProc != nullptr) {
+                    if (EmptyWorkingSet(trimProc) != FALSE) {
+                        st.trimmedCount += 1;
+                    }
+                    CloseHandle(trimProc);
+                }
+            }
+            ++it;
+        }
+    }
+
+    // Apply boost to the active game and EcoQoS isolation to newly found idle
+    // background processes.
+    for (const LiveProcessInfo& info : snap.processes) {
+        if (st.managedProcesses.contains(info.pid)) {
+            continue;
+        }
+        ProcessBoostSignals sig{};
+        sig.pid = static_cast<uint32_t>(info.pid);
+        sig.exeName = info.name;
+        sig.isSelf = (info.pid == selfPid);
+        sig.isSystemRoot = info.isSystemRoot;
+        sig.isDetectedGame = (options.detectedGamePid != 0 && info.pid == options.detectedGamePid);
+        sig.inProtectedTree = info.inProtectedTree;
+        sig.isRecentlyFocused = info.isRecentlyFocused;
+        sig.hasActiveAudio = info.hasActiveAudio;
+        sig.hasWindow = info.hasWindow;
+        sig.hasVisibleWindow = info.hasVisibleWindow;
+        sig.isMinimized = info.isMinimized;
+        sig.isOccluded = info.isOccluded;
+        sig.memoryPressureHigh = pressureTrim;
+        sig.cpuPercent = info.cpuPercent;
+        sig.privateBytes = info.privateBytes;
+
+        const SessionProcessAction action = ClassifyProcessForSession(sig);
+        if (action == SessionProcessAction::None) {
+            if (info.hasVisibleWindow || info.hasActiveAudio || info.inProtectedTree ||
+                info.isRecentlyFocused || IsEssentialUserAppName(info.name) ||
+                info.cpuPercent >= kActiveWorkloadCpuPercent) {
+                st.shieldedCount += 1;
+            }
+            continue;
+        }
+        SavedProcessState saved;
+        bool trimmed = false;
+        if (ApplyProcessAction(info, action, saved, trimmed)) {
+            if (action == SessionProcessAction::BoostGame) {
+                st.boostedGameName = info.name;
+            }
+            if (trimmed) {
+                st.trimmedCount += 1;
+            }
+            st.managedProcesses.emplace(info.pid, std::move(saved));
+        }
+    }
+
+    // Optional elevated Standby List purge under real memory pressure.
+    if (pressureStandby) {
+        st.standbyPurged = RequestElevatedStandbyListPurge();
+    }
+
+    if (!st.powerPlanBoosted) {
+        ActivatePowerAndGameModeLocked(st, options.boostPowerPlan);
+    }
+    if (options.boostFans && !st.savedFans.active) {
+        static_cast<void>(TryActivateFanBoost(st.savedFans));
+    }
+
+    uint64_t availAfter = 0;
+    uint64_t totalAfter = 0;
+    if (haveMemBefore && QuerySystemMemory(availAfter, totalAfter) && availAfter > availBefore) {
+        st.reclaimedBytes = availAfter - availBefore;
+    }
+
+    st.activationMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started).count());
+    SyncSessionFlagsLocked(st);
+    return BuildSessionSnapshotLocked(st);
+}
+
+BoostSessionSnapshot PerfBoost::RefreshSession(const BoostSessionOptions& options) {
+    BoostSessionState& st = SessionState();
+    if (!st.active.load(std::memory_order_acquire)) {
         return {};
     }
 
+    // Collect already-managed PIDs so CaptureSessionSnapshot skips CPU sampling
+    // for them (and sleeps 0 ms when no newly spawned candidates exist).
+    std::unordered_set<DWORD> alreadyManaged;
+    {
+        std::lock_guard<std::mutex> lock(st.mutex);
+        if (!st.active.load(std::memory_order_acquire)) {
+            return {};
+        }
+        alreadyManaged.reserve(st.managedProcesses.size());
+        for (const auto& [pid, saved] : st.managedProcesses) {
+            alreadyManaged.insert(pid);
+        }
+    }
+
+    const SystemProcessSnapshot snap = CaptureSessionSnapshot(
+        options.protectedForegroundPid, options.detectedGamePid, false,
+        &options.recentForegroundPids, 100, false, false, &alreadyManaged);
+
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (!st.active.load(std::memory_order_acquire)) {
+        return {};
+    }
+
+    std::unordered_map<DWORD, const LiveProcessInfo*> liveByPid;
+    liveByPid.reserve(snap.processes.size());
+    for (const LiveProcessInfo& info : snap.processes) {
+        liveByPid.emplace(info.pid, &info);
+    }
+
+    // 1. Immediately un-throttle any managed process that exited, became
+    //    active/visible/recent/audio/busy, or entered the active process tree.
+    const DWORD selfPid = GetCurrentProcessId();
+    for (auto it = st.managedProcesses.begin(); it != st.managedProcesses.end();) {
+        const auto liveIt = liveByPid.find(it->first);
+        if (liveIt == liveByPid.end()) {
+            if (it->second.isGameBoost) {
+                st.boostedGameName.clear();
+            }
+            it = st.managedProcesses.erase(it);
+            continue;
+        }
+        const LiveProcessInfo& info = *liveIt->second;
+        ProcessBoostSignals sig{};
+        sig.pid = static_cast<uint32_t>(info.pid);
+        sig.exeName = info.name;
+        sig.isSelf = (info.pid == selfPid);
+        sig.isSystemRoot = info.isSystemRoot;
+        sig.isDetectedGame = (options.detectedGamePid != 0 && info.pid == options.detectedGamePid);
+        sig.inProtectedTree = info.inProtectedTree;
+        sig.isRecentlyFocused = info.isRecentlyFocused;
+        sig.hasActiveAudio = info.hasActiveAudio;
+        sig.hasWindow = info.hasWindow;
+        sig.hasVisibleWindow = info.hasVisibleWindow;
+        sig.isMinimized = info.isMinimized;
+        sig.isOccluded = info.isOccluded;
+        sig.cpuPercent = info.cpuPercent;
+        sig.privateBytes = info.privateBytes;
+
+        const SessionProcessAction desired = ClassifyProcessForSession(sig);
+        const bool keep = it->second.isGameBoost
+            ? (desired == SessionProcessAction::BoostGame)
+            : (desired == SessionProcessAction::ThrottleBackground ||
+               desired == SessionProcessAction::ThrottleAndTrim);
+        if (!keep) {
+            RestoreOneProcess(it->second);
+            if (it->second.isGameBoost) {
+                st.boostedGameName.clear();
+            }
+            it = st.managedProcesses.erase(it);
+        } else {
+            it->second.privateBytes = info.privateBytes;
+            ++it;
+        }
+    }
+
+    // 2. Apply boost to a newly detected game and EcoQoS throttle to newly
+    //    spawned idle background processes (never re-trimming repeatedly).
+    st.shieldedCount = 0;
+    for (const LiveProcessInfo& info : snap.processes) {
+        if (st.managedProcesses.contains(info.pid)) {
+            continue;
+        }
+        ProcessBoostSignals sig{};
+        sig.pid = static_cast<uint32_t>(info.pid);
+        sig.exeName = info.name;
+        sig.isSelf = (info.pid == selfPid);
+        sig.isSystemRoot = info.isSystemRoot;
+        sig.isDetectedGame = (options.detectedGamePid != 0 && info.pid == options.detectedGamePid);
+        sig.inProtectedTree = info.inProtectedTree;
+        sig.isRecentlyFocused = info.isRecentlyFocused;
+        sig.hasActiveAudio = info.hasActiveAudio;
+        sig.hasWindow = info.hasWindow;
+        sig.hasVisibleWindow = info.hasVisibleWindow;
+        sig.isMinimized = info.isMinimized;
+        sig.isOccluded = info.isOccluded;
+        sig.memoryPressureHigh = false;  // Periodic refresh never re-trims working sets.
+        sig.cpuPercent = info.cpuPercent;
+        sig.privateBytes = info.privateBytes;
+
+        const SessionProcessAction action = ClassifyProcessForSession(sig);
+        if (action == SessionProcessAction::None) {
+            if (info.hasVisibleWindow || info.hasActiveAudio || info.inProtectedTree ||
+                info.isRecentlyFocused || IsEssentialUserAppName(info.name) ||
+                info.cpuPercent >= kActiveWorkloadCpuPercent) {
+                st.shieldedCount += 1;
+            }
+            continue;
+        }
+        SavedProcessState saved;
+        bool trimmed = false;
+        if (ApplyProcessAction(info, action, saved, trimmed)) {
+            if (action == SessionProcessAction::BoostGame) {
+                st.boostedGameName = info.name;
+            }
+            st.managedProcesses.emplace(info.pid, std::move(saved));
+        }
+    }
+
+    SyncSessionFlagsLocked(st);
+    return BuildSessionSnapshotLocked(st);
+}
+
+bool PerfBoost::HasThrottledProcesses() noexcept {
+    return SessionState().hasThrottledProcesses.load(std::memory_order_acquire);
+}
+
+bool PerfBoost::MayNeedFocusRestore(DWORD pid) noexcept {
+    if (pid == 0) {
+        return false;
+    }
+    BoostSessionState& st = SessionState();
+    if (!st.hasThrottledProcesses.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(st.mutex);
+    const auto it = st.managedProcesses.find(pid);
+    if (it != st.managedProcesses.end() && !it->second.isGameBoost) {
+        return true;
+    }
+    return st.throttledParentPids.contains(pid);
+}
+
+bool PerfBoost::RestoreProcessAndTree(DWORD pid, BoostSessionSnapshot& outSnap) {
+    BoostSessionState& st = SessionState();
+    if (pid == 0 || !st.hasThrottledProcesses.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    // Fast path: check under lock before touching TH32CS_SNAPPROCESS.
+    bool needTreeScan = false;
+    bool restoredAny = false;
+    {
+        std::lock_guard<std::mutex> lock(st.mutex);
+        const auto selfIt = st.managedProcesses.find(pid);
+        const bool selfThrottled = (selfIt != st.managedProcesses.end() && !selfIt->second.isGameBoost);
+        const bool hasThrottledChild = st.throttledParentPids.contains(pid);
+        if (!selfThrottled && !hasThrottledChild) {
+            return false;
+        }
+        if (selfThrottled && !hasThrottledChild &&
+            (selfIt->second.parentPid == 0 || !st.managedProcesses.contains(selfIt->second.parentPid))) {
+            // Single-process app: restore directly with 0 TH32CS_SNAPPROCESS!
+            RestoreOneProcess(selfIt->second);
+            st.managedProcesses.erase(selfIt);
+            SyncSessionFlagsLocked(st);
+            outSnap = BuildSessionSnapshotLocked(st);
+            return true;
+        }
+        needTreeScan = true;
+    }
+
+    if (!needTreeScan) {
+        return false;
+    }
+
+    // Multi-process app: resolve non-shell process tree with zero-alloc flat
+    // CollectProtectedPids and restore every matching isolated process.
+    std::vector<uint32_t> restorePids;
+    HANDLE toolhelp = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (toolhelp != INVALID_HANDLE_VALUE) {
+        std::vector<ProcessLink> links;
+        links.reserve(256);
+        PROCESSENTRY32W entry{};
+        entry.dwSize = sizeof(entry);
+        for (BOOL more = Process32FirstW(toolhelp, &entry); more != FALSE;
+             more = Process32NextW(toolhelp, &entry)) {
+            if (entry.th32ProcessID != 0 && entry.th32ProcessID != 4) {
+                links.push_back({static_cast<uint32_t>(entry.th32ProcessID),
+                    static_cast<uint32_t>(entry.th32ParentProcessID),
+                    IsShellRootProcessName(entry.szExeFile)});
+            }
+        }
+        CloseHandle(toolhelp);
+        CollectProtectedPids(links, {static_cast<uint32_t>(pid)}, restorePids);
+    } else {
+        restorePids.push_back(static_cast<uint32_t>(pid));
+    }
+
+    std::lock_guard<std::mutex> lock(st.mutex);
+    for (uint32_t targetPid : restorePids) {
+        const auto it = st.managedProcesses.find(static_cast<DWORD>(targetPid));
+        if (it != st.managedProcesses.end() && !it->second.isGameBoost) {
+            RestoreOneProcess(it->second);
+            st.managedProcesses.erase(it);
+            restoredAny = true;
+        }
+    }
+    if (!restoredAny) {
+        return false;
+    }
+    SyncSessionFlagsLocked(st);
+    outSnap = BuildSessionSnapshotLocked(st);
+    return true;
+}
+
+BoostSessionSnapshot PerfBoost::RevertPowerAndFans() {
+    BoostSessionState& st = SessionState();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    RestorePowerAndGameModeLocked(st);
+    st.activePowerLabel = L"Normal";
+    RestoreFanBoost(st.savedFans);
+    st.savedFans = {};
+    SyncSessionFlagsLocked(st);
+    return BuildSessionSnapshotLocked(st);
+}
+
+void PerfBoost::DeactivateSession() noexcept {
+    try {
+        BoostSessionState& st = SessionState();
+        std::lock_guard<std::mutex> lock(st.mutex);
+        if (!st.active.load(std::memory_order_acquire) && st.managedProcesses.empty() &&
+            !st.savedPowerSchemeValid && !st.savedPowerOverlayValid && !st.savedGameModeValid &&
+            !st.savedFans.active) {
+            return;
+        }
+        for (const auto& [pid, saved] : st.managedProcesses) {
+            RestoreOneProcess(saved);
+        }
+        st.managedProcesses.clear();
+        RestorePowerAndGameModeLocked(st);
+        RestoreFanBoost(st.savedFans);
+        st.savedFans = {};
+        st.boostedGameName.clear();
+        st.standbyPurged = false;
+        st.trimmedCount = 0;
+        st.reclaimedBytes = 0;
+        st.shieldedCount = 0;
+        st.autoActivated = false;
+        st.hasThrottledProcesses.store(false, std::memory_order_release);
+        st.active.store(false, std::memory_order_release);
+    } catch (...) {
+    }
+}
+
+bool PerfBoost::IsSessionActive() noexcept {
+    return SessionState().active.load(std::memory_order_acquire);
+}
+
+BoostSessionSnapshot PerfBoost::CurrentSessionSnapshot() {
+    BoostSessionState& st = SessionState();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    return BuildSessionSnapshotLocked(st);
+}
+
+std::vector<BoostProcess> PerfBoost::EnumerateClosableCandidates(
+    DWORD protectedForegroundPid, DWORD detectedGamePid) {
+    const SystemProcessSnapshot snap =
+        CaptureSessionSnapshot(protectedForegroundPid, detectedGamePid, true, nullptr, 0, true, false);
+
     std::vector<BoostProcess> processes;
-    PROCESSENTRY32W entry{sizeof(entry)};
-    for (BOOL more = Process32FirstW(snapshot, &entry); more != FALSE;
-         more = Process32NextW(snapshot, &entry)) {
-        const DWORD pid = entry.th32ProcessID;
-        if (pid == 0 || pid == 4 || pid == selfPid || pid == foregroundPid) {
+    processes.reserve(snap.processes.size());
+    for (const LiveProcessInfo& info : snap.processes) {
+        if (info.inProtectedTree || info.hasActiveAudio || IsProtectedExecutable(info.exePath)) {
             continue;
         }
-        DWORD session = 0;
-        if (ProcessIdToSessionId(pid, &session) == FALSE || session != selfSession) {
-            continue;  // Session 0 services and other users are never touched.
-        }
-        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (process == nullptr) {
-            continue;
-        }
-        const std::wstring exePath = ProcessImagePath(process);
-        const uint64_t age = ProcessAgeSeconds(process);
-        const uint64_t memory = ProcessMemoryBytes(process);
-        CloseHandle(process);
-        if (IsProtectedExecutable(exePath)) {
+        // Never propose closing an app with an active visible window on screen.
+        if (info.hasVisibleWindow && !info.isMinimized) {
             continue;
         }
         BoostProcess candidate;
-        candidate.pid = pid;
-        candidate.name = FileNameOf(exePath);
-        candidate.exePath = exePath;
-        candidate.memoryBytes = memory;
-        candidate.ageSeconds = age;
+        candidate.pid = info.pid;
+        candidate.name = info.name;
+        candidate.exePath = info.exePath;
+        candidate.windowTitle = info.windowTitle;
+        candidate.hasWindow = info.hasWindow;
+        candidate.hasVisibleWindow = info.hasVisibleWindow;
+        candidate.isMinimized = info.isMinimized;
+        candidate.isOccluded = info.isOccluded;
+        candidate.hasActiveAudio = info.hasActiveAudio;
+        candidate.inProtectedTree = info.inProtectedTree;
+        candidate.memoryBytes = info.privateBytes;
+        candidate.ageSeconds = info.ageSeconds;
         processes.push_back(std::move(candidate));
     }
-    CloseHandle(snapshot);
 
     if (processes.empty()) {
         return {};
     }
 
-    // Attach top-level window state so Jev can tell interactive apps from
-    // background work.
-    std::unordered_map<DWORD, WindowBucket> buckets;
-    WindowWalk walk{&buckets};
-    EnumWindows(&CollectTopWindows, reinterpret_cast<LPARAM>(&walk));
-    for (BoostProcess& candidate : processes) {
-        const auto bucket = buckets.find(candidate.pid);
-        if (bucket == buckets.end() || !bucket->second.hasWindow) {
-            continue;
-        }
-        candidate.hasWindow = true;
-        candidate.windowTitle = !bucket->second.visibleTitle.empty()
-            ? bucket->second.visibleTitle
-            : bucket->second.anyTitle;
-    }
-
-    // Biggest reclaim first; only the head is worth a Jev round-trip.
-    std::ranges::sort(processes, std::greater{}, &BoostProcess::memoryBytes);
-    if (processes.size() > kCpuSampleCap) {
-        processes.resize(kCpuSampleCap);
-    }
-
-    // Short double-sample of kernel+user time so Jev can separate busy apps
-    // from idle ones. Runs on the boost worker thread, never the UI thread.
+    // Sample CPU across ALL closable candidates before capping so high-CPU /
+    // low-RAM background hogs are never dropped before sampling.
     SYSTEM_INFO systemInfo{};
     GetSystemInfo(&systemInfo);
-    const DWORD processorCount = std::max(1UL, systemInfo.dwNumberOfProcessors);
+    const DWORD processorCount = (std::max)(1UL, systemInfo.dwNumberOfProcessors);
     std::unordered_map<DWORD, uint64_t> firstSample;
+    firstSample.reserve(processes.size());
     for (const BoostProcess& candidate : processes) {
         HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, candidate.pid);
         if (process == nullptr) {
@@ -373,11 +1664,49 @@ std::vector<BoostProcess> PerfBoost::EnumerateClosableCandidates() {
             static_cast<double>(processorCount);
     }
 
-    std::ranges::sort(processes, std::greater{}, &BoostProcess::memoryBytes);
+    // Rank by composite private-memory + CPU impact score.
+    std::ranges::sort(processes, [](const BoostProcess& a, const BoostProcess& b) {
+        return CandidateImpactScore(a.memoryBytes, a.cpuPercent) >
+            CandidateImpactScore(b.memoryBytes, b.cpuPercent);
+    });
     if (processes.size() > kMaxCandidates) {
         processes.resize(kMaxCandidates);
     }
     return processes;
+}
+
+std::vector<BoostProcess> PerfBoost::SelectSafeCleanupTargets(
+    const std::vector<BoostProcess>& candidates) {
+    // Capture live visible executables across the entire system so helpers of
+    // active windowed apps are never touched.
+    const SystemProcessSnapshot snap =
+        CaptureSessionSnapshot(0, 0, false, nullptr, 0, false, true);
+    const DWORD selfPid = GetCurrentProcessId();
+
+    std::vector<BoostProcess> selected;
+    for (const BoostProcess& candidate : candidates) {
+        if (selected.size() >= kCleanupMaxTargets) {
+            break;
+        }
+        CleanupCandidateSignals sig{};
+        sig.pid = static_cast<uint32_t>(candidate.pid);
+        sig.exeName = candidate.name;
+        sig.isSelf = (candidate.pid == selfPid);
+        sig.isSystemRoot = !candidate.exePath.empty() && IsUnderSystemRoot(candidate.exePath);
+        sig.inProtectedTree = candidate.inProtectedTree || snap.IsProtectedPid(candidate.pid);
+        sig.hasActiveAudio = candidate.hasActiveAudio;
+        sig.hasWindow = candidate.hasWindow;
+        sig.hasVisibleWindow = candidate.hasVisibleWindow;
+        sig.isMinimized = candidate.isMinimized;
+        sig.exeHasAnyVisibleWindow = !candidate.exePath.empty() &&
+            snap.exesWithVisibleWindows.contains(ToLower(candidate.exePath));
+        sig.cpuPercent = candidate.cpuPercent;
+        sig.ageSeconds = candidate.ageSeconds;
+        if (IsSafeForLocalCleanup(sig)) {
+            selected.push_back(candidate);
+        }
+    }
+    return selected;
 }
 
 namespace {
@@ -407,7 +1736,7 @@ bool ProcessStillAlive(DWORD pid, const std::unordered_set<DWORD>& livePids) {
 }  // namespace
 
 BoostCloseResult PerfBoost::CloseTargets(const std::vector<BoostProcess>& targets,
-    bool allowTerminateWindowless) {
+    bool allowTerminateWindowless, DWORD protectedForegroundPid, DWORD detectedGamePid) {
     BoostCloseResult result;
     if (targets.empty()) {
         return result;
@@ -416,15 +1745,16 @@ BoostCloseResult PerfBoost::CloseTargets(const std::vector<BoostProcess>& target
     const DWORD selfPid = GetCurrentProcessId();
     DWORD selfSession = 0;
     ProcessIdToSessionId(selfPid, &selfSession);
-    const DWORD foregroundPid = ForegroundProcessId();
 
-    // Executables that still own a window elsewhere on screen: their
-    // windowless processes are helpers/renderers and are never terminated.
-    std::unordered_set<std::wstring> exesWithWindows;
-    for (const BoostProcess& target : targets) {
-        if (target.hasWindow && !target.exePath.empty()) {
-            exesWithWindows.insert(ToLower(target.exePath));
-        }
+    // Fresh system-wide Active-App Shield and visible-window executable set
+    // across ALL live processes (not just `targets`), fixing the helper bug.
+    const SystemProcessSnapshot liveSnap =
+        CaptureSessionSnapshot(protectedForegroundPid, detectedGamePid, false, nullptr, 0, false, true);
+
+    std::unordered_map<DWORD, const LiveProcessInfo*> liveByPid;
+    liveByPid.reserve(liveSnap.processes.size());
+    for (const LiveProcessInfo& info : liveSnap.processes) {
+        liveByPid.emplace(info.pid, &info);
     }
 
     struct Attempted {
@@ -436,14 +1766,11 @@ BoostCloseResult PerfBoost::CloseTargets(const std::vector<BoostProcess>& target
 
     for (const BoostProcess& target : targets) {
         if (target.pid == 0 || target.pid == 4 || target.pid == selfPid ||
-            target.pid == foregroundPid) {
+            liveSnap.IsProtectedPid(target.pid)) {
             continue;
         }
-        // Freshness re-check: resolve the live process and re-apply every
-        // deterministic rule in case the set changed during the Jev call.
         HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, target.pid);
         if (process == nullptr) {
-            // Already gone: its memory is already reclaimed.
             if (!target.exePath.empty()) {
                 result.closed += 1;
                 result.freedBytes += target.memoryBytes;
@@ -458,7 +1785,15 @@ BoostCloseResult PerfBoost::CloseTargets(const std::vector<BoostProcess>& target
             !livePath.empty() && EqualInsensitive(livePath, target.exePath);
         CloseHandle(process);
         if (!sameImage || liveSession != selfSession || IsProtectedExecutable(livePath)) {
-            continue;  // PID reused by something else, or now protected.
+            continue;
+        }
+
+        // Re-check active audio and visible unminimized state right before closing.
+        if (const auto liveIt = liveByPid.find(target.pid); liveIt != liveByPid.end()) {
+            const LiveProcessInfo& live = *liveIt->second;
+            if (live.hasActiveAudio || (live.hasVisibleWindow && !live.isMinimized)) {
+                continue;
+            }
         }
 
         std::vector<HWND> windows;
@@ -476,10 +1811,10 @@ BoostCloseResult PerfBoost::CloseTargets(const std::vector<BoostProcess>& target
         }
 
         if (!allowTerminateWindowless) {
-            continue;  // Heuristic path only ever closes windows gracefully.
+            continue;
         }
-        if (exesWithWindows.find(ToLower(livePath)) != exesWithWindows.end()) {
-            continue;  // Helper/renderer of a windowed app: leave it alone.
+        if (liveSnap.exesWithVisibleWindows.contains(ToLower(livePath))) {
+            continue;  // Helper/renderer of an active windowed app: never terminate.
         }
         HANDLE terminable = OpenProcess(PROCESS_TERMINATE, FALSE, target.pid);
         if (terminable == nullptr) {
@@ -522,32 +1857,19 @@ BoostCloseResult PerfBoost::CloseTargets(const std::vector<BoostProcess>& target
 
 namespace {
 
-// Hard-protected startup entries only: the dock itself and Windows Security
-// health tray. Everything else is classified by Jev (or a soft heuristic).
-bool IsHardProtectedStartup(const std::wstring& lowerToken) {
-    static const wchar_t* const kProtected[] = {
-        L"hoverdock", L"dock.exe",
-        L"securityhealth", L"securityhealthsystray.exe",
-    };
-    for (const wchar_t* name : kProtected) {
-        if (lowerToken == name) {
-            return true;
-        }
-    }
-    return false;
-}
-
-// Soft heuristic categories when the TypeSafe API key is missing. Substring
-// match on startup value name or exe basename — chat, browsers, and game
-// launchers only. Not a personal allow/deny list.
+// Soft heuristic categories when the TypeSafe API key is missing: optional
+// non-gaming auto-launchers only (never gaming launchers, voice chat,
+// peripheral drivers, or active system agents).
 bool LooksLikeOptionalStartupSoftHeuristic(const std::wstring& lowerValue,
     const std::wstring& lowerExe) {
+    if (IsHardProtectedStartupName(lowerValue) || IsHardProtectedStartupName(lowerExe)) {
+        return false;
+    }
     static const wchar_t* const kSoft[] = {
-        L"discord", L"teams", L"slack", L"skype", L"telegram", L"whatsapp", L"signal",
+        L"skype", L"teams", L"slack", L"telegram", L"whatsapp",
         L"msedge", L"chrome", L"firefox", L"opera", L"brave", L"vivaldi",
-        L"overwolf", L"zwift", L"lghub", L"steam", L"epicgames", L"epic games",
-        L"battle.net", L"battlenet", L"origin", L"eadesktop", L"uplay", L"ubiquity",
-        L"riotclient", L"xbox", L"gamebar", L"spotify", L"applemusic",
+        L"spotify", L"applemusic", L"onedrive", L"dropbox", L"adobeupdater",
+        L"ccxprocess", L"creative cloud", L"jusched",
     };
     for (const wchar_t* token : kSoft) {
         if (lowerValue.find(token) != std::wstring::npos ||
@@ -556,6 +1878,37 @@ bool LooksLikeOptionalStartupSoftHeuristic(const std::wstring& lowerValue,
         }
     }
     return false;
+}
+
+std::wstring ResolveShortcutTarget(const std::wstring& lnkPath) {
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool comOwned = SUCCEEDED(comHr);
+    if (FAILED(comHr) && comHr != RPC_E_CHANGED_MODE) {
+        return {};
+    }
+    std::wstring resolved;
+    IShellLinkW* link = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+            IID_IShellLinkW, reinterpret_cast<void**>(&link))) &&
+        link != nullptr) {
+        IPersistFile* file = nullptr;
+        if (SUCCEEDED(link->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&file))) &&
+            file != nullptr) {
+            if (SUCCEEDED(file->Load(lnkPath.c_str(), STGM_READ))) {
+                wchar_t target[MAX_PATH]{};
+                if (SUCCEEDED(link->GetPath(target, MAX_PATH, nullptr, SLGP_RAWPATH)) &&
+                    target[0] != L'\0') {
+                    resolved = target;
+                }
+            }
+            file->Release();
+        }
+        link->Release();
+    }
+    if (comOwned) {
+        CoUninitialize();
+    }
+    return resolved;
 }
 
 std::wstring ExpandEnv(const std::wstring& value) {
@@ -617,18 +1970,20 @@ bool StartupApprovedIsEnabled(HKEY root, const wchar_t* approvedPath, const std:
     return data[0] == 0x02;
 }
 
-bool DisableStartupApproved(HKEY root, const wchar_t* approvedPath, const std::wstring& valueName,
-    REGSAM wowAccess) {
+bool WriteStartupApprovedState(HKEY root, const wchar_t* approvedPath,
+    const std::wstring& valueName, REGSAM wowAccess, bool enable) {
     HKEY key = nullptr;
     if (RegCreateKeyExW(root, approvedPath, 0, nullptr, 0, KEY_SET_VALUE | wowAccess, nullptr, &key,
             nullptr) != ERROR_SUCCESS) {
         return false;
     }
     BYTE blob[12]{};
-    blob[0] = 0x03;
-    FILETIME now{};
-    GetSystemTimeAsFileTime(&now);
-    std::memcpy(blob + 4, &now, sizeof(now));
+    blob[0] = enable ? 0x02 : 0x03;
+    if (!enable) {
+        FILETIME now{};
+        GetSystemTimeAsFileTime(&now);
+        std::memcpy(blob + 4, &now, sizeof(now));
+    }
     const LONG written =
         RegSetValueExW(key, valueName.c_str(), 0, REG_BINARY, blob, sizeof(blob));
     RegCloseKey(key);
@@ -671,12 +2026,12 @@ void CollectRunEntries(HKEY root, const wchar_t* runPath, const wchar_t* approve
         BoostStartupEntry entry;
         entry.valueName = name;
         entry.exePath = ExecutableFromCommand(command);
-        entry.exeName = FileNameOf(ToLower(entry.exePath));
+        entry.exeName = FileNameOfStr(ToLower(entry.exePath));
         entry.approvedRoot = root;
         entry.approvedPath = approvedPath;
         entry.wowAccess = wowAccess;
         const std::wstring lowerName = ToLower(entry.valueName);
-        if (IsHardProtectedStartup(lowerName) || IsHardProtectedStartup(entry.exeName)) {
+        if (IsHardProtectedStartupName(lowerName) || IsHardProtectedStartupName(entry.exeName)) {
             name.assign(maxName + 1U, L'\0');
             continue;
         }
@@ -684,7 +2039,7 @@ void CollectRunEntries(HKEY root, const wchar_t* runPath, const wchar_t* approve
             StartupApprovedIsEnabled(root, approvedPath, entry.valueName, wowAccess);
         if (!entry.enabled) {
             name.assign(maxName + 1U, L'\0');
-            continue;  // Already disabled: nothing for startup boost to do.
+            continue;
         }
         out.push_back(std::move(entry));
         name.assign(maxName + 1U, L'\0');
@@ -712,6 +2067,13 @@ void CollectStartupFolderEntries(HKEY approvedRoot, const wchar_t* approvedPath,
         entry.valueName = fileName;
         entry.exePath = folderPath + L"\\" + fileName;
         entry.exeName = ToLower(fileName);
+        if (EndsWithIgnoreCase(entry.exeName, L".lnk")) {
+            const std::wstring target = ExpandEnv(ResolveShortcutTarget(entry.exePath));
+            if (!target.empty()) {
+                entry.exePath = target;
+                entry.exeName = FileNameOfStr(ToLower(target));
+            }
+        }
         entry.approvedRoot = approvedRoot;
         entry.approvedPath = approvedPath;
         entry.wowAccess = 0;
@@ -719,7 +2081,8 @@ void CollectStartupFolderEntries(HKEY approvedRoot, const wchar_t* approvedPath,
             const size_t dot = entry.exeName.find_last_of(L'.');
             return dot == std::wstring::npos ? entry.exeName : entry.exeName.substr(0, dot);
         }();
-        if (IsHardProtectedStartup(ToLower(fileName)) || IsHardProtectedStartup(stem)) {
+        if (IsHardProtectedStartupName(ToLower(fileName)) || IsHardProtectedStartupName(stem) ||
+            IsHardProtectedStartupName(entry.exeName)) {
             continue;
         }
         entry.enabled =
@@ -732,161 +2095,159 @@ void CollectStartupFolderEntries(HKEY approvedRoot, const wchar_t* approvedPath,
     FindClose(find);
 }
 
-bool ProcessHasVisibleWindow(DWORD pid) {
-    struct Walk {
-        DWORD pid = 0;
-        bool found = false;
-    } walk{pid, false};
-    EnumWindows(
-        [](HWND window, LPARAM data) -> BOOL {
-            auto* state = reinterpret_cast<Walk*>(data);
-            DWORD windowPid = 0;
-            GetWindowThreadProcessId(window, &windowPid);
-            if (windowPid == state->pid && GetWindow(window, GW_OWNER) == nullptr &&
-                IsWindowVisible(window) != FALSE) {
-                state->found = true;
-                return FALSE;
-            }
-            return TRUE;
-        },
-        reinterpret_cast<LPARAM>(&walk));
-    return walk.found;
-}
-
 void AttachRunningSignals(std::vector<BoostStartupEntry>& entries) {
-    std::unordered_map<std::wstring, size_t> byExe;
+    std::unordered_map<std::wstring, std::vector<size_t>> byExe;
     for (size_t index = 0; index < entries.size(); ++index) {
         if (!entries[index].exeName.empty()) {
-            byExe.emplace(entries[index].exeName, index);
+            byExe[entries[index].exeName].push_back(index);
         }
     }
     if (byExe.empty()) {
         return;
     }
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) {
-        return;
-    }
-    const DWORD selfPid = GetCurrentProcessId();
-    DWORD selfSession = 0;
-    ProcessIdToSessionId(selfPid, &selfSession);
-    PROCESSENTRY32W proc{sizeof(proc)};
-    for (BOOL more = Process32FirstW(snapshot, &proc); more != FALSE;
-         more = Process32NextW(snapshot, &proc)) {
-        const DWORD pid = proc.th32ProcessID;
-        if (pid == 0 || pid == 4 || pid == selfPid) {
-            continue;
-        }
-        DWORD session = 0;
-        if (ProcessIdToSessionId(pid, &session) == FALSE || session != selfSession) {
-            continue;
-        }
-        const std::wstring lowerName = ToLower(proc.szExeFile);
+
+    const SystemProcessSnapshot snap = CaptureSessionSnapshot(0, 0, false, nullptr, 0, true, false);
+    std::vector<std::pair<DWORD, size_t>> matchedPids;
+    std::unordered_map<DWORD, uint64_t> firstCpu;
+    for (const LiveProcessInfo& info : snap.processes) {
+        const std::wstring lowerName = ToLower(info.name);
         const auto found = byExe.find(lowerName);
         if (found == byExe.end()) {
             continue;
         }
-        BoostStartupEntry& entry = entries[found->second];
+        for (size_t idx : found->second) {
+            BoostStartupEntry& entry = entries[idx];
+            entry.hasRunningProcess = true;
+            entry.hasWindow = entry.hasWindow || (info.hasVisibleWindow && !info.isMinimized);
+            entry.memoryBytes += info.privateBytes;
+            if (info.ageSeconds > entry.ageSeconds) {
+                entry.ageSeconds = info.ageSeconds;
+            }
+        }
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, info.pid);
+        if (process != nullptr) {
+            firstCpu.emplace(info.pid, CpuTime100ns(process));
+            CloseHandle(process);
+            for (size_t idx : found->second) {
+                matchedPids.emplace_back(info.pid, idx);
+            }
+        }
+    }
+    if (firstCpu.empty()) {
+        return;
+    }
+    constexpr DWORD kStartupCpuDelayMs = 200;
+    Sleep(kStartupCpuDelayMs);
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    const DWORD cpus = (std::max)(1UL, sysInfo.dwNumberOfProcessors);
+    std::unordered_map<DWORD, double> pidCpu;
+    for (const auto& [pid, first] : firstCpu) {
         HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
         if (process == nullptr) {
             continue;
         }
-        entry.hasRunningProcess = true;
-        entry.hasWindow = ProcessHasVisibleWindow(pid);
-        entry.memoryBytes = ProcessMemoryBytes(process);
-        entry.ageSeconds = ProcessAgeSeconds(process);
+        const uint64_t second = CpuTime100ns(process);
         CloseHandle(process);
+        if (second >= first) {
+            const double deltaMs = static_cast<double>(second - first) / 10000.0;
+            pidCpu[pid] = deltaMs / static_cast<double>(kStartupCpuDelayMs) * 100.0 /
+                static_cast<double>(cpus);
+        }
     }
-    CloseHandle(snapshot);
+    for (const auto& [pid, idx] : matchedPids) {
+        const auto it = pidCpu.find(pid);
+        if (it != pidCpu.end()) {
+            entries[idx].cpuPercent += it->second;
+        }
+    }
 }
 
-BoostStartupResult EndAssociatedProcesses(const std::unordered_set<std::wstring>& endExeNames) {
+BoostStartupResult EndAssociatedProcesses(const std::unordered_set<std::wstring>& endExeNames,
+    DWORD protectedForegroundPid) {
     BoostStartupResult result;
     if (endExeNames.empty()) {
         return result;
     }
+    const SystemProcessSnapshot liveSnap =
+        CaptureSessionSnapshot(protectedForegroundPid, 0, false, nullptr, 0, false, true);
     const DWORD selfPid = GetCurrentProcessId();
-    DWORD selfSession = 0;
-    ProcessIdToSessionId(selfPid, &selfSession);
-    const DWORD foregroundPid = ForegroundProcessId();
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) {
-        return result;
-    }
-    PROCESSENTRY32W proc{sizeof(proc)};
-    for (BOOL more = Process32FirstW(snapshot, &proc); more != FALSE;
-         more = Process32NextW(snapshot, &proc)) {
-        const DWORD pid = proc.th32ProcessID;
-        if (pid == 0 || pid == 4 || pid == selfPid || pid == foregroundPid) {
+
+    struct Attempted {
+        DWORD pid = 0;
+        uint64_t memoryBytes = 0;
+        std::wstring name;
+    };
+    std::vector<Attempted> attempted;
+
+    for (const LiveProcessInfo& info : liveSnap.processes) {
+        if (info.pid == 0 || info.pid == 4 || info.pid == selfPid || info.inProtectedTree ||
+            info.hasActiveAudio) {
             continue;
         }
-        DWORD session = 0;
-        if (ProcessIdToSessionId(pid, &session) == FALSE || session != selfSession) {
+        const std::wstring lowerName = ToLower(info.name);
+        if (!endExeNames.contains(lowerName)) {
             continue;
         }
-        const std::wstring lowerName = ToLower(proc.szExeFile);
-        if (endExeNames.find(lowerName) == endExeNames.end()) {
+        if (IsHardProtectedStartupName(lowerName) || PerfBoost::IsProtectedExecutable(info.exePath)) {
             continue;
         }
-        if (IsHardProtectedStartup(lowerName) || IsCriticalFileName(lowerName) ||
-            IsUiHelperProcess(lowerName)) {
+        // Never disrupt an app the user currently has open visibly on screen.
+        if (info.hasVisibleWindow && !info.isMinimized) {
             continue;
         }
-        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (process == nullptr) {
-            continue;
-        }
-        const std::wstring exePath = ProcessImagePath(process);
-        const uint64_t memory = ProcessMemoryBytes(process);
-        CloseHandle(process);
-        if (exePath.empty()) {
-            continue;
-        }
-        if (ProcessHasVisibleWindow(pid)) {
-            struct CloseList {
-                DWORD pid = 0;
-                std::vector<HWND>* windows = nullptr;
-            };
+        if (info.hasWindow) {
             std::vector<HWND> windows;
-            CloseList walk{pid, &windows};
-            EnumWindows(
-                [](HWND window, LPARAM data) -> BOOL {
-                    auto* state = reinterpret_cast<CloseList*>(data);
-                    if (GetWindow(window, GW_OWNER) != nullptr) {
-                        return TRUE;
-                    }
-                    DWORD windowPid = 0;
-                    GetWindowThreadProcessId(window, &windowPid);
-                    if (windowPid == state->pid) {
-                        state->windows->push_back(window);
-                    }
-                    return TRUE;
-                },
-                reinterpret_cast<LPARAM>(&walk));
+            CloseWalk walk{info.pid, &windows};
+            EnumWindows(&CollectPidWindows, reinterpret_cast<LPARAM>(&walk));
             for (HWND window : windows) {
                 if (IsWindow(window) != FALSE) {
                     PostMessageW(window, WM_CLOSE, 0, 0);
                 }
             }
-            result.ended += 1;
-            result.freedBytes += memory;
-            MergeBoostReportItem(result.endedItems, proc.szExeFile, memory);
+            if (!windows.empty()) {
+                attempted.push_back({info.pid, info.privateBytes, info.name});
+            }
+            continue;
+        }
+        // Never terminate a windowless helper while another instance of the
+        // same executable owns an active visible window.
+        if (!info.exePath.empty() && liveSnap.exesWithVisibleWindows.contains(ToLower(info.exePath))) {
             continue;
         }
         HANDLE terminable =
-            OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, info.pid);
         if (terminable == nullptr) {
             continue;
         }
         const BOOL ended = TerminateProcess(terminable, 1);
         CloseHandle(terminable);
         if (ended != FALSE) {
-            result.ended += 1;
-            result.freedBytes += memory;
-            MergeBoostReportItem(result.endedItems, proc.szExeFile, memory);
+            attempted.push_back({info.pid, info.privateBytes, info.name});
         }
     }
-    CloseHandle(snapshot);
+
+    if (attempted.empty()) {
+        return result;
+    }
+    Sleep(800);
+    std::unordered_set<DWORD> livePids;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W entry{sizeof(entry)};
+        for (BOOL more = Process32FirstW(snapshot, &entry); more != FALSE;
+             more = Process32NextW(snapshot, &entry)) {
+            livePids.insert(entry.th32ProcessID);
+        }
+        CloseHandle(snapshot);
+    }
+    for (const Attempted& attempt : attempted) {
+        if (!ProcessStillAlive(attempt.pid, livePids)) {
+            result.ended += 1;
+            result.freedBytes += attempt.memoryBytes;
+            MergeBoostReportItem(result.endedItems, attempt.name, attempt.memoryBytes);
+        }
+    }
     return result;
 }
 
@@ -942,32 +2303,48 @@ std::vector<BoostStartupEntry> PerfBoost::SelectStartupHeuristic(
 }
 
 BoostStartupResult PerfBoost::DisableStartupTargets(
-    const std::vector<BoostStartupEntry>& targets) {
+    const std::vector<BoostStartupEntry>& targets, DWORD protectedForegroundPid) {
     BoostStartupResult result;
     try {
         std::unordered_set<std::wstring> endExeNames;
         for (const BoostStartupEntry& entry : targets) {
             const std::wstring lowerName = ToLower(entry.valueName);
             const std::wstring lowerExe = ToLower(entry.exeName);
-            if (IsHardProtectedStartup(lowerName) || IsHardProtectedStartup(lowerExe)) {
+            if (IsHardProtectedStartupName(lowerName) || IsHardProtectedStartupName(lowerExe)) {
                 continue;
             }
-            if (DisableStartupApproved(entry.approvedRoot, entry.approvedPath.c_str(),
-                    entry.valueName, entry.wowAccess)) {
+            // Only end associated processes if StartupApproved actually succeeded
+            // (avoids silently failing HKLM writes while still killing processes).
+            if (WriteStartupApprovedState(entry.approvedRoot, entry.approvedPath.c_str(),
+                    entry.valueName, entry.wowAccess, false)) {
                 result.disabled += 1;
                 result.disabledNames.push_back(entry.valueName);
-            }
-            if (!entry.exeName.empty() && entry.exeName.find(L'.') != std::wstring::npos &&
-                !lowerExe.ends_with(L".lnk") && !lowerExe.ends_with(L".cmd") &&
-                !lowerExe.ends_with(L".bat")) {
-                endExeNames.insert(lowerExe);
+                if (!entry.exeName.empty() && entry.exeName.find(L'.') != std::wstring::npos &&
+                    !lowerExe.ends_with(L".lnk") && !lowerExe.ends_with(L".cmd") &&
+                    !lowerExe.ends_with(L".bat")) {
+                    endExeNames.insert(lowerExe);
+                }
             }
         }
-        const BoostStartupResult ended = EndAssociatedProcesses(endExeNames);
+        const BoostStartupResult ended = EndAssociatedProcesses(endExeNames, protectedForegroundPid);
         result.ended = ended.ended;
         result.freedBytes = ended.freedBytes;
         result.endedItems = ended.endedItems;
     } catch (...) {
     }
     return result;
+}
+
+int PerfBoost::RestoreStartupTargets(const std::vector<BoostStartupEntry>& targets) {
+    int restored = 0;
+    try {
+        for (const BoostStartupEntry& entry : targets) {
+            if (WriteStartupApprovedState(entry.approvedRoot, entry.approvedPath.c_str(),
+                    entry.valueName, entry.wowAccess, true)) {
+                restored += 1;
+            }
+        }
+    } catch (...) {
+    }
+    return restored;
 }

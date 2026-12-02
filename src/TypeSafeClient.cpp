@@ -634,12 +634,18 @@ void AppendCandidateIdentity(std::string& out, const BoostCandidate& candidate) 
 
 void AppendBoostProcess(std::string& out, const BoostCandidate& candidate) {
     AppendCandidateIdentity(out, candidate);
-    out += ",\"memory_mb\":";
+    out += ",\"private_mb\":";
     AppendJsonDouble(out, candidate.memoryMb);
     out += ",\"cpu_pct\":";
     AppendJsonDouble(out, candidate.cpuPercent);
     out += ",\"has_window\":";
     out += candidate.hasWindow ? "true" : "false";
+    out += ",\"minimized\":";
+    out += candidate.isMinimized ? "true" : "false";
+    out += ",\"occluded\":";
+    out += candidate.isOccluded ? "true" : "false";
+    out += ",\"audio_active\":";
+    out += candidate.hasActiveAudio ? "true" : "false";
     out += ',';
     AppendUtf8Field(out, "window_title", candidate.windowTitle);
     out += ",\"age_min\":";
@@ -722,12 +728,14 @@ std::string BuildBoostRequestBody(const std::vector<BoostCandidate>& candidates)
         body += ',';
         AppendNoulQuestion(body, "idle_" + candidates[index].id,
             "Is " + ref + " idle background work rather than actively used? An empty "
-            "`window_title` means it shows no window. Near-zero `cpu_pct` with a large "
-            "`age_min` suggests idle. A `window_title` naming media, meetings, calls, "
-            "downloads, gaming, recording, or an edited document means in use even at "
-            "low CPU.",
-            "No window and near-zero CPU, or a background agent with no sign of use.",
-            "Has a window suggesting current use, notable CPU, or just started.");
+            "`window_title` means it shows no window. `audio_active:true` means it is "
+            "actively playing or recording audio (never idle). `minimized:false` and "
+            "`occluded:false` with a window means visibly open on screen. Near-zero "
+            "`cpu_pct` with a large `age_min` and minimized/no window suggests idle. "
+            "A `window_title` naming media, meetings, calls, downloads, gaming, "
+            "recording, or an edited document means in use even at low CPU.",
+            "Minimized or no window, `audio_active:false`, near-zero CPU, and no sign of active use.",
+            "Visible unminimized window, `audio_active:true`, notable CPU, or just started.");
     }
     body += "}}";
     return body;

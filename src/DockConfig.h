@@ -84,6 +84,13 @@ public:
     // empty when every fan is on BIOS/driver Auto. dock.ini key FanSettings.
     [[nodiscard]] const std::wstring& FanSettings() const noexcept;
     void SetFanSettings(std::wstring settings);
+    // Boost Mode preferences (dock.ini keys BoostAutoGame, BoostPowerPlan, BoostLinkFans).
+    [[nodiscard]] bool BoostAutoGame() const noexcept;
+    void SetBoostAutoGame(bool enabled) noexcept;
+    [[nodiscard]] bool BoostPowerPlan() const noexcept;
+    void SetBoostPowerPlan(bool enabled) noexcept;
+    [[nodiscard]] bool BoostLinkFans() const noexcept;
+    void SetBoostLinkFans(bool enabled) noexcept;
     // Remembers the last version whose installer/mover was actually launched,
     // with the wall-clock time of the attempt (unix seconds, 0 = none). Used
     // to break reinstall loops: if the install did not take effect (wrong
@@ -141,6 +148,9 @@ private:
     bool m_handsFree = true;
     std::wstring m_qsLayout;
     std::wstring m_fanSettings;
+    bool m_boostAutoGame = false;
+    bool m_boostPowerPlan = true;
+    bool m_boostLinkFans = true;
     std::wstring m_lastInstalledVersion;
     long long m_lastInstalledTime = 0;
     int m_lastInstalledAttempts = 0;

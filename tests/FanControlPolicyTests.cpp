@@ -259,6 +259,17 @@ void TestCustomPerFanCurvesAndPersistence() {
     const std::vector<SavedFanRule> fallback = ParseFanRules(L"sio:0=balanced~bad,data");
     EXPECT(fallback.size() == 1U && fallback[0].mode == FanControlMode::Balanced &&
         !fallback[0].hasCustomCurve);
+
+    // Boost must leave user-configured custom fan curves, Manual, Performance,
+    // and non-controllable fans untouched, while boosting default presets.
+    EXPECT(ShouldBoostFanChannel(FanControlMode::Auto, true, false));
+    EXPECT(ShouldBoostFanChannel(FanControlMode::Quiet, true, false));
+    EXPECT(ShouldBoostFanChannel(FanControlMode::Balanced, true, false));
+    EXPECT(!ShouldBoostFanChannel(FanControlMode::Balanced, true, true));
+    EXPECT(!ShouldBoostFanChannel(FanControlMode::Auto, true, true));
+    EXPECT(!ShouldBoostFanChannel(FanControlMode::Manual, true, false));
+    EXPECT(!ShouldBoostFanChannel(FanControlMode::Performance, true, false));
+    EXPECT(!ShouldBoostFanChannel(FanControlMode::Balanced, false, false));
 }
 
 void TestFanGlyphRasterizer() {

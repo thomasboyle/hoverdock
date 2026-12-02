@@ -1,11 +1,13 @@
 #include "WindowCatalog.h"
 #include "Profile.h"
+#include "WindowActivationPolicy.h"
 
 #include <ShObjIdl.h>
 #include <Shellapi.h>
 #include <appmodel.h>
 #include <dwmapi.h>
 #include <propkey.h>
+#include <winioctl.h>
 
 #include <algorithm>
 #include <array>
@@ -13,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <span>
 #include <vector>
 
 #include <winver.h>
@@ -31,62 +34,69 @@ std::wstring FileNameWithoutExtension(const std::wstring& path) {
     return file.stem().wstring();
 }
 
-bool IsTitleWordCharacter(wchar_t character) {
-    return std::iswalnum(character) != 0 || character == L'_';
+bool IsPictureInPictureWindow(HWND window, const std::wstring& title) {
+    const LONG_PTR extendedStyle = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    const bool isTopmost = (extendedStyle & WS_EX_TOPMOST) != 0;
+    return window_activation_policy::IsPictureInPictureWindow(title, isTopmost);
 }
 
-bool IsPictureInPictureTitle(const std::wstring& title) {
-    if (title.size() < 3) {
+bool IsWindowProcessElevated(HWND window) noexcept {
+    if (window == nullptr) {
         return false;
     }
-    const wchar_t* const data = title.c_str();
-    const size_t length = title.size();
-    
-    for (size_t i = 0; i + 3 <= length; ++i) {
-        const wchar_t c1 = static_cast<wchar_t>(std::towlower(data[i]));
-        const wchar_t c2 = static_cast<wchar_t>(std::towlower(data[i + 1]));
-        const wchar_t c3 = static_cast<wchar_t>(std::towlower(data[i + 2]));
-        
-        if (c1 == L'p' && c2 == L'i') {
-            if (c3 == L'p') {
-                const bool startsWord = i == 0 || !IsTitleWordCharacter(data[i - 1]);
-                const bool endsWord = i + 3 == length || !IsTitleWordCharacter(data[i + 3]);
-                if (startsWord && endsWord) {
-                    return true;
-                }
-            } else if (c3 == L'c' && i + 18 <= length) {
-                if (_wcsnicmp(data + i, L"picture-in-picture", 18) == 0 ||
-                    _wcsnicmp(data + i, L"picture in picture", 18) == 0) {
-                    return true;
-                }
-            }
+    DWORD processId = 0;
+    GetWindowThreadProcessId(window, &processId);
+    if (processId == 0) {
+        return false;
+    }
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+    if (process == nullptr) {
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    HANDLE token = nullptr;
+    bool elevated = false;
+    if (OpenProcessToken(process, TOKEN_QUERY, &token) != FALSE) {
+        TOKEN_ELEVATION elevation{};
+        DWORD returned = 0;
+        if (GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation),
+                &returned) != FALSE) {
+            elevated = elevation.TokenIsElevated != 0;
         }
+        CloseHandle(token);
+    } else if (GetLastError() == ERROR_ACCESS_DENIED) {
+        elevated = true;
     }
-    return false;
+    CloseHandle(process);
+    return elevated;
 }
 
-bool IsSmallAuxiliaryWindow(HWND window, LONG_PTR style, LONG_PTR extendedStyle) {
-    // A minimized (iconic) window parks at (-32000,-32000) with a tiny
-    // GetWindowRect (e.g. Discord's 160x28), not its real size. The size test
-    // below would misclassify any minimized main window whose style lacks the
-    // full WS_OVERLAPPEDWINDOW/WS_EX_APPWINDOW bits (frameless Electron
-    // windows like Discord drop WS_SYSMENU). Exempt iconic windows outright:
-    // TryActivate already restores them via SW_RESTORE.
-    if (IsIconic(window) != FALSE) {
+bool ResolveAppExecLink(const std::wstring& path,
+    window_activation_policy::AppExecLinkInfo& info) {
+    info = {};
+    if (path.empty()) {
         return false;
     }
-    if ((style & WS_OVERLAPPEDWINDOW) == WS_OVERLAPPEDWINDOW ||
-        (extendedStyle & WS_EX_APPWINDOW) != 0) {
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES ||
+        (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
         return false;
     }
-
-    RECT bounds{};
-    if (GetWindowRect(window, &bounds) == FALSE) {
+    HANDLE file = CreateFileW(path.c_str(), 0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
         return false;
     }
-    const LONG width = bounds.right - bounds.left;
-    const LONG height = bounds.bottom - bounds.top;
-    return width < 240 || height < 180;
+    std::array<uint8_t, 4096> buffer{};
+    DWORD bytesReturned = 0;
+    const BOOL ok = DeviceIoControl(file, FSCTL_GET_REPARSE_POINT, nullptr, 0, buffer.data(),
+        static_cast<DWORD>(buffer.size()), &bytesReturned, nullptr);
+    CloseHandle(file);
+    if (ok == FALSE || bytesReturned < 12U) {
+        return false;
+    }
+    return window_activation_policy::ParseAppExecLinkPayload(
+        std::span<const uint8_t>(buffer.data(), bytesReturned), info);
 }
 
 bool EndsWithInsensitive(const std::wstring& value, std::wstring_view suffix) {
@@ -644,45 +654,65 @@ std::vector<std::wstring> DiscoverSteamGameExecutables(
     std::vector<std::wstring> exes;
     std::vector<std::wstring> allExes;
     std::error_code iterateError;
-    std::filesystem::directory_iterator entries(gameDir, iterateError);
+    // Bounded recursive walk (depth <= 3) reaches nested game binaries such as
+    // Source 2's game\bin\win64\cs2.exe or UE's <Game>\Binaries\Win64\*.exe.
+    std::filesystem::recursive_directory_iterator entries(
+        gameDir, std::filesystem::directory_options::skip_permission_denied, iterateError);
     if (iterateError) {
         return {};
     }
     const std::wstring wanted = Lowercased(installDirName);
-    for (const std::filesystem::directory_entry& entry : entries) {
+    const std::filesystem::recursive_directory_iterator end;
+    for (; !iterateError && entries != end; entries.increment(iterateError)) {
         std::error_code entryError;
-        if (!entry.is_regular_file(entryError) || entryError) {
+        if (entries->is_directory(entryError)) {
+            if (entryError || entries.depth() >= 3 ||
+                window_activation_policy::IsSkippedSteamSubdirectory(
+                    entries->path().filename().wstring())) {
+                entries.disable_recursion_pending();
+            }
             continue;
         }
-        const std::filesystem::path file = entry.path();
+        if (entryError || !entries->is_regular_file(entryError) || entryError) {
+            continue;
+        }
+        const std::filesystem::path file = entries->path();
         if (!EqualInsensitive(file.extension().wstring(), L".exe")) {
             continue;
         }
         const std::wstring stemLower = Lowercased(file.stem().wstring());
         allExes.push_back(file.wstring());
         // installdir "Valheim" -> valheim.exe: the common convention, exact.
-        if (!wanted.empty() && stemLower == wanted) {
+        if (entries.depth() == 0 && !wanted.empty() && stemLower == wanted) {
             return {file.wstring()};
         }
         if (!IsSteamHelperExeName(stemLower)) {
             exes.push_back(file.wstring());
+            if (exes.size() >= 16U) {
+                break;
+            }
         }
     }
-    // Last resort: every top-level exe (a crash handler has no app window, so
+    // Last resort: every discovered exe (a crash handler has no app window, so
     // an extra candidate here is harmless; a missing one launches dupes).
     return !exes.empty() ? exes : allExes;
 }
 
-std::vector<std::wstring> SteamGameExecutables(const std::wstring& appId) {
+struct SteamGameInfo {
+    std::wstring installDirectory;
+    std::vector<std::wstring> executables;
+};
+
+SteamGameInfo ResolveSteamGameInfo(const std::wstring& appId) {
     static std::mutex mutex;
-    static std::unordered_map<std::wstring, std::vector<std::wstring>> cache;
+    static std::unordered_map<std::wstring, SteamGameInfo> cache;
     {
         const std::lock_guard lock(mutex);
         if (const auto cached = cache.find(appId); cached != cache.end()) {
             return cached->second;
         }
     }
-    std::vector<std::wstring> exes;
+    SteamGameInfo info;
     if (const std::wstring steamDir = SteamInstallDirectory(); !steamDir.empty()) {
         const std::vector<std::wstring> libraries = SteamLibraryDirectories(steamDir);
         const std::wstring manifestName = L"\\steamapps\\appmanifest_" + appId + L".acf";
@@ -697,10 +727,9 @@ std::vector<std::wstring> SteamGameExecutables(const std::wstring& appId) {
             if (!IsExistingDirectory(gameDir)) {
                 continue;
             }
-            exes = DiscoverSteamGameExecutables(gameDir, WidenUtf8(installDir));
-            if (!exes.empty()) {
-                break;
-            }
+            info.installDirectory = gameDir;
+            info.executables = DiscoverSteamGameExecutables(gameDir, WidenUtf8(installDir));
+            break;
         }
     }
     {
@@ -708,9 +737,9 @@ std::vector<std::wstring> SteamGameExecutables(const std::wstring& appId) {
         if (cache.size() >= 64) {
             cache.clear();
         }
-        cache.emplace(appId, exes);
+        cache.emplace(appId, info);
     }
-    return exes;
+    return info;
 }
 
 bool IsApplicationFrameHostPath(const std::wstring& path) {
@@ -1122,7 +1151,7 @@ bool WindowCatalog::Refresh() {
     return windowsChanged || !backgroundEqual;
 }
 
-void WindowCatalog::RebuildPinProfiles(const std::vector<PinnedApp>& pins) {
+bool WindowCatalog::RebuildPinProfiles(const std::vector<PinnedApp>& pins) {
     const bool samePins = pins.size() == m_cachedPinProfileSources.size() &&
         std::equal(pins.begin(), pins.end(), m_cachedPinProfileSources.begin(),
             [](const PinnedApp& left, const PinnedApp& right) {
@@ -1135,7 +1164,7 @@ void WindowCatalog::RebuildPinProfiles(const std::vector<PinnedApp>& pins) {
                 return PathMetadataStamp(entry.first) == entry.second;
             });
         if (stampsMatch) {
-            return;
+            return false;
         }
     }
     m_cachedPinProfileSources = pins;
@@ -1198,6 +1227,20 @@ void WindowCatalog::RebuildPinProfiles(const std::vector<PinnedApp>& pins) {
             }
         };
 
+        const auto addDirectoryPrefix = [&profile](const std::wstring& directory) {
+            if (directory.empty()) {
+                return;
+            }
+            const std::wstring normalized = NormalizedPath(directory);
+            const bool known = std::ranges::any_of(profile.directoryPrefixes,
+                [&normalized](const std::wstring& existing) {
+                    return EqualInsensitive(existing, normalized);
+                });
+            if (!known) {
+                profile.directoryPrefixes.push_back(normalized);
+            }
+        };
+
         const auto addCandidate = [this, &profile, &addExecutableName](const std::wstring& candidate) {
             if (candidate.empty()) {
                 return;
@@ -1228,28 +1271,50 @@ void WindowCatalog::RebuildPinProfiles(const std::vector<PinnedApp>& pins) {
             addExecutableName(FileNameWithoutExtension(normalized));
         };
 
+        const auto addAppExecAlias = [&addCandidate](const std::wstring& candidatePath) {
+            if (candidatePath.empty() || IsShellTarget(candidatePath)) {
+                return;
+            }
+            window_activation_policy::AppExecLinkInfo alias{};
+            if (ResolveAppExecLink(candidatePath, alias)) {
+                if (!alias.aumid.empty()) {
+                    addCandidate(std::wstring(kAppsFolderPrefix) + alias.aumid);
+                }
+                if (!alias.targetPath.empty()) {
+                    addCandidate(alias.targetPath);
+                }
+            }
+        };
+
         addCandidate(pin.target);
+        addAppExecAlias(pin.target);
         const std::wstring launchedProcess = ResolveLauncherProcessPath(pin);
         if (!TargetsMatch(launchedProcess, pin.target)) {
             addCandidate(launchedProcess);
+            addAppExecAlias(launchedProcess);
         }
         if (EndsWithInsensitive(pin.target, L".lnk") && IsExistingFile(pin.target)) {
-            addCandidate(ResolveShortcutTarget(pin.target));
+            const std::wstring shortcutTarget = ResolveShortcutTarget(pin.target);
+            addCandidate(shortcutTarget);
+            addAppExecAlias(shortcutTarget);
             profile.shortcutAumid = ShortcutAppUserModelId(pin.target);
         }
-        // Steam pins launch a different exe than the shortcut names
-        // (valheim.exe for a steam://rungameid/892970 pin). Without the real
-        // game exe in the profile, its windows never match and every click
-        // launches a duplicate instead of activating.
+        // Steam pins launch a different exe than the shortcut names (e.g.
+        // cs2.exe inside game\bin\win64 for steam://rungameid/730). Match both
+        // discovered game exes and the game's install directory prefix so even
+        // deeply nested binaries activate instead of launching duplicates.
         if (const std::wstring steamAppId = ExtractSteamAppId(pin.target, pin.arguments);
             !steamAppId.empty()) {
-            for (const std::wstring& gameExe : SteamGameExecutables(steamAppId)) {
+            const SteamGameInfo game = ResolveSteamGameInfo(steamAppId);
+            addDirectoryPrefix(game.installDirectory);
+            for (const std::wstring& gameExe : game.executables) {
                 addCandidate(gameExe);
             }
         }
 
         m_pinProfiles.push_back(std::move(profile));
     }
+    return true;
 }
 
 const std::vector<RunningWindow>& WindowCatalog::RunningWindows() const noexcept {
@@ -1316,6 +1381,12 @@ bool WindowCatalog::MatchProcessAgainstProfile(const PinMatchProfile& profile,
 
     for (const std::wstring& path : profile.normalizedPaths) {
         if (EqualInsensitive(path, normalizedPath)) {
+            return true;
+        }
+    }
+
+    for (const std::wstring& directory : profile.directoryPrefixes) {
+        if (window_activation_policy::PathMatchesDirectoryPrefix(normalizedPath, directory)) {
             return true;
         }
     }
@@ -1469,15 +1540,26 @@ std::vector<HWND> WindowCatalog::FindWindowsFor(const PinnedApp& app) const {
     if (IsShellTarget(app.target) && !IsAppsFolderTarget(app.target)) {
         return matches;
     }
-    // Unpinned running entries (target = exe path) have no pin profile; match
-    // them directly by executable path, the same predicate the snapshot
-    // builder uses. Without this, clicks on unpinned apps find nothing and
-    // launch a duplicate.
+    // Unpinned running entries (target = exe path) and freshly pinned
+    // AppsFolder entries before the worker syncs profiles have no cached
+    // profile; match them directly so clicks activate instead of launching
+    // duplicates.
     const PinMatchProfile* profile = ProfileForPin(app);
     const bool directExeMatch = profile == nullptr && !IsShellTarget(app.target);
-    if (profile == nullptr && !directExeMatch) {
+    const bool directAppsFolderMatch = profile == nullptr && IsAppsFolderTarget(app.target);
+    if (profile == nullptr && !directExeMatch && !directAppsFolderMatch) {
         return matches;
     }
+    std::wstring directAumid;
+    std::wstring directFamily;
+    if (directAppsFolderMatch) {
+        directAumid = AppsFolderAumid(app.target);
+        const size_t bang = directAumid.find(L'!');
+        if (bang != std::wstring::npos) {
+            directFamily = directAumid.substr(0, bang);
+        }
+    }
+    const bool needAumid = m_pinMatchingNeedsAumid || directAppsFolderMatch;
     // GetTopWindow + GW_HWNDNEXT walks top-level windows topmost-first, the
     // same z-order EnumWindows uses. Fresh walk (not the snapshot) so a
     // window opened since the last refresh is still found on click.
@@ -1486,7 +1568,7 @@ std::vector<HWND> WindowCatalog::FindWindowsFor(const PinnedApp& app) const {
         if (!IsApplicationWindow(window)) {
             continue;
         }
-        if (IsPictureInPictureTitle(WindowTitle(window))) {
+        if (IsPictureInPictureWindow(window, WindowTitle(window))) {
             continue;
         }
         const std::wstring path = ExecutablePath(window);
@@ -1498,12 +1580,22 @@ std::vector<HWND> WindowCatalog::FindWindowsFor(const PinnedApp& app) const {
         candidate.executablePath = path;
         candidate.normalizedPath = CachedNormalizedPathStatic(path);
         candidate.executableName = FileNameWithoutExtension(path);
-        if (m_pinMatchingNeedsAumid) {
+        if (needAumid) {
             candidate.appUserModelId = CachedAppUserModelId(window);
         }
-        const bool matched = profile != nullptr
-            ? MatchWindowAgainstProfile(*profile, candidate)
-            : TargetsMatch(app.target, path);
+        bool matched = false;
+        if (profile != nullptr) {
+            matched = MatchWindowAgainstProfile(*profile, candidate);
+        } else if (directAppsFolderMatch) {
+            matched = (!directFamily.empty() &&
+                          PathMatchesPackageFamily(candidate.normalizedPath, directFamily)) ||
+                (!candidate.appUserModelId.empty() &&
+                    (EqualInsensitive(directAumid, candidate.appUserModelId) ||
+                        (!directFamily.empty() &&
+                            AumidMatchesPackageFamily(candidate.appUserModelId, directFamily))));
+        } else {
+            matched = TargetsMatch(app.target, path);
+        }
         if (matched) {
             matches.push_back(window);
         }
@@ -1511,67 +1603,171 @@ std::vector<HWND> WindowCatalog::FindWindowsFor(const PinnedApp& app) const {
     return matches;
 }
 
-bool WindowCatalog::TryActivate(const PinnedApp& app, HWND preferredWindow) const {
+bool WindowCatalog::TryActivate(const PinnedApp& app, HWND preferredWindow,
+    HWND fallbackWindow) const {
     // macOS-style: activate the application, not one window. Every live
     // window comes forward together with its relative z-order preserved and
     // the frontmost focused. No minimize toggle: clicking an already-active
     // app is a harmless re-assertion, exactly like the macOS Dock.
-    const std::vector<HWND> windows = FindWindowsFor(app);
+    std::vector<HWND> windows = FindWindowsFor(app);
+    if (windows.empty() && fallbackWindow != nullptr && IsWindow(fallbackWindow) != FALSE &&
+        IsApplicationWindow(fallbackWindow)) {
+        windows.push_back(fallbackWindow);
+    }
     if (windows.empty()) {
         return false;
     }
-    HWND foreground = windows.front();
-    if (preferredWindow != nullptr && IsWindow(preferredWindow) != FALSE &&
-        std::ranges::find(windows, preferredWindow) != windows.end()) {
-        foreground = preferredWindow;
+
+    size_t preferredIndex = windows.size();
+    if (preferredWindow != nullptr && IsWindow(preferredWindow) != FALSE) {
+        if (const auto found = std::ranges::find(windows, preferredWindow);
+            found != windows.end()) {
+            preferredIndex = static_cast<size_t>(std::distance(windows.begin(), found));
+        }
     }
-    // Restore minimized windows bottom-first (async: never blocks on a hung
-    // app). For multi-window apps, raise sibling windows asynchronously
-    // (SWP_ASYNCWINDOWPOS) so a hung or fullscreen-restoring game (e.g.
-    // cs2.exe during mode switch) can never block or deadlock the dock UI
-    // thread (AppHangXProcB1). Single-window apps go straight to
-    // ShowWindowAsync + SetForegroundWindow without a redundant SetWindowPos
-    // racing SW_RESTORE.
+    std::vector<window_activation_policy::WindowCandidateInfo> candidateInfos;
+    candidateInfos.reserve(windows.size());
+    for (HWND window : windows) {
+        candidateInfos.push_back({
+            GetWindowTextLengthW(window) > 0,
+            IsWindowEnabled(window) == FALSE,
+        });
+    }
+    const size_t primaryIndex =
+        window_activation_policy::SelectPrimaryWindowIndex(candidateInfos, preferredIndex);
+    HWND foreground = windows[primaryIndex];
+
+    // If the main window has an active modal/owned popup, focus the popup so
+    // it is not left buried behind a disabled owner.
+    HWND target = foreground;
+    if (const HWND popup = GetLastActivePopup(foreground);
+        popup != nullptr && popup != foreground && IsWindow(popup) != FALSE &&
+        IsWindowVisible(popup) != FALSE && IsWindowEnabled(popup) != FALSE) {
+        target = popup;
+    }
+
+    const bool targetHung = IsHungAppWindow(target) != FALSE;
+    const bool wasIconic = IsIconic(foreground) != FALSE ||
+        (target != foreground && IsIconic(target) != FALSE);
+
+    // Restore sibling minimized windows bottom-first (async: never blocks on a
+    // hung app). For a non-hung minimized primary target, SwitchToThisWindow
+    // below performs a single kernel Alt+Tab restore+activate so maximized
+    // windows are never double-restored back to normal state.
     constexpr UINT kAsyncRaiseFlags =
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
     for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
+        if (*it == target && !targetHung) {
+            continue;
+        }
         if (IsIconic(*it) != FALSE) {
             ShowWindowAsync(*it, SW_RESTORE);
         }
     }
     if (windows.size() > 1U) {
         for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
-            if (*it == foreground || IsHungAppWindow(*it) != FALSE) {
+            if (*it == foreground || *it == target || IsIconic(*it) != FALSE ||
+                IsHungAppWindow(*it) != FALSE) {
                 continue;
             }
             SetWindowPos(*it, HWND_TOP, 0, 0, 0, 0, kAsyncRaiseFlags);
         }
-        if (IsHungAppWindow(foreground) == FALSE) {
+    }
+    if (!wasIconic && !targetHung) {
+        if (foreground != target && IsHungAppWindow(foreground) == FALSE) {
             SetWindowPos(foreground, HWND_TOP, 0, 0, 0, 0, kAsyncRaiseFlags);
         }
-    }
-    DWORD foregroundPid = 0;
-    GetWindowThreadProcessId(foreground, &foregroundPid);
-    if (foregroundPid != 0) {
-        AllowSetForegroundWindow(foregroundPid);
-    }
-    if (SetForegroundWindow(foreground) != FALSE) {
-        return true;
+        SetWindowPos(target, HWND_TOP, 0, 0, 0, 0, kAsyncRaiseFlags);
     }
 
-    if (IsHungAppWindow(foreground) == FALSE) {
-        if (windows.size() == 1U) {
-            SetWindowPos(foreground, HWND_TOP, 0, 0, 0, 0, kAsyncRaiseFlags);
+    DWORD targetPid = 0;
+    GetWindowThreadProcessId(target, &targetPid);
+    AllowSetForegroundWindow(targetPid != 0 ? targetPid : ASFW_ANY);
+
+    const auto isTargetActivated = [](HWND candidate) noexcept -> bool {
+        const HWND active = GetForegroundWindow();
+        if (active == nullptr) {
+            return false;
         }
-        FLASHWINFO flash{sizeof(flash)};
-        flash.hwnd = foreground;
-        flash.dwFlags = FLASHW_TRAY;
-        flash.uCount = 3;
-        FlashWindowEx(&flash);
+        if (active == candidate) {
+            return true;
+        }
+        return GetAncestor(active, GA_ROOTOWNER) == GetAncestor(candidate, GA_ROOTOWNER);
+    };
+
+    const DWORD thisThread = GetCurrentThreadId();
+    uint8_t stage = 0U;
+    for (int iteration = 0; iteration < 8; ++iteration) {
+        const HWND currentFg = GetForegroundWindow();
+        const DWORD currentFgThread =
+            currentFg != nullptr ? GetWindowThreadProcessId(currentFg, nullptr) : 0;
+        const bool activated = isTargetActivated(target);
+        const window_activation_policy::ActivationState state{
+            stage,
+            targetHung,
+            wasIconic,
+            activated,
+            currentFg != nullptr,
+            currentFg == target,
+            currentFg != nullptr && IsHungAppWindow(currentFg) != FALSE,
+            currentFgThread == thisThread,
+            currentFg != nullptr && IsWindowProcessElevated(currentFg),
+        };
+        const window_activation_policy::ActivationTransition transition =
+            window_activation_policy::NextActivationStep(state);
+        stage = transition.nextStage;
+
+        switch (transition.step) {
+        case window_activation_policy::ActivationStep::Done:
+            return true;
+
+        case window_activation_policy::ActivationStep::DirectForeground:
+            SetForegroundWindow(target);
+            break;
+
+        case window_activation_policy::ActivationStep::AttachForegroundThread:
+            if (AttachThreadInput(thisThread, currentFgThread, TRUE) != FALSE) {
+                AllowSetForegroundWindow(targetPid != 0 ? targetPid : ASFW_ANY);
+                if (!wasIconic) {
+                    SetWindowPos(target, HWND_TOP, 0, 0, 0, 0, kAsyncRaiseFlags);
+                }
+                SetForegroundWindow(target);
+                AttachThreadInput(thisThread, currentFgThread, FALSE);
+            }
+            break;
+
+        case window_activation_policy::ActivationStep::InputNudgeForeground: {
+            INPUT nudge{};
+            nudge.type = INPUT_MOUSE;
+            SendInput(1, &nudge, sizeof(nudge));
+            AllowSetForegroundWindow(targetPid != 0 ? targetPid : ASFW_ANY);
+            SetForegroundWindow(target);
+            break;
+        }
+
+        case window_activation_policy::ActivationStep::SwitchToWindow:
+            SwitchToThisWindow(target, TRUE);
+            if (!isTargetActivated(target)) {
+                SetForegroundWindow(target);
+            }
+            break;
+
+        case window_activation_policy::ActivationStep::AsyncRaiseAndFlash: {
+            if (!wasIconic) {
+                SetWindowPos(target, HWND_TOP, 0, 0, 0, 0, kAsyncRaiseFlags);
+            }
+            FLASHWINFO flash{sizeof(flash)};
+            flash.hwnd = target;
+            flash.dwFlags = FLASHW_TRAY;
+            flash.uCount = 3;
+            FlashWindowEx(&flash);
+            return true;
+        }
+        }
     }
-    // The app is running and was brought forward: a denied foreground grab
-    // (foreground-lock timeout) must not read as "not running" and launch a
-    // duplicate.
+    // The app is running and activation was attempted: a denied foreground grab
+    // (foreground-lock timeout / UIPI) must not read as "not running" and
+    // launch a duplicate.
     return true;
 }
 
@@ -1935,7 +2131,7 @@ BOOL CALLBACK WindowCatalog::EnumerateWindows(HWND window, LPARAM data) {
     }
 
     const std::wstring title = WindowTitle(window);
-    if (IsPictureInPictureTitle(title)) {
+    if (IsPictureInPictureWindow(window, title)) {
         return TRUE;
     }
 
@@ -2151,23 +2347,58 @@ bool WindowCatalog::IsBackgroundPreloadProcess(HANDLE process) {
 }
 
 bool WindowCatalog::IsApplicationWindow(HWND window) {
-    if (IsWindowVisible(window) == FALSE || GetWindow(window, GW_OWNER) != nullptr) {
+    if (IsWindowVisible(window) == FALSE) {
         return false;
     }
 
     const LONG_PTR style = GetWindowLongPtrW(window, GWL_STYLE);
     const LONG_PTR extendedStyle = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    const bool hasAppWindow = (extendedStyle & WS_EX_APPWINDOW) != 0;
+    const bool hasOwner = GetWindow(window, GW_OWNER) != nullptr;
     if ((style & WS_CHILD) != 0 || (extendedStyle & WS_EX_TOOLWINDOW) != 0 ||
-        (extendedStyle & WS_EX_NOACTIVATE) != 0) {
+        (extendedStyle & WS_EX_NOACTIVATE) != 0 || (hasOwner && !hasAppWindow)) {
         return false;
     }
 
     DWORD cloaked = 0;
-    if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
-        cloaked != 0) {
+    const bool isCloaked =
+        SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+        cloaked != 0;
+    if (isCloaked) {
         return false;
     }
-    return !IsSmallAuxiliaryWindow(window, style, extendedStyle);
+
+    const bool isIconic = IsIconic(window) != FALSE;
+    RECT bounds{};
+    const bool hasBounds = !isIconic && GetWindowRect(window, &bounds) != FALSE;
+    const long width = hasBounds ? (bounds.right - bounds.left) : 240L;
+    const long height = hasBounds ? (bounds.bottom - bounds.top) : 180L;
+
+    bool hasZeroAlphaLayered = false;
+    if (!isIconic && (extendedStyle & WS_EX_LAYERED) != 0) {
+        BYTE alpha = 255;
+        DWORD flags = 0;
+        if (GetLayeredWindowAttributes(window, nullptr, &alpha, &flags) != FALSE &&
+            (flags & LWA_ALPHA) != 0 && alpha == 0) {
+            hasZeroAlphaLayered = true;
+        }
+    }
+
+    const window_activation_policy::WindowEligibilityInput input{
+        true,
+        false,
+        false,
+        false,
+        false,
+        hasOwner,
+        hasAppWindow,
+        isIconic,
+        (style & WS_OVERLAPPEDWINDOW) == WS_OVERLAPPEDWINDOW,
+        hasZeroAlphaLayered,
+        width,
+        height,
+    };
+    return window_activation_policy::ShouldIncludeAsApplicationWindow(input);
 }
 
 std::wstring WindowCatalog::ExecutablePath(HWND window) {

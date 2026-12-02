@@ -115,3 +115,30 @@ void StopElevatedFanPipeServer() noexcept;
 // Ask a running elevated Dock.exe --cpu-sensor pipe server to restore BIOS Auto
 // and shut down cleanly (used before in-place updates replace Dock.exe).
 bool RequestElevatedFanPipeShutdown() noexcept;
+
+// ---- Reversible Boost integration ------------------------------------------
+struct SavedFanChannelMode {
+    int index = -1;
+    fan_policy::FanControlMode mode = fan_policy::FanControlMode::Auto;
+    int targetPercent = 50;
+};
+
+struct FanBoostSavedState {
+    bool active = false;
+    std::vector<SavedFanChannelMode> channels;
+};
+
+// If Fan Control is already initialized with controllable fans, saves each
+// eligible fan's current mode and switches Auto/Quiet/default-Balanced
+// channels to Performance for thermal headroom during Boost. Channels with a
+// user-defined custom curve, Manual speed, or Performance mode are untouched.
+// Does NOT probe hardware when Fan Control is inactive.
+bool TryActivateFanBoost(FanBoostSavedState& saved) noexcept;
+
+// Restores every fan channel recorded by TryActivateFanBoost.
+void RestoreFanBoost(const FanBoostSavedState& saved) noexcept;
+
+// Sends a whitelisted Standby List purge request to the elevated
+// Dock.exe --cpu-sensor helper pipe (same-user SID DACL). Returns false
+// quickly when the elevated helper is not running.
+bool RequestElevatedStandbyListPurge() noexcept;

@@ -1822,6 +1822,10 @@ bool IsWindowProcessElevated(HWND window) noexcept {
             elevated = elevation.TokenIsElevated != 0;
         }
         CloseHandle(token);
+    } else if (GetLastError() == ERROR_ACCESS_DENIED) {
+        // Medium IL can open PROCESS_QUERY_LIMITED_INFORMATION on a High IL
+        // process, then get ERROR_ACCESS_DENIED on OpenProcessToken.
+        elevated = true;
     }
     CloseHandle(process);
     return elevated;
@@ -2382,6 +2386,7 @@ DockApp::DockApp(HINSTANCE instance)
 }
 
 DockApp::~DockApp() {
+    PerfBoost::DeactivateSession();
     ShutdownFanControl();
     ShutdownPeripheralBattery();
     ++m_pinIconGeneration;
@@ -3528,6 +3533,7 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
 
     case WM_ENDSESSION:
         if (wParam != FALSE) {
+            PerfBoost::DeactivateSession();
             ShutdownFanControl();
             ShutdownPeripheralBattery();
             FlushConfigSave();
@@ -3562,6 +3568,10 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
         // the cadence sync so Task Manager / fullscreen transitions take effect now.
         m_elevatedForegroundValid = false;
         m_fgBorderlessValid = false;
+        UpdateLastAppForegroundPid(GetForegroundWindow());
+        if (m_lastAppForegroundPid != 0 && PerfBoost::MayNeedFocusRestore(m_lastAppForegroundPid)) {
+            RestoreFocusedProcessIfThrottledAsync(m_lastAppForegroundPid);
+        }
         if (m_visibility == VisibilityState::Visible && !m_overlayHiddenForFlyout) {
             PromoteBackdropTimer();
         }
@@ -3577,6 +3587,7 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
                 StopShellFlyoutWatch();
             }
         }
+        SyncBoostDockQuiesce();
         EnsureMouseHook();
         SyncCursorWatchInterval();
         // Foreground changes (e.g. the notification panel closing) must
@@ -3972,11 +3983,32 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
     case kBoostResultMessage: {
         std::unique_ptr<BoostReply> reply(reinterpret_cast<BoostReply*>(lParam));
         if (reply != nullptr) {
+            bool activeChanged = false;
+            if (reply->session.has_value()) {
+                const bool wasActive = m_boostActive;
+                m_boostSession = std::move(*reply->session);
+                m_boostActive = m_boostSession.active;
+                activeChanged = (wasActive != m_boostActive);
+                m_lastBoostRefreshTick = GetTickCount64();
+                m_autoBoostTracker.sessionActive = m_boostActive;
+                if (!m_boostActive) {
+                    m_autoBoostTracker.NoteRestored();
+                    m_powerHoldTracker.Clear();
+                }
+                SyncBoostMaintenanceTimer();
+                SyncBoostDockQuiesce();
+                m_boostSession.dockQuiesced = m_mouseHookSuspendedForBoost || m_boostActive;
+                StartRefreshTimer();
+            }
             if (reply->report.has_value()) {
                 m_boostReport = std::move(reply->report);
                 m_boostReportTick = GetTickCount64();
             }
             ApplyBoostResult(reply->status, reply->finished);
+            if (activeChanged && IsOverflowOpen() && m_qsPage == QuickSettingsPage::Home) {
+                // Glyph disc accent fill flipped on/off: rebuild the Home plate once.
+                QueueOverflowPaint();
+            }
         }
         return 0;
     }
@@ -4092,6 +4124,7 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
             }
             // Apps can enter or leave fullscreen without a focus change.
             SyncSearchHotkeyForFullscreen();
+            SyncBoostDockQuiesce();
             // Hook reinstall + cursor-watch cadence sync. When Hidden with a healthy
             // hook the cursor timer is off (0 Hz); elevated FG / missing hook re-arms
             // 33 ms. Foreground WinEvent also posts kCursorWatchSyncMessage for lag-free
@@ -4107,7 +4140,11 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
             // Re-arm: overflow wants 1 Hz IPC; dock-face clock has no seconds.
             StartTrayTimer();
         } else if (wParam == kWeatherTimerId) {
-            m_weather.RequestRefresh();
+            if (!(m_boostActive && CurrentDetectedGamePid() != 0)) {
+                m_weather.RequestRefresh();
+            }
+        } else if (wParam == kBoostMaintenanceTimerId) {
+            TickBoostMaintenance();
         } else if (wParam == kBluetoothTimerId) {
             // Paired list is only on the Bluetooth QS page; skip CollectPaired
             // polling elsewhere. While pointer is hot, defer refresh; otherwise
@@ -4138,7 +4175,8 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
             KillTimer(window, kUpdateTimerId);
             SetTimer(window, kUpdateTimerId, kUpdateIntervalMs, nullptr);
             if (m_config.CheckForUpdates() && !m_updateInFlight.load() &&
-                !m_updateInstalling.load()) {
+                !m_updateInstalling.load() &&
+                !(m_boostActive && CurrentDetectedGamePid() != 0)) {
                 CheckForUpdatesAsync(false);
             }
         }
@@ -4153,6 +4191,7 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
     case WM_DESTROY:
         FlushConfigSave();
         KillTimer(window, kWeatherTimerId);
+        KillTimer(window, kBoostMaintenanceTimerId);
         KillTimer(window, kBluetoothTimerId);
         m_weather.Stop();
         m_badges.Stop();
@@ -4323,6 +4362,11 @@ LRESULT DockApp::HandleInputMessage(HWND window, UINT message, WPARAM wParam, LP
         // FIFO preserves ordering; the point travels in lParam because the
         // cursor may move before dispatch.
         const WPARAM branch = m_scalingDivider ? 0 : (m_draggedIcon >= 0 ? 1 : 2);
+        if (branch == 2) {
+            // Authorize foreground handoff immediately while handling the real
+            // hardware mouse-up event before deferring activation.
+            AllowSetForegroundWindow(ASFW_ANY);
+        }
         m_deferredClickPending = true;
         PostMessageW(m_window, kDeferredClickMessage, branch, MAKELPARAM(point.x, point.y));
         return 0;
@@ -5599,6 +5643,8 @@ void DockApp::EnsureDeferredBootServicesStarted() {
     if (qs_layout::ContainsModule(m_qsOrder, QsModule::Fans) && !m_config.FanSettings().empty()) {
         TriggerFanRescan();
     }
+    m_autoBoostTracker.enabled = m_config.BoostAutoGame();
+    SyncBoostMaintenanceTimer();
     RefreshBrightnessAsync();
     // Earlier versions ran Automatic on a custom "Hoverdock Automatic" plan.
     // Also clean up any rename-aside update backups and restart HoverDockCpuSensor
@@ -6572,38 +6618,390 @@ void DockApp::RefreshBrightnessAsync() {
     }).detach();
 }
 
+void DockApp::UpdateLastAppForegroundPid(HWND hwnd) noexcept {
+    if (hwnd == nullptr) {
+        return;
+    }
+    wchar_t cls[64]{};
+    int clsLen = 0;
+    const HWND appFg = ForegroundAppWindow(hwnd, cls, std::size(cls), clsLen);
+    if (appFg == nullptr) {
+        return;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(appFg, &pid);
+    if (pid != 0 && pid != GetCurrentProcessId()) {
+        m_lastAppForegroundPid = pid;
+        try {
+            const double now = QpcSeconds();
+            bool updated = false;
+            for (auto& entry : m_recentForegroundPids) {
+                if (entry.first == pid) {
+                    entry.second = now;
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated) {
+                m_recentForegroundPids.emplace_back(pid, now);
+            }
+            std::erase_if(m_recentForegroundPids, [now](const std::pair<DWORD, double>& entry) {
+                return (now - entry.second) > perf_boost_policy::kRecentForegroundWindowSeconds;
+            });
+            if (m_recentForegroundPids.size() > 16U) {
+                m_recentForegroundPids.erase(m_recentForegroundPids.begin(),
+                    m_recentForegroundPids.begin() +
+                        static_cast<std::ptrdiff_t>(m_recentForegroundPids.size() - 16U));
+            }
+        } catch (...) {
+        }
+    }
+}
+
+std::vector<DWORD> DockApp::RecentForegroundPidsSnapshot() const {
+    const double now = QpcSeconds();
+    std::vector<DWORD> pids;
+    pids.reserve(m_recentForegroundPids.size());
+    for (const auto& [pid, seenAt] : m_recentForegroundPids) {
+        if ((now - seenAt) <= perf_boost_policy::kRecentForegroundWindowSeconds) {
+            pids.push_back(pid);
+        }
+    }
+    return pids;
+}
+
+DWORD DockApp::CurrentDetectedGamePid(
+    active_dock_policy::ForegroundWindowSnapshot* snapshotOut,
+    bool* fullscreenOut) const noexcept {
+    active_dock_policy::ForegroundWindowSnapshot snapshot{};
+    const bool fullscreen = IsForegroundAppFullscreen(nullptr, &snapshot);
+    if (snapshotOut != nullptr) {
+        *snapshotOut = snapshot;
+    }
+    if (fullscreenOut != nullptr) {
+        *fullscreenOut = fullscreen;
+    }
+    if (!fullscreen) {
+        return 0;
+    }
+    wchar_t cls[64]{};
+    int clsLen = 0;
+    const HWND appFg = ForegroundAppWindow(GetForegroundWindow(), cls, std::size(cls), clsLen);
+    if (appFg == nullptr) {
+        return 0;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(appFg, &pid);
+    return pid == GetCurrentProcessId() ? 0 : pid;
+}
+
+void DockApp::SyncBoostMaintenanceTimer() noexcept {
+    if (m_window == nullptr) {
+        return;
+    }
+    constexpr UINT kBoostMaintenanceIntervalMs = 2000;
+    if (m_boostActive || m_config.BoostAutoGame()) {
+        SetTimer(m_window, kBoostMaintenanceTimerId, kBoostMaintenanceIntervalMs, nullptr);
+    } else {
+        KillTimer(m_window, kBoostMaintenanceTimerId);
+    }
+}
+
+void DockApp::SyncBoostDockQuiesce(
+    const active_dock_policy::ForegroundWindowSnapshot* preCaptured,
+    bool preCapturedFullscreen) noexcept {
+    active_dock_policy::ForegroundWindowSnapshot localSnapshot{};
+    bool fullscreenGame = false;
+    bool cursorClipped = false;
+    if (m_boostActive) {
+        if (preCaptured != nullptr) {
+            fullscreenGame = preCapturedFullscreen;
+            cursorClipped = preCaptured->cursorClippedToWindow;
+        } else {
+            fullscreenGame = IsForegroundAppFullscreen(nullptr, &localSnapshot);
+            cursorClipped = localSnapshot.cursorClippedToWindow;
+        }
+    }
+    const bool shouldSuspendHook = perf_boost_policy::ShouldSuspendMouseHookForBoost(
+        m_boostActive, fullscreenGame, cursorClipped,
+        m_visibility != VisibilityState::Hidden, IsOverflowOpen(), IsSearchOpen());
+    if (shouldSuspendHook && !m_mouseHookSuspendedForBoost) {
+        m_mouseHookSuspendedForBoost = true;
+        if (m_mouseHook != nullptr) {
+            UnhookWindowsHookEx(m_mouseHook);
+            m_mouseHook = nullptr;
+        }
+        SyncCursorWatchInterval();
+        Log(L"Boost: suspended WH_MOUSE_LL during fullscreen cursor-clipped game.");
+    } else if (!shouldSuspendHook && m_mouseHookSuspendedForBoost) {
+        m_mouseHookSuspendedForBoost = false;
+        EnsureMouseHook();
+        SyncCursorWatchInterval();
+        Log(L"Boost: restored WH_MOUSE_LL.");
+    }
+    m_boostSession.dockQuiesced = m_mouseHookSuspendedForBoost || m_boostActive;
+}
+
+void DockApp::TickBoostMaintenance() {
+    if (wake_policy::ShouldSuspendBackgroundWork(m_sessionLocked, m_displayOff)) {
+        return;
+    }
+    // Share one IsForegroundAppFullscreen IPC snapshot across Auto-Boost,
+    // PowerHoldTracker, and SyncBoostDockQuiesce (cuts 2x IPC -> 1x).
+    active_dock_policy::ForegroundWindowSnapshot fgSnap{};
+    bool fullscreen = false;
+    const DWORD gamePid = CurrentDetectedGamePid(&fgSnap, &fullscreen);
+    const bool gameActive = (gamePid != 0);
+    const double nowSec = QpcSeconds();
+
+    m_autoBoostTracker.enabled = m_config.BoostAutoGame();
+    const auto decision = m_autoBoostTracker.Update(gameActive, nowSec);
+    if (decision == perf_boost_policy::AutoBoostDecision::Activate && !m_boostActive) {
+        ActivatePerformanceBoost(true);
+        return;
+    }
+    if (decision == perf_boost_policy::AutoBoostDecision::Deactivate && m_boostActive) {
+        DeactivatePerformanceBoost();
+        return;
+    }
+
+    if (!m_boostActive) {
+        return;
+    }
+    SyncBoostDockQuiesce(&fgSnap, fullscreen);
+
+    // Auto-revert temporary Power Plan & Fan boost when a game ends (5 s) or
+    // when a manual desktop pre-launch hold expires (3 min) — never stuck on.
+    if ((m_boostSession.powerPlanBoosted || m_boostSession.fansBoosted) &&
+        m_powerHoldTracker.Update(gameActive, nowSec)) {
+        RevertBoostPowerAndFansAsync();
+        return;
+    }
+
+    // Periodically refresh the active session every ~10 s so newly launched
+    // games get boosted and any app the user switched back to is un-throttled.
+    constexpr ULONGLONG kBoostRefreshIntervalMs = 10000ULL;
+    const ULONGLONG nowTick = GetTickCount64();
+    if (!m_boostSessionInFlight.load() &&
+        (nowTick - m_lastBoostRefreshTick) >= kBoostRefreshIntervalMs) {
+        RefreshPerformanceBoostAsync();
+    }
+}
+
+void DockApp::TriggerBoostNow() {
+    if (m_boostSessionInFlight.load()) {
+        return;
+    }
+    const bool gameActive = (CurrentDetectedGamePid() != 0);
+    m_autoBoostTracker.NoteManualBoost(gameActive);
+    ActivatePerformanceBoost(false);
+}
+
+void DockApp::ActivatePerformanceBoost(bool autoActivated) {
+    if (m_boostSessionInFlight.exchange(true)) {
+        return;
+    }
+    UpdateLastAppForegroundPid(GetForegroundWindow());
+    BoostSessionOptions options{};
+    options.protectedForegroundPid = m_lastAppForegroundPid;
+    options.detectedGamePid = CurrentDetectedGamePid();
+    options.recentForegroundPids = RecentForegroundPidsSnapshot();
+    options.boostPowerPlan = m_config.BoostPowerPlan();
+    options.boostFans = m_config.BoostLinkFans() &&
+        qs_layout::ContainsModule(m_qsOrder, QsModule::Fans);
+    options.autoActivated = autoActivated;
+
+    if (options.boostPowerPlan || options.boostFans) {
+        m_powerHoldTracker.Start(QpcSeconds(), options.detectedGamePid != 0);
+    }
+
+    m_boostStatus = L"Boosting...";
+    RepaintBoostStatus();
+
+    const HWND replyWindow = m_window;
+    std::thread([this, options, replyWindow]() {
+        BoostSessionSnapshot snap{};
+        std::wstring status = L"Unavailable";
+        try {
+            snap = PerfBoost::ActivateSession(options);
+            status = perf_boost_policy::FormatTileStatus(
+                snap.active, false, false, snap.gameBoosted,
+                snap.throttledCount, snap.reclaimedBytes);
+            Log(L"Boost applied: " + std::to_wstring(snap.throttledCount) +
+                L" isolated, " + std::to_wstring(snap.shieldedCount) +
+                L" shielded, power=" + snap.activePowerLabel +
+                L", fans=" + (snap.fansBoosted ? L"Perf" : L"kept") +
+                L", reclaimed=" + PerfBoost::FormatMegabytes(snap.reclaimedBytes));
+        } catch (...) {
+            snap.active = false;
+            status = L"Unavailable";
+        }
+        auto* reply = new BoostReply{std::move(status), true, std::move(snap), std::nullopt};
+        if (replyWindow == nullptr ||
+            PostMessageW(replyWindow, kBoostResultMessage, 0,
+                reinterpret_cast<LPARAM>(reply)) == FALSE) {
+            delete reply;
+            m_boostSessionInFlight.store(false);
+        }
+    }).detach();
+}
+
+void DockApp::DeactivatePerformanceBoost() {
+    if (m_boostSessionInFlight.exchange(true)) {
+        return;
+    }
+    m_powerHoldTracker.Clear();
+    m_boostStatus = L"Restoring...";
+    RepaintBoostStatus();
+
+    const HWND replyWindow = m_window;
+    std::thread([this, replyWindow]() {
+        PerfBoost::DeactivateSession();
+        Log(L"Boost restored: priorities, EcoQoS, power plan, and fans back to normal.");
+        BoostSessionSnapshot emptySnap{};
+        emptySnap.active = false;
+        auto* reply = new BoostReply{L"Tap to boost", true, std::move(emptySnap), std::nullopt};
+        if (replyWindow == nullptr ||
+            PostMessageW(replyWindow, kBoostResultMessage, 0,
+                reinterpret_cast<LPARAM>(reply)) == FALSE) {
+            delete reply;
+            m_boostSessionInFlight.store(false);
+        }
+    }).detach();
+}
+
+void DockApp::RevertBoostPowerAndFansAsync() {
+    if (m_boostSessionInFlight.exchange(true)) {
+        return;
+    }
+    const HWND replyWindow = m_window;
+    std::thread([this, replyWindow]() {
+        BoostSessionSnapshot snap{};
+        std::wstring status = L"Tap to boost";
+        try {
+            snap = PerfBoost::RevertPowerAndFans();
+            status = perf_boost_policy::FormatTileStatus(
+                snap.active, false, false, snap.gameBoosted,
+                snap.throttledCount, snap.reclaimedBytes);
+            Log(L"Boost auto-reverted temporary power plan and fans.");
+        } catch (...) {
+            snap = PerfBoost::CurrentSessionSnapshot();
+        }
+        auto* reply = new BoostReply{std::move(status), true, std::move(snap), std::nullopt};
+        if (replyWindow == nullptr ||
+            PostMessageW(replyWindow, kBoostResultMessage, 0,
+                reinterpret_cast<LPARAM>(reply)) == FALSE) {
+            delete reply;
+            m_boostSessionInFlight.store(false);
+        }
+    }).detach();
+}
+
+void DockApp::RestoreFocusedProcessIfThrottledAsync(DWORD pid) {
+    if (pid == 0 || !PerfBoost::MayNeedFocusRestore(pid)) {
+        return;
+    }
+    const HWND replyWindow = m_window;
+    std::thread([pid, replyWindow]() {
+        try {
+            BoostSessionSnapshot snap{};
+            if (!PerfBoost::RestoreProcessAndTree(pid, snap)) {
+                return;
+            }
+            std::wstring status = perf_boost_policy::FormatTileStatus(
+                snap.active, false, false, snap.gameBoosted,
+                snap.throttledCount, snap.reclaimedBytes);
+            auto* reply = new BoostReply{std::move(status), false, std::move(snap), std::nullopt};
+            if (replyWindow == nullptr ||
+                PostMessageW(replyWindow, kBoostResultMessage, 0,
+                    reinterpret_cast<LPARAM>(reply)) == FALSE) {
+                delete reply;
+            }
+        } catch (...) {
+        }
+    }).detach();
+}
+
+void DockApp::RefreshPerformanceBoostAsync() {
+    if (!m_boostActive || m_boostSessionInFlight.exchange(true)) {
+        return;
+    }
+    BoostSessionOptions options{};
+    options.protectedForegroundPid = m_lastAppForegroundPid;
+    options.detectedGamePid = CurrentDetectedGamePid();
+    options.recentForegroundPids = RecentForegroundPidsSnapshot();
+    options.boostPowerPlan = m_config.BoostPowerPlan();
+    options.boostFans = m_config.BoostLinkFans() &&
+        qs_layout::ContainsModule(m_qsOrder, QsModule::Fans);
+    options.autoActivated = m_boostSession.autoActivated;
+
+    const HWND replyWindow = m_window;
+    std::thread([this, options, replyWindow]() {
+        BoostSessionSnapshot snap{};
+        std::wstring status;
+        try {
+            snap = PerfBoost::RefreshSession(options);
+            status = perf_boost_policy::FormatTileStatus(
+                snap.active, false, false, snap.gameBoosted,
+                snap.throttledCount, snap.reclaimedBytes);
+        } catch (...) {
+            snap = PerfBoost::CurrentSessionSnapshot();
+        }
+        auto* reply = new BoostReply{std::move(status), true, std::move(snap), std::nullopt};
+        if (replyWindow == nullptr ||
+            PostMessageW(replyWindow, kBoostResultMessage, 0,
+                reinterpret_cast<LPARAM>(reply)) == FALSE) {
+            delete reply;
+            m_boostSessionInFlight.store(false);
+        }
+    }).detach();
+}
+
 void DockApp::RunPerformanceBoost() {
-    // Confidence-gated, high-stakes action: Jev supplies safe/idle
-    // probabilities, but code owns the thresholds, the denylist, and every
-    // close. Noul values near 0.5 (uncertain) never act.
+    // Explicit, active-app-safe "Close Idle Apps" cleanup (decoupled from
+    // reversible Boost Mode and never permanently edits Windows Startup).
     constexpr double kBoostSafeClose = 0.85;
     constexpr double kBoostIdleClose = 0.60;
     constexpr size_t kBoostMaxCloses = 20;
-    constexpr size_t kHeuristicMaxCloses = 10;
-    constexpr uint64_t kHeuristicMinAgeSeconds = 30;
 
     if (m_boostInFlight.exchange(true)) {
         return;
     }
-    m_boostStatus = L"Profiling...";
-    // Status-only on Home: live overlay, never a full PaintOverflowPopup on click.
-    RepaintBoostStatus();
+    UpdateLastAppForegroundPid(GetForegroundWindow());
+    const DWORD protectedFgPid = m_lastAppForegroundPid;
+    const DWORD detectedGamePid = CurrentDetectedGamePid();
+    const bool keepBoostActiveTile = m_boostActive;
+    const BoostSessionSnapshot activeSnapCopy = m_boostSession;
+
+    if (!keepBoostActiveTile) {
+        m_boostStatus = L"Scanning...";
+        RepaintBoostStatus();
+    } else if (IsOverflowOpen() && m_qsPage == QuickSettingsPage::Boost) {
+        QueueOverflowPaint();
+    }
 
     const std::wstring apiKey = m_config.TypeSafeApiKey();
     const HWND replyWindow = m_window;
-    std::thread([this, apiKey, replyWindow]() {
+    std::thread([this, apiKey, replyWindow, protectedFgPid, detectedGamePid,
+                    keepBoostActiveTile, activeSnapCopy]() {
         auto completed = std::make_shared<std::atomic<bool>>(false);
-        // Worker-only until the finished reply copies it to the UI thread.
         auto report = std::make_shared<BoostRunReport>();
-        report->method = apiKey.empty() ? L"Safe heuristic" : L"TypeSafe AI";
+        report->method = apiKey.empty() ? L"Safe local shield" : L"TypeSafe AI";
         const auto started = std::chrono::steady_clock::now();
-        auto postStatus = [this, replyWindow, completed, report, started](std::wstring status, bool finished) {
+        auto postStatus = [this, replyWindow, completed, report, started, keepBoostActiveTile,
+                              activeSnapCopy](std::wstring status, bool finished) {
             if (finished) {
                 completed->store(true);
             }
-            auto* reply = new BoostReply{std::move(status), finished};
+            std::wstring tileStatus = status;
+            if (keepBoostActiveTile && finished) {
+                tileStatus = perf_boost_policy::FormatTileStatus(
+                    activeSnapCopy.active, false, false, activeSnapCopy.gameBoosted,
+                    activeSnapCopy.throttledCount, activeSnapCopy.reclaimedBytes);
+            }
+            auto* reply = new BoostReply{std::move(tileStatus), finished, std::nullopt, std::nullopt};
             if (finished) {
-                report->outcome = reply->status;
+                report->outcome = std::move(status);
                 report->durationMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - started).count());
                 reply->report = *report;
@@ -6612,13 +7010,11 @@ void DockApp::RunPerformanceBoost() {
                 PostMessageW(replyWindow, kBoostResultMessage, 0,
                     reinterpret_cast<LPARAM>(reply)) == FALSE) {
                 delete reply;
-                // PostMessage failed: ApplyBoostResult will never clear the latch.
                 if (finished) {
                     m_boostInFlight.store(false);
                 }
             }
         };
-        // If the worker returns/throws without a finished postStatus, recover UI.
         struct EnsureBoostFinished {
             std::function<void(std::wstring, bool)> post;
             std::shared_ptr<std::atomic<bool>> completed;
@@ -6657,139 +7053,28 @@ void DockApp::RunPerformanceBoost() {
             return state->second;
         };
 
-        const auto selectHeuristic = [](const std::vector<BoostProcess>& candidates) {
-            std::vector<BoostProcess> selected;
-            for (const BoostProcess& candidate : candidates) {
-                if (selected.size() >= kHeuristicMaxCloses) {
-                    break;
-                }
-                // Graceful WM_CLOSE only, so only windowed, settled apps.
-                if (candidate.hasWindow && candidate.ageSeconds >= kHeuristicMinAgeSeconds) {
-                    selected.push_back(candidate);
-                }
-            }
-            return selected;
-        };
-
-        // Profiling (enumeration + CPU sample) runs here, off the UI thread.
-        // Guarded: an uncaught throw in a detached thread terminates the dock.
         try {
-            // Startup apps: enumerate → Jev classifies safe/nonessential to
-            // disable → code applies StartupApproved + ends processes.
-            // Without an API key, a soft chat/browser/game-launcher name
-            // heuristic runs (not a personal allow/deny list).
-            postStatus(L"Startup apps...", false);
-            BoostStartupResult startup{};
-            const std::vector<BoostStartupEntry> startupCandidates =
-                PerfBoost::EnumerateStartupCandidates();
-            report->startupChecked = startupCandidates.size();
-            if (!startupCandidates.empty()) {
-                std::vector<BoostStartupEntry> startupSelected;
-                if (apiKey.empty()) {
-                    startupSelected = PerfBoost::SelectStartupHeuristic(startupCandidates);
-                    Log(L"Boost startup heuristic: " +
-                        std::to_wstring(startupSelected.size()) + L" of " +
-                        std::to_wstring(startupCandidates.size()) + L" candidates.");
-                } else {
-                    std::vector<BoostCandidate> startupInputs;
-                    startupInputs.reserve(startupCandidates.size());
-                    for (size_t index = 0; index < startupCandidates.size(); ++index) {
-                        const BoostStartupEntry& entry = startupCandidates[index];
-                        BoostCandidate input;
-                        input.id = "s" + std::to_string(index);
-                        input.name = entry.valueName;
-                        input.exePath = entry.exePath.empty() ? entry.exeName : entry.exePath;
-                        input.hasWindow = entry.hasWindow;
-                        input.memoryMb =
-                            static_cast<double>(entry.memoryBytes) / 1048576.0;
-                        input.cpuPercent = entry.cpuPercent;
-                        input.ageSeconds = entry.hasRunningProcess && entry.ageSeconds == 0
-                            ? 1ULL
-                            : entry.ageSeconds;
-                        startupInputs.push_back(std::move(input));
-                    }
-                    // Hard budget so a hung/slow api.typesafe.ai cannot leave
-                    // the UI on "Startup apps..." forever (WinHTTP alone is not
-                    // enough when the server keeps the socket alive).
-                    const BoostResult startupJudged = waitForJudgment(
-                        std::chrono::seconds(12), [&]() {
-                            return TypeSafeClient::ClassifyForStartupBoost(
-                                apiKey, startupInputs);
-                        });
-                    if (!startupJudged.ok) {
-                        Log(L"Boost startup judgment failed: " + startupJudged.error);
-                        report->method = L"Safe heuristic";
-                        report->note = L"TypeSafe was unavailable, so the safe heuristic chose instead.";
-                        startupSelected = PerfBoost::SelectStartupHeuristic(startupCandidates);
-                    } else {
-                        for (const BoostJudgment& judgment : startupJudged.items) {
-                            if (judgment.safe >= kBoostSafeClose &&
-                                judgment.idle >= kBoostIdleClose) {
-                                try {
-                                    const size_t index =
-                                        static_cast<size_t>(std::stoul(judgment.id.substr(1)));
-                                    if (index < startupCandidates.size()) {
-                                        startupSelected.push_back(startupCandidates[index]);
-                                    }
-                                } catch (...) {
-                                    continue;
-                                }
-                            }
-                        }
-                        Log(L"Boost startup judgments: " +
-                            std::to_wstring(startupJudged.items.size()) + L" judged, " +
-                            std::to_wstring(startupSelected.size()) + L" selected.");
-                    }
-                }
-                if (!startupSelected.empty()) {
-                    startup = PerfBoost::DisableStartupTargets(startupSelected);
-                    Log(L"Boost startup: disabled " + std::to_wstring(startup.disabled) +
-                        L", ended " + std::to_wstring(startup.ended) + L", freed " +
-                        PerfBoost::FormatMegabytes(startup.freedBytes));
-                    report->startupDisabled = startup.disabledNames;
-                    for (const BoostReportItem& item : startup.endedItems) {
-                        MergeBoostReportItem(report->closed, item.name, item.bytes, item.count);
-                    }
-                    report->freedBytes += startup.freedBytes;
-                }
-            }
-
-            // Leave "Startup apps..." as soon as startup work finishes so a
-            // slow process snapshot cannot look like a startup hang.
-            postStatus(L"Profiling...", false);
-            const std::vector<BoostProcess> candidates = PerfBoost::EnumerateClosableCandidates();
+            const std::vector<BoostProcess> candidates =
+                PerfBoost::EnumerateClosableCandidates(protectedFgPid, detectedGamePid);
             report->processesChecked = candidates.size();
             if (candidates.empty()) {
-                if (startup.ended > 0) {
-                    postStatus(L"Freed " + PerfBoost::FormatMegabytes(startup.freedBytes), true);
-                } else if (startup.disabled > 0) {
-                    postStatus(L"Startup cleared", true);
-                } else {
-                    postStatus(L"All clear", true);
-                }
+                postStatus(L"All clear", true);
                 return;
             }
 
             std::vector<BoostProcess> selected;
             bool allowTerminate = false;
             if (apiKey.empty()) {
-                selected = selectHeuristic(candidates);
-                if (selected.empty() && startup.disabled <= 0 && startup.ended <= 0) {
-                    report->note = L"Without a TypeSafe API key, only idle apps with a window can be closed.";
-                    postStatus(L"Need API key", true);
-                    return;
-                }
+                selected = PerfBoost::SelectSafeCleanupTargets(candidates);
                 if (selected.empty()) {
-                    if (startup.ended > 0) {
-                        postStatus(L"Freed " + PerfBoost::FormatMegabytes(startup.freedBytes),
-                            true);
-                    } else {
-                        postStatus(L"Startup cleared", true);
-                    }
+                    report->note = L"Active, visible, audio, and gaming apps were kept untouched.";
+                    postStatus(L"All clear", true);
                     return;
                 }
             } else {
-                postStatus(std::to_wstring(candidates.size()) + L" apps...", false);
+                if (!keepBoostActiveTile) {
+                    postStatus(std::to_wstring(candidates.size()) + L" apps...", false);
+                }
                 std::vector<BoostCandidate> inputs;
                 inputs.reserve(candidates.size());
                 for (size_t index = 0; index < candidates.size(); ++index) {
@@ -6800,6 +7085,9 @@ void DockApp::RunPerformanceBoost() {
                     input.exePath = candidate.exePath;
                     input.windowTitle = candidate.windowTitle;
                     input.hasWindow = candidate.hasWindow;
+                    input.isMinimized = candidate.isMinimized;
+                    input.isOccluded = candidate.isOccluded;
+                    input.hasActiveAudio = candidate.hasActiveAudio;
                     input.memoryMb = static_cast<double>(candidate.memoryBytes) / 1048576.0;
                     input.cpuPercent = candidate.cpuPercent;
                     input.ageSeconds = candidate.ageSeconds;
@@ -6809,23 +7097,14 @@ void DockApp::RunPerformanceBoost() {
                     return TypeSafeClient::ClassifyForBoost(apiKey, inputs);
                 });
                 if (!judged.ok) {
-                    Log(L"Boost judgment failed: " + judged.error);
-                    report->method = L"Safe heuristic";
+                    Log(L"Boost cleanup judgment failed: " + judged.error);
+                    report->method = L"Safe local shield";
                     report->note = judged.error.empty()
-                        ? L"TypeSafe was unavailable, so the safe heuristic chose instead."
-                        : judged.error + L" The safe heuristic chose instead.";
-                    selected = selectHeuristic(candidates);
-                    if (selected.empty() && startup.disabled <= 0 && startup.ended <= 0) {
-                        postStatus(L"Unavailable", true);
-                        return;
-                    }
+                        ? L"TypeSafe was unavailable, so the safe local shield chose instead."
+                        : judged.error + L" The safe local shield chose instead.";
+                    selected = PerfBoost::SelectSafeCleanupTargets(candidates);
                     if (selected.empty()) {
-                        if (startup.ended > 0) {
-                            postStatus(
-                                L"Freed " + PerfBoost::FormatMegabytes(startup.freedBytes), true);
-                        } else {
-                            postStatus(L"Startup cleared", true);
-                        }
+                        postStatus(L"All clear", true);
                         return;
                     }
                 } else {
@@ -6843,52 +7122,41 @@ void DockApp::RunPerformanceBoost() {
                             }
                         }
                     }
-                    Log(L"Boost judgments: " + std::to_wstring(judged.items.size()) +
+                    Log(L"Boost cleanup judgments: " + std::to_wstring(judged.items.size()) +
                         L" judged, " + std::to_wstring(selected.size()) + L" selected.");
                     allowTerminate = true;
                     if (selected.empty()) {
-                        if (startup.ended > 0) {
-                            postStatus(
-                                L"Freed " + PerfBoost::FormatMegabytes(startup.freedBytes), true);
-                        } else if (startup.disabled > 0) {
-                            postStatus(L"Startup cleared", true);
-                        } else {
-                            postStatus(L"All clear", true);
-                        }
+                        postStatus(L"All clear", true);
                         return;
                     }
                 }
             }
 
-            postStatus(L"Closing...", false);
-            const BoostCloseResult closed =
-                PerfBoost::CloseTargets(selected, allowTerminate);
-            const uint64_t freedTotal = closed.freedBytes + startup.freedBytes;
+            if (!keepBoostActiveTile) {
+                postStatus(L"Closing...", false);
+            }
+            const BoostCloseResult closed = PerfBoost::CloseTargets(
+                selected, allowTerminate, protectedFgPid, detectedGamePid);
             for (const BoostReportItem& item : closed.items) {
                 MergeBoostReportItem(report->closed, item.name, item.bytes, item.count);
             }
-            report->freedBytes = freedTotal;
+            report->freedBytes = closed.freedBytes;
             const size_t stayedOpen = selected.size() - std::min(selected.size(),
                 static_cast<size_t>(std::max(0, closed.closed)));
             if (stayedOpen > 0) {
                 std::wstring stayed = std::to_wstring(stayedOpen) +
-                    (stayedOpen == 1 ? L" selected app stayed open." : L" selected apps stayed open.");
+                    (stayedOpen == 1 ? L" app stayed open." : L" apps stayed open.");
                 report->note = report->note.empty() ? std::move(stayed) : report->note + L" " + stayed;
             }
-            if (closed.closed <= 0 && startup.ended <= 0) {
-                if (startup.disabled > 0) {
-                    postStatus(L"Startup cleared", true);
-                } else {
-                    postStatus(L"All clear", true);
-                }
+            if (closed.closed <= 0) {
+                postStatus(L"All clear", true);
                 return;
             }
-            Log(L"Boost closed " + std::to_wstring(closed.closed) + L", ended startup " +
-                std::to_wstring(startup.ended) + L", freed " +
-                PerfBoost::FormatMegabytes(freedTotal));
-            postStatus(L"Freed " + PerfBoost::FormatMegabytes(freedTotal), true);
+            Log(L"Boost cleanup closed " + std::to_wstring(closed.closed) + L", freed " +
+                PerfBoost::FormatMegabytes(closed.freedBytes));
+            postStatus(L"Freed " + PerfBoost::FormatMegabytes(closed.freedBytes), true);
         } catch (...) {
-            report->note = L"Boost stopped after an unexpected error.";
+            report->note = L"Cleanup stopped after an unexpected error.";
             postStatus(L"Unavailable", true);
         }
     }).detach();
@@ -6897,6 +7165,7 @@ void DockApp::RunPerformanceBoost() {
 void DockApp::ApplyBoostResult(const std::wstring& status, bool finished) {
     if (finished) {
         m_boostInFlight.store(false);
+        m_boostSessionInFlight.store(false);
     }
     if (!status.empty()) {
         m_boostStatus = status;
@@ -9880,9 +10149,30 @@ void DockApp::HandleOverflowClick(const TrayFlyoutHit& hit, UINT message) {
         break;
     }
     case TrayFlyoutHitKind::Boost:
-        // Home glyph disc or the Boost page action. Stays open: progress shows
-        // in the tile status and the report on the Boost page.
+        // One-tap Boost anytime: works on desktop or in games, auto-restores
+        // any app on focus and auto-reverts temporary power/fan boost when idle.
+        TriggerBoostNow();
+        break;
+    case TrayFlyoutHitKind::BoostRestore:
+        // Optional "Restore All" on the Boost page (never required).
+        DeactivatePerformanceBoost();
+        break;
+    case TrayFlyoutHitKind::BoostCleanup:
+        // Boost page explicit "Close Idle Apps" action (active-app shielded).
         RunPerformanceBoost();
+        break;
+    case TrayFlyoutHitKind::BoostOption:
+        if (hit.index == 0) {
+            m_config.SetBoostAutoGame(!m_config.BoostAutoGame());
+            m_autoBoostTracker.enabled = m_config.BoostAutoGame();
+            SyncBoostMaintenanceTimer();
+        } else if (hit.index == 1) {
+            m_config.SetBoostPowerPlan(!m_config.BoostPowerPlan());
+        } else if (hit.index == 2) {
+            m_config.SetBoostLinkFans(!m_config.BoostLinkFans());
+        }
+        ScheduleConfigSave();
+        QueueOverflowPaint();
         break;
     case TrayFlyoutHitKind::BluetoothRadio:
         // Home tile glyph disc or drill-in header switch. Optimistic flip, then the
@@ -10179,6 +10469,9 @@ void DockApp::ApplyOverflowHoverHighlight(uint8_t* pixels, int width, int height
             break;
         }
         [[fallthrough]];
+    case TrayFlyoutHitKind::BoostRestore:
+    case TrayFlyoutHitKind::BoostCleanup:
+    case TrayFlyoutHitKind::BoostOption:
     case TrayFlyoutHitKind::PowerMode:
     case TrayFlyoutHitKind::SpeedTest:
     case TrayFlyoutHitKind::WifiNetwork:
@@ -13025,8 +13318,9 @@ void DockApp::ActivatePressedApp() {
 
     // Activate on the UI thread; ShellExecuteEx launches go to a worker so WH_MOUSE_LL stays responsive.
     // No preferred window: macOS-style activation brings every window forward
-    // with the frontmost focused. (Voice launch passes its specific window.)
-    if (m_windows.TryActivate(app.app)) {
+    // with the frontmost focused. Pass app.runningWindow only as fallback when
+    // FindWindowsFor returns empty (e.g. freshly pinned app before profile sync).
+    if (m_windows.TryActivate(app.app, nullptr, app.runningWindow)) {
         m_lastWindowRefresh = 0.0;
         ScheduleDeferredRefresh();
         return;
@@ -13731,7 +14025,7 @@ void DockApp::StartRefreshTimer() noexcept {
         return;
     }
     const UINT interval = m_visibility == VisibilityState::Hidden
-        ? kHiddenRefreshIntervalMs
+        ? perf_boost_policy::DesiredHiddenRefreshMs(m_boostActive, kHiddenRefreshIntervalMs)
         : kRefreshIntervalMs;
     SetTimer(m_window, kRefreshTimerId, interval, nullptr);
 }
@@ -13854,10 +14148,10 @@ void DockApp::RemapInteractionAfterLayoutChange(const std::wstring& pressedTarge
 
     if (!pressedTarget.empty() || m_pressedIcon >= 0) {
         const int remapped = indexOfTarget(pressedTarget);
-        const bool keepSpecial = remapped >= 0 &&
+        const bool keepTarget = remapped >= 0 &&
             static_cast<size_t>(remapped) < m_displayApps.size() &&
-            IsSpecialDockTarget(m_displayApps[static_cast<size_t>(remapped)].app.target);
-        if (remapped < 0 || (!IsPersistentDisplayIcon(remapped) && !keepSpecial)) {
+            !IsLayoutOnlyTarget(m_displayApps[static_cast<size_t>(remapped)].app.target);
+        if (!keepTarget) {
             if (GetCapture() == m_inputWindow) {
                 ReleaseCapture();
             }
@@ -14145,8 +14439,8 @@ void DockApp::BeginBackgroundRefresh(bool force) {
         // Persistent worker catalog: RebuildPinProfiles only re-reads COM
         // shortcuts when pins or .lnk/Squirrel mtimes changed, and Refresh
         // compares against the previous window snapshot before enriching.
-        m_workerWindows.RebuildPinProfiles(pins);
-        if (!m_workerWindows.Refresh() && !force && !retryIcons) {
+        const bool profilesChanged = m_workerWindows.RebuildPinProfiles(pins);
+        if (!m_workerWindows.Refresh() && !profilesChanged && !force && !retryIcons) {
             return;
         }
 
@@ -14154,7 +14448,7 @@ void DockApp::BeginBackgroundRefresh(bool force) {
         RefreshSnapshot snapshot = DockApp::BuildDisplayAppsSnapshot(m_workerWindows, pins, currentApps);
         snapshot.catalogEpoch = catalogEpoch;
         snapshot.refreshGeneration = generation;
-        if (!snapshot.layoutChanged && !snapshot.runningChanged && !retryIcons) {
+        if (!snapshot.layoutChanged && !snapshot.runningChanged && !profilesChanged && !retryIcons) {
             if (m_hiddenCatalogEpoch.load(std::memory_order_relaxed) == catalogEpoch) {
                 m_hiddenCatalogDirty.store(false, std::memory_order_relaxed);
             }
@@ -15009,7 +15303,8 @@ void DockApp::StopCursorWatch() noexcept {
 }
 
 void DockApp::EnsureMouseHook() noexcept {
-    if (m_mouseHook != nullptr || m_instance == nullptr || m_sessionLocked) {
+    if (m_mouseHook != nullptr || m_instance == nullptr || m_sessionLocked ||
+        m_mouseHookSuspendedForBoost) {
         return;
     }
     m_mouseHookEpoch.fetch_add(1, std::memory_order_relaxed);
@@ -15038,6 +15333,9 @@ UINT DockApp::DesiredCursorWatchIntervalMs() const noexcept {
     // return 0: no timer — hot-zone entry arrives via the hook; FG changes
     // arrive via WinEvent.
     if (m_visibility == VisibilityState::Hidden) {
+        if (m_mouseHookSuspendedForBoost) {
+            return kCursorWatchHiddenIntervalMs;
+        }
         if (m_mouseHook == nullptr || IsElevatedForeground() ||
             wake_policy::ShouldUsePostWakeCursorWatch(
                 true, m_sessionLocked, QpcSeconds(), m_postWakeUntil)) {
@@ -15112,6 +15410,7 @@ void CALLBACK DockApp::ForegroundWinEventProc(HWINEVENTHOOK, DWORD, HWND hwnd, L
         return;
     }
     if (hwnd != nullptr) {
+        s_instance->UpdateLastAppForegroundPid(hwnd);
         PostMessageW(s_instance->m_window, kBadgeSeenMessage, reinterpret_cast<WPARAM>(hwnd), 0);
     }
     s_instance->m_renderer.RequestBackdropRefresh();

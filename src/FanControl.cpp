@@ -2386,6 +2386,7 @@ enum class FanPipeCmd : uint32_t {
     SetAuto = 4,
     RestoreAll = 5,
     Shutdown = 6,
+    PurgeStandbyList = 7,
 };
 
 #pragma pack(push, 1)
@@ -2562,6 +2563,40 @@ void PipeServerLoop() {
                     st.stop.store(true, std::memory_order_release);
                     resp.status = 0;
                     break;
+                case FanPipeCmd::PurgeStandbyList: {
+                    bool purged = false;
+                    HANDLE token = nullptr;
+                    if (OpenProcessToken(GetCurrentProcess(),
+                            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token) != FALSE) {
+                        LUID luid{};
+                        if (LookupPrivilegeValueW(nullptr, SE_PROF_SINGLE_PROCESS_NAME,
+                                &luid) != FALSE) {
+                            TOKEN_PRIVILEGES tp{};
+                            tp.PrivilegeCount = 1;
+                            tp.Privileges[0].Luid = luid;
+                            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+                            AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+                            if (GetLastError() == ERROR_SUCCESS) {
+                                using NtSetSystemInfoFn = LONG(NTAPI*)(ULONG, PVOID, ULONG);
+                                const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+                                auto* fn = ntdll != nullptr
+                                    ? reinterpret_cast<NtSetSystemInfoFn>(
+                                          GetProcAddress(ntdll, "NtSetSystemInformation"))
+                                    : nullptr;
+                                if (fn != nullptr) {
+                                    // SystemMemoryListInformation (80), MemoryPurgeStandbyList (4).
+                                    constexpr ULONG kSystemMemoryListInformation = 80;
+                                    int command = 4;
+                                    purged = fn(kSystemMemoryListInformation, &command,
+                                                 sizeof(command)) == 0;
+                                }
+                            }
+                        }
+                        CloseHandle(token);
+                    }
+                    resp.status = purged ? 0 : 3;
+                    break;
+                }
                 default:
                     resp.status = 3;
                     break;
@@ -3604,6 +3639,50 @@ void StopElevatedFanPipeServer() noexcept {
 bool RequestElevatedFanPipeShutdown() noexcept {
     FanPipeRequest req{};
     req.cmd = static_cast<uint32_t>(FanPipeCmd::Shutdown);
+    FanPipeResponse resp{};
+    return SendElevatedPipeRequest(req, resp) && resp.status == 0;
+}
+
+bool TryActivateFanBoost(FanBoostSavedState& saved) noexcept {
+    saved = {};
+    try {
+        FanControlSnapshot snap{};
+        if (!LatestFanControlSnapshot(snap) || !snap.initialized || snap.fans.empty()) {
+            return false;
+        }
+        bool anyChanged = false;
+        for (size_t i = 0; i < snap.fans.size(); ++i) {
+            const FanChannelSnapshot& ch = snap.fans[i];
+            if (!ShouldBoostFanChannel(ch.mode, ch.controllable, ch.hasCustomCurve)) {
+                continue;
+            }
+            saved.channels.push_back({static_cast<int>(i), ch.mode, ch.targetPercent});
+            SetFanChannelMode(static_cast<int>(i), FanControlMode::Performance);
+            anyChanged = true;
+        }
+        saved.active = anyChanged;
+        return anyChanged;
+    } catch (...) {
+        return false;
+    }
+}
+
+void RestoreFanBoost(const FanBoostSavedState& saved) noexcept {
+    if (!saved.active || saved.channels.empty()) {
+        return;
+    }
+    try {
+        for (const SavedFanChannelMode& ch : saved.channels) {
+            SetFanChannelMode(ch.index, ch.mode,
+                ch.mode == FanControlMode::Manual ? ch.targetPercent : -1);
+        }
+    } catch (...) {
+    }
+}
+
+bool RequestElevatedStandbyListPurge() noexcept {
+    FanPipeRequest req{};
+    req.cmd = static_cast<uint32_t>(FanPipeCmd::PurgeStandbyList);
     FanPipeResponse resp{};
     return SendElevatedPipeRequest(req, resp) && resp.status == 0;
 }

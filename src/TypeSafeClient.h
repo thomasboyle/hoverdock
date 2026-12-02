@@ -10,6 +10,9 @@ struct BoostCandidate {
     std::wstring exePath;
     std::wstring windowTitle;
     bool hasWindow = false;
+    bool isMinimized = false;
+    bool isOccluded = false;
+    bool hasActiveAudio = false;
     double memoryMb = 0.0;
     double cpuPercent = 0.0;
     uint64_t ageSeconds = 0;

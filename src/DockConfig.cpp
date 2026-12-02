@@ -1208,6 +1208,9 @@ bool DockConfig::Load() {
     m_handsFree = true;
     m_qsLayout.clear();
     m_fanSettings.clear();
+    m_boostAutoGame = false;
+    m_boostPowerPlan = true;
+    m_boostLinkFans = true;
     m_lastInstalledVersion.clear();
     m_lastInstalledTime = 0;
     m_lastInstalledAttempts = 0;
@@ -1317,6 +1320,18 @@ bool DockConfig::Load() {
         const auto fanSettings = dockSection->second.find(L"fansettings");
         if (fanSettings != dockSection->second.end()) {
             m_fanSettings = fanSettings->second;
+        }
+        const auto boostAutoGame = dockSection->second.find(L"boostautogame");
+        if (boostAutoGame != dockSection->second.end()) {
+            m_boostAutoGame = ParseBoolean(boostAutoGame->second);
+        }
+        const auto boostPowerPlan = dockSection->second.find(L"boostpowerplan");
+        if (boostPowerPlan != dockSection->second.end()) {
+            m_boostPowerPlan = ParseBoolean(boostPowerPlan->second);
+        }
+        const auto boostLinkFans = dockSection->second.find(L"boostlinkfans");
+        if (boostLinkFans != dockSection->second.end()) {
+            m_boostLinkFans = ParseBoolean(boostLinkFans->second);
         }
         const auto lastInstalledVersion =
             dockSection->second.find(L"lastinstalledversion");
@@ -1431,6 +1446,9 @@ bool DockConfig::Save() const {
     if (!m_fanSettings.empty()) {
         contents << L"FanSettings=" << dockconfig::SanitizeIniValue(m_fanSettings) << L"\n";
     }
+    contents << L"BoostAutoGame=" << (m_boostAutoGame ? L"1" : L"0") << L"\n";
+    contents << L"BoostPowerPlan=" << (m_boostPowerPlan ? L"1" : L"0") << L"\n";
+    contents << L"BoostLinkFans=" << (m_boostLinkFans ? L"1" : L"0") << L"\n";
     if (!m_lastInstalledVersion.empty()) {
         contents << L"LastInstalledVersion=" << dockconfig::SanitizeIniValue(m_lastInstalledVersion) << L"\n";
         contents << L"LastInstalledTime=" << m_lastInstalledTime << L"\n";
@@ -1622,6 +1640,30 @@ void DockConfig::SetFanSettings(std::wstring settings) {
     m_fanSettings = std::move(settings);
 }
 
+bool DockConfig::BoostAutoGame() const noexcept {
+    return m_boostAutoGame;
+}
+
+void DockConfig::SetBoostAutoGame(bool enabled) noexcept {
+    m_boostAutoGame = enabled;
+}
+
+bool DockConfig::BoostPowerPlan() const noexcept {
+    return m_boostPowerPlan;
+}
+
+void DockConfig::SetBoostPowerPlan(bool enabled) noexcept {
+    m_boostPowerPlan = enabled;
+}
+
+bool DockConfig::BoostLinkFans() const noexcept {
+    return m_boostLinkFans;
+}
+
+void DockConfig::SetBoostLinkFans(bool enabled) noexcept {
+    m_boostLinkFans = enabled;
+}
+
 std::wstring DockConfig::LastInstalledVersion() const {
     return m_lastInstalledVersion;
 }
@@ -1704,6 +1746,9 @@ void DockConfig::SetDefaults() {
     m_handsFree = true;
     m_qsLayout.clear();
     m_fanSettings.clear();
+    m_boostAutoGame = false;
+    m_boostPowerPlan = true;
+    m_boostLinkFans = true;
     m_frostAmount = 0.0F;
     m_searchHotkey = true;
 }

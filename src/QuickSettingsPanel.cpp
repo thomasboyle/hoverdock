@@ -356,24 +356,15 @@ std::wstring BoostAppLabel(const BoostReportItem& item) {
 std::wstring BoostAgeText(ULONGLONG elapsedMs) {
     const ULONGLONG minutes = elapsedMs / 60000ULL;
     if (minutes < 1ULL) {
-        return L"Last run just now";
+        return L"Just now";
     }
     if (minutes < 60ULL) {
-        return L"Last run " + std::to_wstring(minutes) + L" min ago";
+        return std::to_wstring(minutes) + L" min";
     }
     if (minutes < 1440ULL) {
-        return L"Last run " + std::to_wstring(minutes / 60ULL) + L" h ago";
+        return std::to_wstring(minutes / 60ULL) + L" h";
     }
-    return L"Last run " + std::to_wstring(minutes / 1440ULL) + L" d ago";
-}
-
-std::wstring BoostDurationText(uint64_t ms) {
-    if (ms >= 60000ULL) {
-        return std::to_wstring(ms / 60000ULL) + L" min " + std::to_wstring((ms % 60000ULL) / 1000ULL) + L" s";
-    }
-    wchar_t buffer[24]{};
-    std::swprintf(buffer, sizeof(buffer) / sizeof(buffer[0]), L"%.1f s", static_cast<double>(ms) / 1000.0);
-    return buffer;
+    return std::to_wstring(minutes / 1440ULL) + L" d";
 }
 
 // One line for the drill-in header summary.
@@ -6427,8 +6418,8 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
                 TrayFlyoutHitKind::BluetoothRadio, btOn, 2, 1, TrayFlyoutHitKind::BluetoothPage);
         }
         if (isPlaced(QsModule::Boost)) {
-            capsule(moduleRect(QsModule::Boost), L'\uE945', L"Boost", m_boostStatus, TrayFlyoutHitKind::Boost, false, 1,
-                2, TrayFlyoutHitKind::BoostPage);
+            capsule(moduleRect(QsModule::Boost), L'\uE945', L"Boost", m_boostStatus, TrayFlyoutHitKind::Boost,
+                m_boostActive, 1, 2, TrayFlyoutHitKind::BoostPage);
         }
         if (isPlaced(QsModule::Power)) {
             capsule(moduleRect(QsModule::Power), L'\uE83F', L"Power", EnergyModeLabel(m_qsCache.powerMode),
@@ -7439,37 +7430,48 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
         hairline();
         menuLink(L"Advanced Display Settings\u2026", kLinkDisplayAdvanced);
     } else if (m_qsPage == QuickSettingsPage::Boost) {
-        // Boost report: what the most recent run closed, freed and turned off,
-        // in the same flat macOS menu style as the Wi-Fi / Bluetooth pages.
+        // Self-managing Boost page: works anytime (desktop or gaming), zero
+        // manual disable needed — apps auto-restore on focus, and temporary
+        // power/fan boosts auto-revert once idle.
         static const std::wstring kNoTrailing;
-        const bool running = m_boostInFlight.load();
-        const BoostRunReport* run = m_boostReport.has_value() ? &*m_boostReport : nullptr;
+        const bool sessionBusy = m_boostSessionInFlight.load();
+        const bool cleanupBusy = m_boostInFlight.load();
+        const BoostRunReport* cleanupRun = m_boostReport.has_value() ? &*m_boostReport : nullptr;
         auto P = [&](float pt) { return static_cast<LONG>(std::lround(pt * scale)); };
         beginHeader(L"Boost", false, -1, false);
         hairline();
         {
-            // Hero: accent bolt disc, headline result and when it ran.
+            // Hero: lightning disc, live status, and self-managing summary.
             const RECT row{padding, y, panelWidth - padding, y + std::max(52L, P(60.0F))};
             const float radius = static_cast<float>(std::max(16L, P(20.0F)));
             const float cx = static_cast<float>(row.left + menuInset) + radius;
             const float cy = 0.5F * static_cast<float>(row.top + row.bottom);
             const UINT extent = static_cast<UINT>(std::max(14L, P(19.0F)));
             if (draw) {
-                FillPillColorPremul(pixels, width, height, cx, cx, cy, radius, 0.98F, accentB, accentG,
-                    accentR);
+                if (m_boostActive) {
+                    FillPillColorPremul(pixels, width, height, cx, cx, cy, radius, 0.98F, accentB,
+                        accentG, accentR);
+                } else {
+                    FillPillColorPremul(pixels, width, height, cx, cx, cy, radius, 0.14F, inkB,
+                        inkG, inkR);
+                }
             }
             icon(static_cast<LONG>(std::lround(cx - static_cast<float>(extent) * 0.5F)),
                 static_cast<LONG>(std::lround(cy - static_cast<float>(extent) * 0.5F)), L'\uE945', extent,
-                onAccentR, onAccentG, onAccentB);
+                m_boostActive ? onAccentR : inkR,
+                m_boostActive ? onAccentG : inkG,
+                m_boostActive ? onAccentB : inkB);
             std::wstring headline = L"Ready to boost";
-            std::wstring subline = L"Closes idle apps and trims startup to free memory.";
-            if (running) {
-                headline = L"Boosting\u2026";
-                subline = m_boostStatus;
-            } else if (run != nullptr) {
-                headline = run->freedBytes > 0 ? L"Freed " + PerfBoost::FormatMegabytes(run->freedBytes)
-                                               : run->outcome;
-                subline = BoostAgeText(GetTickCount64() - m_boostReportTick);
+            std::wstring subline = L"Works anytime \u00B7 Auto-restores any app you use.";
+            if (sessionBusy) {
+                headline = m_boostStatus;
+                subline = L"Shielding active, recent, audio, and essential apps.";
+            } else if (m_boostActive) {
+                headline = m_boostSession.gameBoosted ? L"Game Boost Active" : L"Boosted";
+                const std::wstring age = m_boostSession.startedTick > 0
+                    ? BoostAgeText(GetTickCount64() - m_boostSession.startedTick)
+                    : L"Just now";
+                subline = L"Auto-restores on switch \u00B7 " + age;
             }
             const LONG textLeft = static_cast<LONG>(std::lround(cx + radius)) + P(12.0F);
             const LONG textRight = row.right - menuInset;
@@ -7480,16 +7482,20 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
                 DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS, 170);
             y = row.bottom + gap / 2L;
         }
-        if (run != nullptr) {
-            // Three stat tiles: memory freed, apps closed, startup apps turned off.
-            int closedCount = 0;
-            for (const BoostReportItem& item : run->closed) {
-                closedCount += item.count;
-            }
+        menuItem(L'\uE945', false, sessionBusy,
+            sessionBusy ? m_boostStatus : std::wstring(m_boostActive ? L"Boost Again" : L"Boost Now"),
+            kNoTrailing, L'\0', TrayFlyoutHitKind::Boost, -1);
+        hairline();
+        if (m_boostActive) {
+            const std::wstring powerShort = m_boostSession.activePowerLabel.empty()
+                ? L"Normal"
+                : m_boostSession.activePowerLabel;
             const std::wstring stats[3][2] = {
-                {run->freedBytes > 0 ? PerfBoost::FormatMegabytes(run->freedBytes) : L"0 MB", L"Freed"},
-                {std::to_wstring(closedCount), closedCount == 1 ? L"App closed" : L"Apps closed"},
-                {std::to_wstring(run->startupDisabled.size()), L"Startup off"},
+                {std::to_wstring(m_boostSession.throttledCount), L"Isolated"},
+                {m_boostSession.reclaimedBytes > 0 ? PerfBoost::FormatMegabytes(m_boostSession.reclaimedBytes)
+                                                   : L"0 MB",
+                    L"Reclaimed"},
+                {powerShort, L"Power"},
             };
             const LONG statH = std::max(48L, P(54.0F));
             const LONG statGap = std::max(6L, P(8.0F));
@@ -7510,42 +7516,8 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
             y += statH + gap / 2L;
             hairline();
 
-            constexpr size_t kMaxClosedRows = 4;
-            constexpr size_t kMaxStartupRows = 3;
-            menuSection(L"Apps closed");
-            if (run->closed.empty()) {
-                menuNote(L"No idle apps needed closing");
-            }
-            for (size_t index = 0; index < std::min(run->closed.size(), kMaxClosedRows); ++index) {
-                const BoostReportItem& item = run->closed[index];
-                menuItem(L'\uE71D', false, false, BoostAppLabel(item),
-                    item.bytes > 0 ? PerfBoost::FormatMegabytes(item.bytes) : kNoTrailing, L'\0',
-                    TrayFlyoutHitKind::None, -1);
-            }
-            if (run->closed.size() > kMaxClosedRows) {
-                text({padding + menuInset, y, panelWidth - padding - menuInset, y + sectionH}, statusFont,
-                    L"+" + std::to_wstring(run->closed.size() - kMaxClosedRows) + L" more",
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE, 150);
-                y += sectionH;
-            }
-            menuSection(L"Startup apps turned off");
-            if (run->startupDisabled.empty()) {
-                menuNote(L"Startup apps left unchanged");
-            }
-            for (size_t index = 0; index < std::min(run->startupDisabled.size(), kMaxStartupRows); ++index) {
-                menuItem(L'\uE7E8', false, false, run->startupDisabled[index], L"Off", L'\0',
-                    TrayFlyoutHitKind::None, -1);
-            }
-            if (run->startupDisabled.size() > kMaxStartupRows) {
-                text({padding + menuInset, y, panelWidth - padding - menuInset, y + sectionH}, statusFont,
-                    L"+" + std::to_wstring(run->startupDisabled.size() - kMaxStartupRows) + L" more",
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE, 150);
-                y += sectionH;
-            }
-            hairline();
-
-            menuSection(L"Details");
-            const LONG detailH = std::max(24L, P(28.0F));
+            menuSection(L"Self-managing status");
+            const LONG detailH = std::max(24L, P(27.0F));
             auto detail = [&](const wchar_t* label, const std::wstring& value) {
                 const LONG left = padding + menuInset;
                 const LONG right = panelWidth - padding - menuInset;
@@ -7556,24 +7528,67 @@ void DockApp::LayoutQuickSettings(bool draw, uint8_t* pixels, int width, int hei
                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, 160);
                 y += detailH;
             };
-            detail(L"Result", run->outcome);
-            detail(L"Chosen by", run->method);
-            detail(L"Checked", std::to_wstring(run->processesChecked) +
-                    (run->processesChecked == 1 ? L" app, " : L" apps, ") + std::to_wstring(run->startupChecked) +
-                    L" startup");
-            detail(L"Took", BoostDurationText(run->durationMs));
-            if (!run->note.empty()) {
-                // Fallback / partial-result explanation, up to two wrapped lines.
-                const LONG noteH = sectionH * 2L;
-                text({padding + menuInset, y + 2, panelWidth - padding - menuInset, y + noteH}, statusFont,
-                    run->note, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_END_ELLIPSIS, 150);
-                y += noteH;
+            detail(L"Shielded",
+                std::to_wstring(m_boostSession.shieldedCount) + L" active / needed apps");
+            if (m_boostSession.gameBoosted) {
+                BoostReportItem gameItem{m_boostSession.boostedGameName, 0, 1};
+                detail(L"Game priority", BoostAppLabel(gameItem) + L" (Above Normal)");
             }
+            if (m_boostSession.powerPlanBoosted || m_boostSession.fansBoosted) {
+                detail(L"Power & fans", L"Auto-reverts when idle");
+            }
+            detail(L"HoverDock",
+                m_mouseHookSuspendedForBoost ? L"Quiesced (mouse hook off)" : L"Low-overhead cadence");
+            if (m_boostSession.standbyPurged) {
+                detail(L"Standby RAM", L"Purged");
+            }
+
+            if (!m_boostSession.throttledApps.empty()) {
+                constexpr size_t kMaxThrottledRows = 3;
+                menuSection(L"Background isolated (auto-restores on use)");
+                for (size_t index = 0; index < std::min(m_boostSession.throttledApps.size(), kMaxThrottledRows);
+                     ++index) {
+                    const BoostReportItem& item = m_boostSession.throttledApps[index];
+                    menuItem(L'\uE916', false, false, BoostAppLabel(item),
+                        item.bytes > 0 ? PerfBoost::FormatMegabytes(item.bytes) : kNoTrailing, L'\0',
+                        TrayFlyoutHitKind::None, -1);
+                }
+                if (m_boostSession.throttledApps.size() > kMaxThrottledRows) {
+                    text({padding + menuInset, y, panelWidth - padding - menuInset, y + sectionH}, statusFont,
+                        L"+" + std::to_wstring(m_boostSession.throttledApps.size() - kMaxThrottledRows) +
+                            L" more isolated",
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE, 150);
+                    y += sectionH;
+                }
+            }
+            menuItem(L'\uE777', false, sessionBusy, L"Restore All Now", kNoTrailing, L'\0',
+                TrayFlyoutHitKind::BoostRestore, -1);
             hairline();
         }
-        menuItem(L'\uE945', false, running,
-            running ? std::wstring(L"Boosting\u2026") : std::wstring(run != nullptr ? L"Boost Again" : L"Boost Now"),
-            running ? m_boostStatus : kNoTrailing, L'\0', TrayFlyoutHitKind::Boost, -1);
+
+        menuSection(L"Options");
+        menuItem(L'\uE7FC', m_config.BoostAutoGame(), false, L"Auto-Boost for Games",
+            m_config.BoostAutoGame() ? L"On" : L"Off", L'\0', TrayFlyoutHitKind::BoostOption, 0);
+        menuItem(L'\uE945', m_config.BoostPowerPlan(), false, L"Boost Power Plan (AC)",
+            m_config.BoostPowerPlan() ? L"On" : L"Off", L'\0', TrayFlyoutHitKind::BoostOption, 1);
+        if (qs_layout::ContainsModule(m_qsOrder, QsModule::Fans)) {
+            menuItem(L'\uE9CA', m_config.BoostLinkFans(), false, L"Boost Fans",
+                m_config.BoostLinkFans() ? L"On" : L"Off", L'\0', TrayFlyoutHitKind::BoostOption, 2);
+        }
+        hairline();
+
+        menuSection(L"Optional cleanup");
+        const std::wstring cleanupTrailing = cleanupBusy
+            ? L"Scanning\u2026"
+            : (cleanupRun != nullptr ? cleanupRun->outcome : kNoTrailing);
+        menuItem(L'\uE74D', false, cleanupBusy, L"Close Idle Apps", cleanupTrailing, L'\0',
+            TrayFlyoutHitKind::BoostCleanup, -1);
+        if (cleanupRun != nullptr && !cleanupRun->note.empty()) {
+            const LONG noteH = sectionH * 2L;
+            text({padding + menuInset, y + 2, panelWidth - padding - menuInset, y + noteH}, statusFont,
+                cleanupRun->note, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_END_ELLIPSIS, 150);
+            y += noteH;
+        }
         hairline();
         menuLink(L"Startup Apps Settings\u2026", kLinkStartupApps);
     } else if (m_qsPage == QuickSettingsPage::Fans) {
@@ -8127,6 +8142,9 @@ void DockApp::ApplyQuickSettingsCommand(const TrayFlyoutHit& hit, UINT message) 
     case TrayFlyoutHitKind::Sound:
     case TrayFlyoutHitKind::Brightness:
     case TrayFlyoutHitKind::Boost:
+    case TrayFlyoutHitKind::BoostRestore:
+    case TrayFlyoutHitKind::BoostCleanup:
+    case TrayFlyoutHitKind::BoostOption:
     case TrayFlyoutHitKind::BluetoothRadio:
     case TrayFlyoutHitKind::BluetoothConnect:
     case TrayFlyoutHitKind::BluetoothPair:

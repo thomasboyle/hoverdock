@@ -19,6 +19,7 @@
 #include "Weather.h"
 #include "SpeedTest.h"
 #include "PerfBoost.h"
+#include "PerfBoostPolicy.h"
 #include "StaWorker.h"
 #include "WakePolicy.h"
 #include "ActiveDockPolicy.h"
@@ -141,7 +142,9 @@ private:
     struct BoostReply {
         std::wstring status;
         bool finished = true;
-        // Set on the finished reply: what the run did, for the Boost page.
+        // Set on Boost Mode activate/refresh/deactivate replies.
+        std::optional<BoostSessionSnapshot> session;
+        // Set on explicit "Close Idle Apps" cleanup replies.
         std::optional<BoostRunReport> report;
     };
 
@@ -238,6 +241,9 @@ private:
     static constexpr UINT_PTR kDeferredBootTimerId = 26;
     // Fans page animation cadence (~60 Hz while Fans page is open; 0% CPU when closed).
     static constexpr UINT_PTR kQsFansAnimTimerId = 27;
+    // Periodic Boost maintenance & optional Auto-Boost game watcher (2 s; armed
+    // ONLY when Boost Mode is active or Auto-Boost is enabled).
+    static constexpr UINT_PTR kBoostMaintenanceTimerId = 28;
     static constexpr UINT kQsFansAnimIntervalMs = 16;
     static constexpr UINT kDeferredBootDelayMs = 1500;
     static constexpr UINT kQsChevronFadeIntervalMs = 16;
@@ -336,8 +342,14 @@ private:
         // Collapsible "Other Networks" / "Other Devices" rows on the drill-ins.
         WifiOthers,
         BluetoothOthers,
-        // Home Boost tile outside its glyph disc: opens the last-run report.
+        // Home Boost tile outside its glyph disc: opens the Boost panel.
         BoostPage,
+        // Boost page: optional explicit "Restore All" action (never required).
+        BoostRestore,
+        // Boost page: optional explicit "Close Idle Apps" cleanup action.
+        BoostCleanup,
+        // Boost page: toggle options (0=Auto-Boost, 1=Power Plan, 2=Fans).
+        BoostOption,
         // Refresh Rate menu row; index is the rate in Hz.
         RefreshRate,
         // Home "Edit Controls" / "Done" capsule (macOS 26 edit mode).
@@ -531,8 +543,24 @@ private:
     void DrainBrightnessWheel();
     void ScrollBrightness(int delta);
     void RefreshBrightnessAsync();
+    void TriggerBoostNow();
+    void ActivatePerformanceBoost(bool autoActivated);
+    void DeactivatePerformanceBoost();
+    void RevertBoostPowerAndFansAsync();
+    void RestoreFocusedProcessIfThrottledAsync(DWORD pid);
+    void RefreshPerformanceBoostAsync();
     void RunPerformanceBoost();
     void ApplyBoostResult(const std::wstring& status, bool finished);
+    void SyncBoostMaintenanceTimer() noexcept;
+    void TickBoostMaintenance();
+    void SyncBoostDockQuiesce(
+        const active_dock_policy::ForegroundWindowSnapshot* preCaptured = nullptr,
+        bool preCapturedFullscreen = false) noexcept;
+    [[nodiscard]] DWORD CurrentDetectedGamePid(
+        active_dock_policy::ForegroundWindowSnapshot* snapshotOut = nullptr,
+        bool* fullscreenOut = nullptr) const noexcept;
+    void UpdateLastAppForegroundPid(HWND hwnd) noexcept;
+    [[nodiscard]] std::vector<DWORD> RecentForegroundPidsSnapshot() const;
     void OpenDockSettings();
     void ToggleDockSettings();
     void CloseDockSettings() noexcept;
@@ -1412,7 +1440,16 @@ private:
     // circle shows key info instead of an ellipsized cut-off.
     std::wstring m_boostStatus = L"Tap to boost";
     std::atomic<bool> m_boostInFlight{false};
-    // Most recent finished boost run (UI thread) and when it arrived.
+    std::atomic<bool> m_boostSessionInFlight{false};
+    bool m_boostActive = false;
+    bool m_mouseHookSuspendedForBoost = false;
+    DWORD m_lastAppForegroundPid = 0;
+    std::vector<std::pair<DWORD, double>> m_recentForegroundPids;
+    ULONGLONG m_lastBoostRefreshTick = 0;
+    BoostSessionSnapshot m_boostSession;
+    perf_boost_policy::PowerHoldTracker m_powerHoldTracker;
+    perf_boost_policy::AutoBoostTracker m_autoBoostTracker;
+    // Most recent finished "Close Idle Apps" cleanup run (UI thread).
     std::optional<BoostRunReport> m_boostReport;
     ULONGLONG m_boostReportTick = 0;
     SIZE m_overflowSize{};

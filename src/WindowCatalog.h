@@ -22,7 +22,7 @@ struct RunningWindow {
 class WindowCatalog {
 public:
     [[nodiscard]] bool Refresh();
-    void RebuildPinProfiles(const std::vector<PinnedApp>& pins);
+    [[nodiscard]] bool RebuildPinProfiles(const std::vector<PinnedApp>& pins);
     [[nodiscard]] const std::vector<RunningWindow>& RunningWindows() const noexcept;
     [[nodiscard]] bool IsRunning(const PinnedApp& app) const;
     [[nodiscard]] HWND FindWindowFor(const PinnedApp& app) const;
@@ -42,7 +42,8 @@ public:
     // launching. Returns true when a window was found and activation was
     // attempted — including when the foreground grab itself is denied, so
     // callers never launch a duplicate for a running app.
-    [[nodiscard]] bool TryActivate(const PinnedApp& app, HWND preferredWindow = nullptr) const;
+    [[nodiscard]] bool TryActivate(const PinnedApp& app, HWND preferredWindow = nullptr,
+        HWND fallbackWindow = nullptr) const;
     // Thread-safe fire-and-forget launcher. Must NOT touch WindowCatalog instance
     // state so DockApp can call it from a worker thread without stalling the
     // WH_MOUSE_LL hook thread (which shares the UI thread — a stalled UI thread
@@ -75,6 +76,7 @@ private:
     struct PinMatchProfile {
         std::wstring sourceTarget;
         std::vector<std::wstring> normalizedPaths;
+        std::vector<std::wstring> directoryPrefixes;
         std::vector<std::wstring> executableNames;
         std::wstring appsFolderAumid;
         std::wstring packageFamily;
