@@ -417,6 +417,92 @@ void TestBackdropCadenceBackoff() {
     EXPECT(streak == 0U);
 }
 
+void TestExclusiveFullscreenModeAndHookPolicy() {
+    using active_dock_policy::DisplayModeMatchInput;
+    using active_dock_policy::ForegroundWindowSnapshot;
+    using active_dock_policy::IsTemporaryFullscreenDisplayMode;
+    using active_dock_policy::ShouldDeferShellWorkAreaForFullscreen;
+    using active_dock_policy::ShouldSuppressDockForForeground;
+    using active_dock_policy::ShouldSuspendMouseHookForExclusiveFullscreen;
+
+    // 4:3 stretched exclusive fullscreen (1280x960 on a 2560x1440 desktop) after
+    // observing the native desktop mode: stays detected even during brief Alt-Tab
+    // foreground flicker before the desktop resolution restores.
+    DisplayModeMatchInput cs2Mode{};
+    cs2Mode.valid = true;
+    cs2Mode.isRemoteSession = false;
+    cs2Mode.currentWidth = 1280U;
+    cs2Mode.currentHeight = 960U;
+    cs2Mode.registryWidth = 2560U;
+    cs2Mode.registryHeight = 1440U;
+    cs2Mode.sawRegistryMatchOnDesktop = true;
+    cs2Mode.hasFullscreenOrGameForeground = false;
+    EXPECT(IsTemporaryFullscreenDisplayMode(cs2Mode));
+    EXPECT(ShouldDeferShellWorkAreaForFullscreen(true, false));
+
+    // Restored desktop resolution matches registry: no longer temporary mode.
+    DisplayModeMatchInput desktopMode = cs2Mode;
+    desktopMode.currentWidth = 2560U;
+    desktopMode.currentHeight = 1440U;
+    EXPECT(!IsTemporaryFullscreenDisplayMode(desktopMode));
+    EXPECT(!ShouldDeferShellWorkAreaForFullscreen(false, false));
+
+    // Native-res D3D exclusive fullscreen still defers shell/work-area mutation.
+    EXPECT(ShouldDeferShellWorkAreaForFullscreen(false, true));
+
+    // Dock launched while CS2 was already in 4:3 exclusive fullscreen (never saw
+    // desktop match yet, but fullscreen/game is foreground).
+    DisplayModeMatchInput launchedMidGame = cs2Mode;
+    launchedMidGame.sawRegistryMatchOnDesktop = false;
+    launchedMidGame.hasFullscreenOrGameForeground = true;
+    EXPECT(IsTemporaryFullscreenDisplayMode(launchedMidGame));
+
+    // Virtual/non-standard display where current != registry on normal desktop
+    // without ever matching or running a game must not permanently defer taskbar.
+    DisplayModeMatchInput virtualDisplay = cs2Mode;
+    virtualDisplay.sawRegistryMatchOnDesktop = false;
+    virtualDisplay.hasFullscreenOrGameForeground = false;
+    EXPECT(!IsTemporaryFullscreenDisplayMode(virtualDisplay));
+
+    // RDP session and invalid/zero modes never trigger temporary fullscreen defer.
+    DisplayModeMatchInput rdpMode = cs2Mode;
+    rdpMode.isRemoteSession = true;
+    EXPECT(!IsTemporaryFullscreenDisplayMode(rdpMode));
+    DisplayModeMatchInput invalidMode = cs2Mode;
+    invalidMode.valid = false;
+    EXPECT(!IsTemporaryFullscreenDisplayMode(invalidMode));
+    DisplayModeMatchInput zeroMode = cs2Mode;
+    zeroMode.registryWidth = 0U;
+    EXPECT(!IsTemporaryFullscreenDisplayMode(zeroMode));
+
+    // CS2 SDL_app popup mid-mode-switch: WS_POPUP (!hasCaptionOrThickFrame) whose
+    // 4:3 window rect does not yet match the 16:9 monitor rect must still suppress
+    // the dock immediately, and foreground D3D exclusive fullscreen suppresses too.
+    ForegroundWindowSnapshot cs2MidSwitch{};
+    cs2MidSwitch.hasForeground = true;
+    cs2MidSwitch.hasCaptionOrThickFrame = false;
+    cs2MidSwitch.coversMonitor = false;
+    cs2MidSwitch.isGameWindowClass = true;
+    EXPECT(ShouldSuppressDockForForeground(cs2MidSwitch));
+
+    ForegroundWindowSnapshot d3dFg{};
+    d3dFg.hasForeground = true;
+    d3dFg.hasCaptionOrThickFrame = true;
+    d3dFg.d3dFullscreen = true;
+    EXPECT(ShouldSuppressDockForForeground(d3dFg));
+
+    // Exclusive-fullscreen WH_MOUSE_LL suspension works even without Boost on
+    // single-monitor or cursor-clipped multi-monitor, while keeping multi-monitor
+    // free-cursor dock reveal intact.
+    EXPECT(ShouldSuspendMouseHookForExclusiveFullscreen(true, true, false, false, false, false));
+    EXPECT(ShouldSuspendMouseHookForExclusiveFullscreen(true, false, true, false, false, false));
+    EXPECT(!ShouldSuspendMouseHookForExclusiveFullscreen(true, false, false, false, false, false));
+    EXPECT(!ShouldSuspendMouseHookForExclusiveFullscreen(true, true, true, true, false, false));
+    EXPECT(!ShouldSuspendMouseHookForExclusiveFullscreen(true, true, true, false, true, false));
+    EXPECT(!ShouldSuspendMouseHookForExclusiveFullscreen(true, true, true, false, false, true));
+    EXPECT(!ShouldSuspendMouseHookForExclusiveFullscreen(false, true, true, false, false, false));
+}
+
 }  // namespace
 
 int main() {
@@ -427,6 +513,7 @@ int main() {
     TestStartMenuFallbackPolicy();
     TestHoverLabelSelfDirtSuppression();
     TestBackdropCadenceBackoff();
+    TestExclusiveFullscreenModeAndHookPolicy();
     if (g_failures != 0) {
         std::fprintf(stderr, "ActiveDockPolicyTests: %d failure(s).\n", g_failures);
         return 1;

@@ -880,7 +880,16 @@ private:
     void DisableMultiMonitorTaskbars();
     void NotifyExplorerTraySettings() noexcept;
     void EnsureFullscreenClaimWindows();
+    void SuspendFullscreenClaimWindowsForExclusiveFullscreen() noexcept;
     void DestroyFullscreenClaimWindows() noexcept;
+    void SnapHideForExclusiveFullscreen();
+    void ResumeDeferredFullscreenWorkIfReady();
+    void RefreshTemporaryFullscreenMonitors(bool hasFullscreenOrGameForeground) noexcept;
+    [[nodiscard]] bool IsMonitorInTemporaryFullscreenMode(HMONITOR monitor) const noexcept;
+    [[nodiscard]] bool IsExclusiveFullscreenShellDeferActive(
+        bool refreshDisplayModes = true,
+        bool* d3dFullscreenOut = nullptr,
+        bool* anyTempModeOut = nullptr) noexcept;
     void EnsureTaskbarList();
     [[nodiscard]] bool CollapseNativeTaskbarAppBar(bool force = false);
     void StartTaskbarMonitor() noexcept;
@@ -1006,6 +1015,8 @@ private:
     UINT m_cachedHostDpi = 96;
     RECT m_pillScreenBounds{};
     std::vector<std::pair<HMONITOR, RECT>> m_cachedMonitors;
+    std::vector<std::wstring> m_registryMatchedDisplayDevices;
+    std::vector<HMONITOR> m_temporaryFullscreenMonitors;
     POINT m_lastCursor{};
     std::vector<HWND> m_hiddenTaskbars;
     std::vector<std::pair<HWND, RECT>> m_hiddenTaskbarRects;
@@ -1152,6 +1163,8 @@ private:
     RECT m_savedWorkArea{};
     bool m_workAreaSaved = false;
     bool m_workAreaExpanded = false;
+    bool m_deferredTaskbarSuppressAfterFullscreen = false;
+    bool m_layoutDirtyAfterExclusiveFullscreen = false;
     RECT m_lastObservedWorkArea{};
     bool m_hasLastObservedWorkArea = false;
     // OpenProcess/token query is kernel-heavy. Cache it so a 33 ms elevated
@@ -1443,6 +1456,7 @@ private:
     std::atomic<bool> m_boostSessionInFlight{false};
     bool m_boostActive = false;
     bool m_mouseHookSuspendedForBoost = false;
+    bool m_mouseHookSuspendedForExclusiveFullscreen = false;
     DWORD m_lastAppForegroundPid = 0;
     std::vector<std::pair<DWORD, double>> m_recentForegroundPids;
     ULONGLONG m_lastBoostRefreshTick = 0;

@@ -245,10 +245,59 @@ struct ForegroundWindowSnapshot {
     if (fg.isDesktopLauncher) {
         return fg.cursorClippedToWindow;
     }
-    return (!fg.hasCaptionOrThickFrame && fg.coversMonitor) ||
+    return fg.d3dFullscreen ||
+        (!fg.hasCaptionOrThickFrame && fg.coversMonitor) ||
         (fg.noChrome && fg.coversMonitor) ||
-        (fg.isGameWindowClass && (fg.isZoomed || fg.coversMonitor)) ||
+        (fg.isGameWindowClass && (!fg.hasCaptionOrThickFrame || fg.isZoomed || fg.coversMonitor)) ||
         fg.cursorClippedToWindow;
+}
+
+struct DisplayModeMatchInput {
+    bool valid = false;
+    bool isRemoteSession = false;
+    uint32_t currentWidth = 0;
+    uint32_t currentHeight = 0;
+    uint32_t registryWidth = 0;
+    uint32_t registryHeight = 0;
+    bool sawRegistryMatchOnDesktop = false;
+    bool hasFullscreenOrGameForeground = false;
+};
+
+// Detects a temporary CDS_FULLSCREEN mode switch (e.g. CS2 running 4:3
+// stretched exclusive fullscreen on a 16:9 desktop): ENUM_CURRENT_SETTINGS
+// differs from ENUM_REGISTRY_SETTINGS while not in an RDP session. Requiring
+// either an earlier desktop match or an active fullscreen/game foreground
+// prevents false positives on virtual displays whose registry mode never matches.
+[[nodiscard]] constexpr bool IsTemporaryFullscreenDisplayMode(
+    const DisplayModeMatchInput& m) noexcept {
+    if (!m.valid || m.isRemoteSession ||
+        m.currentWidth == 0U || m.currentHeight == 0U ||
+        m.registryWidth == 0U || m.registryHeight == 0U) {
+        return false;
+    }
+    if (m.currentWidth == m.registryWidth && m.currentHeight == m.registryHeight) {
+        return false;
+    }
+    return m.sawRegistryMatchOnDesktop || m.hasFullscreenOrGameForeground;
+}
+
+// While a monitor is in a temporary CDS_FULLSCREEN mode or D3D exclusive
+// fullscreen is active, HoverDock must defer shell/work-area mutations
+// (SPI_SETWORKAREA, SHAppBarMessage, MarkFullscreenWindow, SyncWorkAreaWindows)
+// so Windows/DWM/game cursor-coordinate mapping is not perturbed mid-switch.
+[[nodiscard]] constexpr bool ShouldDeferShellWorkAreaForFullscreen(
+    bool anyMonitorInTemporaryFullscreenMode,
+    bool d3dExclusiveFullscreen) noexcept {
+    return anyMonitorInTemporaryFullscreenMode || d3dExclusiveFullscreen;
+}
+
+// Suspends WH_MOUSE_LL during exclusive fullscreen even when Performance Boost
+// is off, while preserving multi-monitor dock reveal when the cursor is free.
+[[nodiscard]] constexpr bool ShouldSuspendMouseHookForExclusiveFullscreen(
+    bool exclusiveFullscreenActive, bool singleMonitor, bool cursorClipped,
+    bool dockVisible, bool overflowOpen, bool searchOpen) noexcept {
+    return exclusiveFullscreenActive && (singleMonitor || cursorClipped) &&
+        !dockVisible && !overflowOpen && !searchOpen;
 }
 
 [[nodiscard]] constexpr bool ShouldSuppressSearchHotkeyForForeground(

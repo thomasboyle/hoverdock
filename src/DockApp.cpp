@@ -3480,32 +3480,83 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
 
     case WM_DPICHANGED:
         UpdatePrimaryMonitor();
-        RebuildLayout(true);
-        HideTaskbar();
+        if (IsExclusiveFullscreenShellDeferActive(m_temporaryFullscreenMonitors.empty())) {
+            m_deferredTaskbarSuppressAfterFullscreen = true;
+            ClearWakeLayout();
+            if (m_visibility == VisibilityState::Hidden) {
+                m_layoutDirtyAfterExclusiveFullscreen = true;
+            } else {
+                RebuildLayout(true);
+            }
+        } else {
+            m_layoutDirtyAfterExclusiveFullscreen = false;
+            RebuildLayout(true);
+            HideTaskbar();
+        }
         return 0;
 
-    case WM_DISPLAYCHANGE:
+    case WM_DISPLAYCHANGE: {
         UpdatePrimaryMonitor();
         if (m_rendererInitialized) {
             m_renderer.ResetAfterWake();
         }
+        const bool deferForExclusiveFs =
+            IsExclusiveFullscreenShellDeferActive(m_temporaryFullscreenMonitors.empty());
+        if (deferForExclusiveFs) {
+            ClearWakeLayout();
+            m_deferredTaskbarSuppressAfterFullscreen = true;
+            SuspendFullscreenClaimWindowsForExclusiveFullscreen();
+            const bool hostIsTempFs =
+                IsMonitorInTemporaryFullscreenMode(m_hostMonitor) || m_cachedMonitors.size() <= 1U;
+            if (hostIsTempFs) {
+                SnapHideForExclusiveFullscreen();
+            } else if (m_visibility == VisibilityState::Hidden && m_rendererInitialized &&
+                !IsSearchOpen()) {
+                m_renderer.ReleaseHiddenResources();
+            }
+            if (m_visibility == VisibilityState::Hidden) {
+                m_layoutDirtyAfterExclusiveFullscreen = true;
+            } else {
+                RebuildLayout(true);
+            }
+            SyncSearchHotkeyForFullscreen();
+            SyncBoostDockQuiesce();
+            return 0;
+        }
+        m_layoutDirtyAfterExclusiveFullscreen = false;
+        m_deferredTaskbarSuppressAfterFullscreen = false;
         RebuildLayout(true);
         // Defer taskbar suppression off the synchronous WM_DISPLAYCHANGE send
         // so fullscreen game mode switches cannot deadlock on Explorer.
         PostMessageW(m_window, kStartupTaskbarMessage, 0, 0);
         SyncSearchHotkeyForFullscreen();
+        SyncBoostDockQuiesce();
         ScheduleWakeLayoutSettle();
         return 0;
+    }
 
     case WM_SETTINGCHANGE:
-        if (wParam == SPI_SETWORKAREA && m_taskbarHidden && !m_shellFlyoutHold &&
-            !PrimaryWorkAreaIs(m_primaryBounds)) {
-            RECT full = m_primaryBounds;
-            static_cast<void>(SystemParametersInfoW(SPI_SETWORKAREA, 0, &full, 0));
-            m_workAreaExpanded = true;
-            m_collapsedTaskbars.clear();
-            if (m_workAreaStorm.NoteShrinkEvent(QpcSeconds())) {
-                ScheduleWakeLayoutSettle();
+        if (wParam == SPI_SETWORKAREA && m_taskbarHidden && !m_shellFlyoutHold) {
+            if (IsExclusiveFullscreenShellDeferActive()) {
+                m_deferredTaskbarSuppressAfterFullscreen = true;
+                ClearWakeLayout();
+                return 0;
+            }
+            RECT livePrimary{};
+            if (!MonitorRect(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), livePrimary) ||
+                !RectsEqual(livePrimary, m_primaryBounds)) {
+                // Mode switch is already underway; wait for WM_DISPLAYCHANGE
+                // instead of writing a stale work-area rect into win32k.
+                return 0;
+            }
+            if (!PrimaryWorkAreaIs(m_primaryBounds)) {
+                RECT full = m_primaryBounds;
+                static_cast<void>(SystemParametersInfoW(SPI_SETWORKAREA, 0, &full, 0));
+                m_workAreaExpanded = true;
+                m_collapsedTaskbars.clear();
+                if (m_workAreaStorm.NoteShrinkEvent(QpcSeconds())) {
+                    ScheduleWakeLayoutSettle();
+                }
             }
         }
         return 0;
@@ -3587,7 +3638,29 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
                 StopShellFlyoutWatch();
             }
         }
-        SyncBoostDockQuiesce();
+        HMONITOR fgMonitor = nullptr;
+        active_dock_policy::ForegroundWindowSnapshot fgSnapshot{};
+        const bool fgFullscreen = IsForegroundAppFullscreen(&fgMonitor, &fgSnapshot);
+        const bool deferForExclusiveFs = IsExclusiveFullscreenShellDeferActive();
+        const bool exclusiveGameEntry = deferForExclusiveFs ||
+            (fgSnapshot.hasForeground && !fgSnapshot.isDesktopLauncher &&
+                fgSnapshot.isGameWindowClass && !fgSnapshot.hasCaptionOrThickFrame);
+        if (exclusiveGameEntry) {
+            ClearWakeLayout();
+            if (deferForExclusiveFs) {
+                m_deferredTaskbarSuppressAfterFullscreen = true;
+                SuspendFullscreenClaimWindowsForExclusiveFullscreen();
+            }
+            const bool hostAffected = m_cachedMonitors.size() <= 1U ||
+                fgMonitor == nullptr || fgMonitor == m_hostMonitor ||
+                IsMonitorInTemporaryFullscreenMode(m_hostMonitor);
+            if (hostAffected && m_visibility != VisibilityState::Hidden) {
+                SnapHideForExclusiveFullscreen();
+            }
+        } else {
+            ResumeDeferredFullscreenWorkIfReady();
+        }
+        SyncBoostDockQuiesce(&fgSnapshot, fgFullscreen);
         EnsureMouseHook();
         SyncCursorWatchInterval();
         // Foreground changes (e.g. the notification panel closing) must
@@ -3728,6 +3801,13 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
         return 0;
 
     case kStartupTaskbarMessage:
+        if (IsExclusiveFullscreenShellDeferActive()) {
+            m_deferredTaskbarSuppressAfterFullscreen = true;
+            ClearWakeLayout();
+            SuspendFullscreenClaimWindowsForExclusiveFullscreen();
+            return 0;
+        }
+        m_deferredTaskbarSuppressAfterFullscreen = false;
         HideTaskbar();
         return 0;
 
@@ -4098,18 +4178,22 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
             // steady case is one slow tick; TaskbarCreated/display-change events
             // still re-hide immediately via HideTaskbar().
             if (!m_taskbarHidden) {
-                CollectTaskbarWindows(m_taskbarEnumScratch);
-                if (!m_taskbarEnumScratch.empty()) {
-                    SuppressNativeTaskbar();
-                    m_taskbarMonitorQuietPasses = 0;
-                    m_taskbarStartupSearchPasses = 0;
-                    if (!m_taskbarMonitorFast) {
-                        m_taskbarMonitorFast = true;
-                        SetTimer(window, kTaskbarMonitorTimerId, kTaskbarMonitorIntervalMs, nullptr);
+                if (IsExclusiveFullscreenShellDeferActive()) {
+                    m_deferredTaskbarSuppressAfterFullscreen = true;
+                } else {
+                    CollectTaskbarWindows(m_taskbarEnumScratch);
+                    if (!m_taskbarEnumScratch.empty()) {
+                        SuppressNativeTaskbar();
+                        m_taskbarMonitorQuietPasses = 0;
+                        m_taskbarStartupSearchPasses = 0;
+                        if (!m_taskbarMonitorFast) {
+                            m_taskbarMonitorFast = true;
+                            SetTimer(window, kTaskbarMonitorTimerId, kTaskbarMonitorIntervalMs, nullptr);
+                        }
+                    } else if (m_taskbarMonitorFast && ++m_taskbarStartupSearchPasses >= 150) {
+                        m_taskbarMonitorFast = false;
+                        SetTimer(window, kTaskbarMonitorTimerId, kTaskbarMonitorSlowIntervalMs, nullptr);
                     }
-                } else if (m_taskbarMonitorFast && ++m_taskbarStartupSearchPasses >= 150) {
-                    m_taskbarMonitorFast = false;
-                    SetTimer(window, kTaskbarMonitorTimerId, kTaskbarMonitorSlowIntervalMs, nullptr);
                 }
             } else if (MaintainNativeTaskbarSuppression()) {
                 m_taskbarMonitorQuietPasses = 0;
@@ -4218,7 +4302,11 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
 
     default:
         if (m_taskbarCreatedMessage != 0 && message == m_taskbarCreatedMessage) {
-            HideTaskbar();
+            if (IsExclusiveFullscreenShellDeferActive()) {
+                m_deferredTaskbarSuppressAfterFullscreen = true;
+            } else {
+                HideTaskbar();
+            }
             return 0;
         }
         break;
@@ -4824,9 +4912,12 @@ void DockApp::PositionOverlayWindows() {
         // One DWM round-trip for both windows instead of two: DeferWindowPos
         // batches the topmost renderer + layered input moves atomically.
         // NOREDRAW + NOCOPYBITS: frames come from the D3D present, so GDI
-        // invalidation and bit-shifting on move are pure overhead.
-        constexpr UINT kMoveFlags =
-            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW | SWP_NOCOPYBITS;
+        // invalidation and bit-shifting on move are pure overhead. While
+        // Hidden, keep SWP_NOZORDER so off-screen dock HWNDs never re-assert
+        // HWND_TOPMOST through DWM (e.g. during exclusive fullscreen switches).
+        const UINT moveFlags =
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW | SWP_NOCOPYBITS |
+            (m_visibility == VisibilityState::Hidden ? SWP_NOZORDER : 0U);
         ProfileScope moveScope("PositionOverlayWindows::Move");
         bool positioned = false;
         // Input HWND last + HWND_TOPMOST so it sits above the DComp renderer.
@@ -4834,10 +4925,10 @@ void DockApp::PositionOverlayWindows() {
         // input and RegisterDragDrop (divider handling already lives on input).
         if (HDWP batch = BeginDeferWindowPos(m_inputWindow != nullptr ? 2 : 1)) {
             if (DeferWindowPos(batch, m_window, HWND_TOPMOST, m_windowX, renderY, width,
-                    renderH, kMoveFlags) != nullptr &&
+                    renderH, moveFlags) != nullptr &&
                 (m_inputWindow == nullptr ||
                     DeferWindowPos(batch, m_inputWindow, HWND_TOPMOST, m_windowX, m_currentY,
-                        width, height, kMoveFlags) != nullptr) &&
+                        width, height, moveFlags) != nullptr) &&
                 EndDeferWindowPos(batch) != FALSE) {
                 positioned = true;
             }
@@ -4845,11 +4936,11 @@ void DockApp::PositionOverlayWindows() {
         if (!positioned) {
             // Batch unavailable: fall back to direct moves (previous behavior).
             if (SetWindowPos(m_window, HWND_TOPMOST, m_windowX, renderY, width, renderH,
-                    kMoveFlags) == FALSE) {
+                    moveFlags) == FALSE) {
                 Log(L"Could not position the renderer window.");
             } else if (m_inputWindow != nullptr &&
                 SetWindowPos(m_inputWindow, HWND_TOPMOST, m_windowX, m_currentY, width, height,
-                    kMoveFlags) == FALSE) {
+                    moveFlags) == FALSE) {
                 Log(L"Could not position the dock input window.");
             }
         }
@@ -4897,6 +4988,8 @@ void DockApp::ScheduleResumeZOrderReassert() {
 
 namespace {
 
+bool IsDesktopLauncherWindow(HWND window) noexcept;
+
 constexpr size_t kMaxWakeLayoutWindows = 512;
 
 BOOL CALLBACK CollectWakeLayoutWindow(HWND window, LPARAM parameter) {
@@ -4918,8 +5011,11 @@ BOOL CALLBACK CollectWakeLayoutWindow(HWND window, LPARAM parameter) {
         return TRUE;
     }
     wchar_t className[64]{};
-    GetClassNameW(window, className, static_cast<int>(std::size(className)));
-    if (wake_policy::IsShellWorkAreaWindowClass(className)) {
+    const int classLen = GetClassNameW(window, className, static_cast<int>(std::size(className)));
+    const std::wstring_view classView(
+        className, classLen > 0 ? static_cast<size_t>(classLen) : 0U);
+    if (wake_policy::IsShellWorkAreaWindowClass(classView) ||
+        (active_dock_policy::IsGameWindowClass(classView) && !IsDesktopLauncherWindow(window))) {
         return TRUE;
     }
     windows->emplace_back(window, IsZoomed(window) != FALSE);
@@ -5104,6 +5200,11 @@ void DockApp::ClearWakeLayout() noexcept {
 
 void DockApp::RepairWakeLayoutPass() {
     if (!m_taskbarHidden) {
+        ClearWakeLayout();
+        return;
+    }
+    if (IsExclusiveFullscreenShellDeferActive()) {
+        m_deferredTaskbarSuppressAfterFullscreen = true;
         ClearWakeLayout();
         return;
     }
@@ -6713,31 +6814,50 @@ void DockApp::SyncBoostDockQuiesce(
     active_dock_policy::ForegroundWindowSnapshot localSnapshot{};
     bool fullscreenGame = false;
     bool cursorClipped = false;
-    if (m_boostActive) {
-        if (preCaptured != nullptr) {
-            fullscreenGame = preCapturedFullscreen;
-            cursorClipped = preCaptured->cursorClippedToWindow;
-        } else {
+    bool d3dFullscreen = false;
+    bool anyTempMode = !m_temporaryFullscreenMonitors.empty();
+    if (preCaptured != nullptr) {
+        fullscreenGame = preCapturedFullscreen;
+        cursorClipped = preCaptured->cursorClippedToWindow;
+        d3dFullscreen = preCaptured->d3dFullscreen;
+    } else {
+        QUERY_USER_NOTIFICATION_STATE state{};
+        if (SHQueryUserNotificationState(&state) == S_OK) {
+            d3dFullscreen = state == QUNS_RUNNING_D3D_FULL_SCREEN;
+        }
+        if (m_boostActive || d3dFullscreen || anyTempMode ||
+            m_mouseHookSuspendedForExclusiveFullscreen) {
             fullscreenGame = IsForegroundAppFullscreen(nullptr, &localSnapshot);
             cursorClipped = localSnapshot.cursorClippedToWindow;
+            d3dFullscreen = d3dFullscreen || localSnapshot.d3dFullscreen;
         }
     }
-    const bool shouldSuspendHook = perf_boost_policy::ShouldSuspendMouseHookForBoost(
+    const bool exclusiveFsActive = d3dFullscreen || (anyTempMode && fullscreenGame);
+    const bool shouldSuspendForBoost = perf_boost_policy::ShouldSuspendMouseHookForBoost(
         m_boostActive, fullscreenGame, cursorClipped,
         m_visibility != VisibilityState::Hidden, IsOverflowOpen(), IsSearchOpen());
-    if (shouldSuspendHook && !m_mouseHookSuspendedForBoost) {
-        m_mouseHookSuspendedForBoost = true;
+    const bool shouldSuspendForExclusiveFs =
+        active_dock_policy::ShouldSuspendMouseHookForExclusiveFullscreen(
+            exclusiveFsActive, m_cachedMonitors.size() <= 1U, cursorClipped,
+            m_visibility != VisibilityState::Hidden, IsOverflowOpen(), IsSearchOpen());
+    const bool wasSuspended =
+        m_mouseHookSuspendedForBoost || m_mouseHookSuspendedForExclusiveFullscreen;
+    const bool wantSuspended = shouldSuspendForBoost || shouldSuspendForExclusiveFs;
+    m_mouseHookSuspendedForBoost = shouldSuspendForBoost;
+    m_mouseHookSuspendedForExclusiveFullscreen = shouldSuspendForExclusiveFs;
+    if (wantSuspended && !wasSuspended) {
         if (m_mouseHook != nullptr) {
             UnhookWindowsHookEx(m_mouseHook);
             m_mouseHook = nullptr;
         }
         SyncCursorWatchInterval();
-        Log(L"Boost: suspended WH_MOUSE_LL during fullscreen cursor-clipped game.");
-    } else if (!shouldSuspendHook && m_mouseHookSuspendedForBoost) {
-        m_mouseHookSuspendedForBoost = false;
+        Log(shouldSuspendForBoost
+            ? L"Boost: suspended WH_MOUSE_LL during fullscreen cursor-clipped game."
+            : L"Suspended WH_MOUSE_LL during exclusive fullscreen.");
+    } else if (!wantSuspended && wasSuspended) {
         EnsureMouseHook();
         SyncCursorWatchInterval();
-        Log(L"Boost: restored WH_MOUSE_LL.");
+        Log(L"Restored WH_MOUSE_LL.");
     }
     m_boostSession.dockQuiesced = m_mouseHookSuspendedForBoost || m_boostActive;
 }
@@ -11562,6 +11682,7 @@ void DockApp::RefreshDisplayTopologyCache() noexcept {
     m_fgBorderlessValid = false;
     m_searchHotkeyLastMonitor = nullptr;
     m_searchHotkeyLastMonitorRect = {};
+    RefreshTemporaryFullscreenMonitors(false);
     UpdatePillScreenBounds();
 }
 
@@ -11787,6 +11908,10 @@ void DockApp::BeginShow() {
         // downward; this reveal owns the animation from here.
         m_visibility = VisibilityState::Hidden;
     }
+    if (m_layoutDirtyAfterExclusiveFullscreen) {
+        m_layoutDirtyAfterExclusiveFullscreen = false;
+        RebuildLayout(true);
+    }
     CatchUpHiddenCatalog();
 
     // Fresh desktop under the dock before the first painted frame. The prior
@@ -11807,7 +11932,9 @@ void DockApp::BeginShow() {
     // needs the backdrop above.
     m_visibility = VisibilityState::Showing;
     // Park the renderer over the slide before it is shown, so capture sees the
-    // reveal instead of a moving HWND.
+    // reveal instead of a moving HWND. Clear the position cache because hidden
+    // moves keep SWP_NOZORDER; showing must re-assert HWND_TOPMOST.
+    m_overlayPosValid = false;
     PositionOverlayWindows();
     ShowWindow(m_window, SW_SHOWNOACTIVATE);
     ShowWindow(m_inputWindow, SW_SHOWNOACTIVATE);
@@ -14891,6 +15018,15 @@ bool DockApp::ExpandPrimaryWorkArea(bool notify) {
         m_primaryBounds.bottom <= m_primaryBounds.top) {
         return false;
     }
+    if (IsExclusiveFullscreenShellDeferActive(false)) {
+        m_deferredTaskbarSuppressAfterFullscreen = true;
+        return false;
+    }
+    RECT livePrimary{};
+    if (!MonitorRect(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), livePrimary) ||
+        !RectsEqual(livePrimary, m_primaryBounds)) {
+        return false;
+    }
 
     RECT work{};
     if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0) == FALSE) {
@@ -15110,6 +15246,81 @@ void DockApp::EnsureFullscreenClaimWindows() {
     }
 }
 
+void DockApp::SuspendFullscreenClaimWindowsForExclusiveFullscreen() noexcept {
+    // Hide the invisible full-monitor claim HWNDs without sending synchronous
+    // ITaskbarList2 COM RPCs to Explorer during a fullscreen mode switch, so
+    // stale native-res claim windows never overlap a 4:3 exclusive display or
+    // spill onto an adjacent monitor.
+    for (FullscreenClaim& claim : m_fullscreenClaims) {
+        if (claim.window != nullptr && IsWindowVisible(claim.window) != FALSE) {
+            ShowWindow(claim.window, SW_HIDE);
+        }
+    }
+}
+
+void DockApp::SnapHideForExclusiveFullscreen() {
+    const bool hadUiOpen = m_visibility != VisibilityState::Hidden ||
+        IsOverflowOpen() || IsDockSettingsOpen() || IsContextMenuOpen() ||
+        m_hoverLabelIcon >= 0;
+    if (!hadUiOpen) {
+        if (m_rendererInitialized && !IsSearchOpen()) {
+            m_renderer.ReleaseHiddenResources();
+        }
+        return;
+    }
+    ++m_showSessionId;
+    ++m_refreshGeneration;
+    m_renderQueued = false;
+    StopShellFlyoutWatch();
+    CancelDeferredRefresh();
+    if (GetCapture() == m_inputWindow) {
+        ReleaseCapture();
+    }
+    ClearPressState();
+    m_dropPresentPending = false;
+    HideDragGhost();
+    HideHoverLabel();
+    ClearHoverLabelCache(true);
+    ReleaseLayerPresentDib(m_hoverLabelDib);
+    if (IsOverflowOpen()) {
+        BeginOverflowHide(false);
+    }
+    if (IsDockSettingsOpen()) {
+        CloseDockSettings();
+    }
+    if (IsContextMenuOpen()) {
+        CloseContextMenu();
+    }
+    StopBackdropTimer();
+    StopTrayTimer();
+    StopGlint();
+    m_visibility = VisibilityState::Hidden;
+    m_currentY = m_hiddenY;
+    if (m_inputWindow != nullptr) {
+        ShowWindow(m_inputWindow, SW_HIDE);
+    }
+    if (m_window != nullptr) {
+        ShowWindow(m_window, SW_HIDE);
+    }
+    m_overlayPosValid = false;
+    if (m_rendererInitialized && !IsSearchOpen()) {
+        m_renderer.ReleaseHiddenResources();
+    }
+    StartRefreshTimer();
+    SyncCursorWatchInterval();
+}
+
+void DockApp::ResumeDeferredFullscreenWorkIfReady() {
+    if (m_layoutDirtyAfterExclusiveFullscreen) {
+        m_layoutDirtyAfterExclusiveFullscreen = false;
+        RebuildLayout(true);
+    }
+    if (m_deferredTaskbarSuppressAfterFullscreen && !m_shellFlyoutHold) {
+        m_deferredTaskbarSuppressAfterFullscreen = false;
+        SuppressNativeTaskbar();
+    }
+}
+
 void DockApp::DestroyFullscreenClaimWindows() noexcept {
     for (FullscreenClaim& claim : m_fullscreenClaims) {
         if (m_taskbarList2 != nullptr && claim.window != nullptr) {
@@ -15235,6 +15446,17 @@ bool DockApp::MaintainNativeTaskbarSuppression() {
         return true;
     }
 
+    if (IsExclusiveFullscreenShellDeferActive()) {
+        m_deferredTaskbarSuppressAfterFullscreen = true;
+        SuspendFullscreenClaimWindowsForExclusiveFullscreen();
+        return false;
+    }
+    if (m_deferredTaskbarSuppressAfterFullscreen) {
+        m_deferredTaskbarSuppressAfterFullscreen = false;
+        SuppressNativeTaskbar();
+        return true;
+    }
+
     bool corrected = false;
     const UINT taskbarState = GetTaskbarAppBarState();
     if ((taskbarState & ABS_AUTOHIDE) != 0) {
@@ -15304,7 +15526,7 @@ void DockApp::StopCursorWatch() noexcept {
 
 void DockApp::EnsureMouseHook() noexcept {
     if (m_mouseHook != nullptr || m_instance == nullptr || m_sessionLocked ||
-        m_mouseHookSuspendedForBoost) {
+        m_mouseHookSuspendedForBoost || m_mouseHookSuspendedForExclusiveFullscreen) {
         return;
     }
     m_mouseHookEpoch.fetch_add(1, std::memory_order_relaxed);
@@ -15333,7 +15555,7 @@ UINT DockApp::DesiredCursorWatchIntervalMs() const noexcept {
     // return 0: no timer — hot-zone entry arrives via the hook; FG changes
     // arrive via WinEvent.
     if (m_visibility == VisibilityState::Hidden) {
-        if (m_mouseHookSuspendedForBoost) {
+        if (m_mouseHookSuspendedForBoost || m_mouseHookSuspendedForExclusiveFullscreen) {
             return kCursorWatchHiddenIntervalMs;
         }
         if (m_mouseHook == nullptr || IsElevatedForeground() ||
@@ -16025,12 +16247,103 @@ bool DockApp::IsForegroundAppFullscreenAt(POINT cursor) const noexcept {
         snapshot, cursorOnForegroundMonitor);
 }
 
+void DockApp::RefreshTemporaryFullscreenMonitors(bool hasFullscreenOrGameForeground) noexcept {
+    m_temporaryFullscreenMonitors.clear();
+    const bool isRemote = GetSystemMetrics(SM_REMOTESESSION) != 0;
+    for (const auto& [monitor, bounds] : m_cachedMonitors) {
+        static_cast<void>(bounds);
+        MONITORINFOEXW info{};
+        info.cbSize = sizeof(info);
+        if (GetMonitorInfoW(monitor, &info) == FALSE) {
+            continue;
+        }
+        DEVMODEW currentMode{};
+        currentMode.dmSize = sizeof(currentMode);
+        DEVMODEW registryMode{};
+        registryMode.dmSize = sizeof(registryMode);
+        const bool currentOk =
+            EnumDisplaySettingsExW(info.szDevice, ENUM_CURRENT_SETTINGS, &currentMode, 0) != FALSE;
+        const bool registryOk =
+            EnumDisplaySettingsExW(info.szDevice, ENUM_REGISTRY_SETTINGS, &registryMode, 0) != FALSE;
+        if (!currentOk || !registryOk || currentMode.dmPelsWidth == 0 ||
+            currentMode.dmPelsHeight == 0 || registryMode.dmPelsWidth == 0 ||
+            registryMode.dmPelsHeight == 0) {
+            continue;
+        }
+        const std::wstring_view deviceName(info.szDevice);
+        const bool matchesRegistry =
+            currentMode.dmPelsWidth == registryMode.dmPelsWidth &&
+            currentMode.dmPelsHeight == registryMode.dmPelsHeight;
+        bool sawMatch = std::ranges::any_of(m_registryMatchedDisplayDevices,
+            [deviceName](const std::wstring& known) {
+                return active_dock_policy::EqualsIgnoreCaseAscii(known, deviceName);
+            });
+        if (matchesRegistry && !isRemote && !sawMatch) {
+            if (m_registryMatchedDisplayDevices.size() < 32U) {
+                try {
+                    m_registryMatchedDisplayDevices.emplace_back(deviceName);
+                } catch (...) {
+                }
+            }
+            sawMatch = true;
+        }
+        active_dock_policy::DisplayModeMatchInput input{};
+        input.valid = true;
+        input.isRemoteSession = isRemote;
+        input.currentWidth = currentMode.dmPelsWidth;
+        input.currentHeight = currentMode.dmPelsHeight;
+        input.registryWidth = registryMode.dmPelsWidth;
+        input.registryHeight = registryMode.dmPelsHeight;
+        input.sawRegistryMatchOnDesktop = sawMatch;
+        input.hasFullscreenOrGameForeground = hasFullscreenOrGameForeground;
+        if (active_dock_policy::IsTemporaryFullscreenDisplayMode(input)) {
+            try {
+                m_temporaryFullscreenMonitors.push_back(monitor);
+            } catch (...) {
+            }
+        }
+    }
+}
+
+bool DockApp::IsMonitorInTemporaryFullscreenMode(HMONITOR monitor) const noexcept {
+    if (monitor == nullptr) {
+        return false;
+    }
+    return std::ranges::find(m_temporaryFullscreenMonitors, monitor) !=
+        m_temporaryFullscreenMonitors.end();
+}
+
+bool DockApp::IsExclusiveFullscreenShellDeferActive(bool refreshDisplayModes,
+    bool* d3dFullscreenOut, bool* anyTempModeOut) noexcept {
+    bool d3dFullscreen = false;
+    QUERY_USER_NOTIFICATION_STATE state{};
+    if (SHQueryUserNotificationState(&state) == S_OK) {
+        d3dFullscreen = state == QUNS_RUNNING_D3D_FULL_SCREEN;
+    }
+    if (refreshDisplayModes) {
+        const bool fgFullscreenOrGame = d3dFullscreen || IsForegroundBorderlessFullscreen();
+        RefreshTemporaryFullscreenMonitors(fgFullscreenOrGame);
+    }
+    const bool anyTempMode = !m_temporaryFullscreenMonitors.empty();
+    if (d3dFullscreenOut != nullptr) {
+        *d3dFullscreenOut = d3dFullscreen;
+    }
+    if (anyTempModeOut != nullptr) {
+        *anyTempModeOut = anyTempMode;
+    }
+    return active_dock_policy::ShouldDeferShellWorkAreaForFullscreen(anyTempMode, d3dFullscreen);
+}
+
 bool DockApp::IsForegroundBorderlessFullscreenAt(POINT cursor) const noexcept {
+    const HMONITOR cursorMon = MonitorAtPoint(cursor);
+    if (IsMonitorInTemporaryFullscreenMode(cursorMon)) {
+        return true;
+    }
     HMONITOR monitor = nullptr;
     if (!IsForegroundBorderlessFullscreen(&monitor)) {
         return false;
     }
-    return MonitorAtPoint(cursor) == monitor;
+    return cursorMon == monitor;
 }
 
 void DockApp::SyncSearchHotkeyForFullscreen() noexcept {

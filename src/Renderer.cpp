@@ -2140,6 +2140,10 @@ DWORD WINAPI ScreenSampleThread(void*) noexcept {
                 return 0;
             }
             if (message.message == WM_DISPLAYCHANGE || message.message == WM_DPICHANGED) {
+                if (message.message == WM_DISPLAYCHANGE && g_magnifier.host != nullptr &&
+                    IsWindowVisible(g_magnifier.host) != FALSE) {
+                    ShowWindow(g_magnifier.host, SW_HIDE);
+                }
                 g_magnifier.placed = false;
                 g_magnifier.filterCount = -1;
             }
