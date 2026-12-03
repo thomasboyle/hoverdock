@@ -5572,15 +5572,49 @@ void DockApp::PaintOverflowFansFast(int singleDirtyCard, bool rebuildStrip) {
                 rowBytes);
         }
     }
+    RECT presentDirty = dirty;
     if (m_qsFanCurveDragPoint < 0) {
         POINT cursor{};
         if (GetCursorPos(&cursor) != FALSE && ScreenToClient(m_overflowWindow, &cursor) != FALSE &&
             PtInRect(&dirty, cursor) != FALSE) {
+            if (m_overflowHoverDirtyValid) {
+                if (m_overflowHoverDirty.left < dirty.left || m_overflowHoverDirty.top < dirty.top ||
+                    m_overflowHoverDirty.right > dirty.right || m_overflowHoverDirty.bottom > dirty.bottom) {
+                    if (m_overflowBaseBits.size() == m_overflowPresentBits.size()) {
+                        const LONG rLeft = std::max(0L, m_overflowHoverDirty.left);
+                        const LONG rTop = std::max(0L, m_overflowHoverDirty.top);
+                        const LONG rRight = std::min(static_cast<LONG>(width), m_overflowHoverDirty.right);
+                        const LONG rBottom = std::min(static_cast<LONG>(height), m_overflowHoverDirty.bottom);
+                        if (rRight > rLeft && rBottom > rTop) {
+                            const size_t restoreBytes = static_cast<size_t>(rRight - rLeft) * 4U;
+                            for (LONG y = rTop; y < rBottom; ++y) {
+                                const size_t offset =
+                                    (static_cast<size_t>(y) * static_cast<size_t>(width) +
+                                     static_cast<size_t>(rLeft)) * 4U;
+                                std::memcpy(m_overflowPresentBits.data() + offset,
+                                    m_overflowBaseBits.data() + offset, restoreBytes);
+                            }
+                            presentDirty.left = std::min(presentDirty.left, rLeft);
+                            presentDirty.top = std::min(presentDirty.top, rTop);
+                            presentDirty.right = std::max(presentDirty.right, rRight);
+                            presentDirty.bottom = std::max(presentDirty.bottom, rBottom);
+                        }
+                    }
+                }
+                m_overflowHoverDirtyValid = false;
+            }
             m_overflowHover = OverflowHitIndex(cursor);
             if (m_overflowHover >= 0 && static_cast<size_t>(m_overflowHover) < m_overflowHits.size()) {
                 const TrayFlyoutHit& h = m_overflowHits[static_cast<size_t>(m_overflowHover)];
                 if (h.bounds.top >= dirty.top && h.bounds.bottom <= dirty.bottom) {
                     ApplyOverflowHoverHighlight(m_overflowPresentBits.data(), width, height, h);
+                    const RECT hoverBounds = OverflowHoverBounds(h);
+                    m_overflowHoverDirty = RECT{
+                        std::max(0L, hoverBounds.left - 8L),
+                        std::max(0L, hoverBounds.top - 8L),
+                        std::min(static_cast<LONG>(width), hoverBounds.right + 8L),
+                        std::min(static_cast<LONG>(height), hoverBounds.bottom + 8L)};
+                    m_overflowHoverDirtyValid = true;
                 }
             }
         }
@@ -5588,7 +5622,7 @@ void DockApp::PaintOverflowFansFast(int singleDirtyCard, bool rebuildStrip) {
 
     if (!PresentLayeredBits(m_overflowWindow, origin, m_overflowPresentSize.cx,
             m_overflowPresentSize.cy, m_overflowPresentBits.data(), m_overflowPresentBits.size(),
-            m_overflowLayerDib, &dirty)) {
+            m_overflowLayerDib, &presentDirty)) {
         return;
     }
     if (!IsWindowVisible(m_overflowWindow)) {

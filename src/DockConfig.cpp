@@ -1206,6 +1206,7 @@ bool DockConfig::Load() {
     m_revealDurationMs = dockconfig::kDefaultRevealDurationMs;
     m_lightPanels = false;
     m_handsFree = true;
+    m_windowPreviews = true;
     m_qsLayout.clear();
     m_fanSettings.clear();
     m_boostAutoGame = false;
@@ -1312,6 +1313,10 @@ bool DockConfig::Load() {
         const auto handsFree = dockSection->second.find(L"handsfree");
         if (handsFree != dockSection->second.end()) {
             m_handsFree = ParseBoolean(handsFree->second);
+        }
+        const auto windowPreviews = dockSection->second.find(L"windowpreviews");
+        if (windowPreviews != dockSection->second.end()) {
+            m_windowPreviews = ParseBoolean(windowPreviews->second);
         }
         const auto qsLayout = dockSection->second.find(L"quicksettingslayout");
         if (qsLayout != dockSection->second.end()) {
@@ -1440,6 +1445,7 @@ bool DockConfig::Save() const {
     contents << L"RevealDurationMs=" << m_revealDurationMs << L"\n";
     contents << L"LightPanels=" << (m_lightPanels ? L"1" : L"0") << L"\n";
     contents << L"HandsFree=" << (m_handsFree ? L"1" : L"0") << L"\n";
+    contents << L"WindowPreviews=" << (m_windowPreviews ? L"1" : L"0") << L"\n";
     if (!m_qsLayout.empty()) {
         contents << L"QuickSettingsLayout=" << dockconfig::SanitizeIniValue(m_qsLayout) << L"\n";
     }
@@ -1624,6 +1630,14 @@ void DockConfig::SetHandsFree(bool enabled) noexcept {
     m_handsFree = enabled;
 }
 
+bool DockConfig::WindowPreviews() const noexcept {
+    return m_windowPreviews;
+}
+
+void DockConfig::SetWindowPreviews(bool enabled) noexcept {
+    m_windowPreviews = enabled;
+}
+
 const std::wstring& DockConfig::QsLayout() const noexcept {
     return m_qsLayout;
 }
@@ -1744,6 +1758,7 @@ void DockConfig::SetDefaults() {
     m_revealDurationMs = dockconfig::kDefaultRevealDurationMs;
     m_lightPanels = false;
     m_handsFree = true;
+    m_windowPreviews = true;
     m_qsLayout.clear();
     m_fanSettings.clear();
     m_boostAutoGame = false;

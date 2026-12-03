@@ -2693,6 +2693,34 @@ LRESULT CALLBACK DockApp::HoverLabelWindowProcedure(HWND window, UINT message, W
     }
 }
 
+LRESULT CALLBACK DockApp::HoverPreviewWindowProcedure(HWND window, UINT message, WPARAM wParam,
+    LPARAM lParam) {
+    switch (message) {
+    case WM_NCHITTEST:
+        return HTTRANSPARENT;
+
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(window, &ps);
+        if (dc != nullptr) {
+            SetDCBrushColor(dc, RGB(32, 32, 36));
+            FillRect(dc, &ps.rcPaint, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        }
+        EndPaint(window, &ps);
+        return 0;
+    }
+
+    default:
+        return DefWindowProcW(window, message, wParam, lParam);
+    }
+}
+
 LRESULT CALLBACK DockApp::DragGhostWindowProcedure(HWND window, UINT message, WPARAM wParam,
     LPARAM lParam) {
     switch (message) {
@@ -4602,8 +4630,44 @@ void DockApp::CreateHoverLabelWindow() {
         0, 0, 1, 1, nullptr, nullptr, m_instance, nullptr);
     if (m_hoverLabelWindow == nullptr) {
         Log(L"Could not create the hover label window.");
-    } else if (m_rendererInitialized) {
+        return;
+    }
+    if (m_rendererInitialized) {
         m_renderer.SetHoverLabelWindow(m_hoverLabelWindow);
+    }
+
+    // DWM thumbnails require a non-layered top-level window. Own it by the
+    // card window so it always stays above the frosted card frame in z-order.
+    const wchar_t hoverPreviewClassName[] = L"LiquidGlassDockHoverPreview";
+    WNDCLASSEXW hoverPreviewClass{sizeof(hoverPreviewClass)};
+    hoverPreviewClass.lpfnWndProc = &DockApp::HoverPreviewWindowProcedure;
+    hoverPreviewClass.hInstance = m_instance;
+    hoverPreviewClass.lpszClassName = hoverPreviewClassName;
+    if (RegisterClassExW(&hoverPreviewClass) == 0 &&
+        GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        Log(L"Could not register the hover preview window class.");
+        return;
+    }
+
+    constexpr DWORD previewExStyle =
+        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_TOPMOST;
+    m_hoverPreviewWindow = CreateWindowExW(previewExStyle, hoverPreviewClassName, L"", WS_POPUP,
+        0, 0, 1, 1, m_hoverLabelWindow, nullptr, m_instance, nullptr);
+    if (m_hoverPreviewWindow == nullptr) {
+        Log(L"Could not create the hover preview window.");
+        return;
+    }
+    EnsureWindowCapturable(m_hoverPreviewWindow);
+    const DWORD corner = DWMWCP_ROUNDSMALL;
+    DwmSetWindowAttribute(
+        m_hoverPreviewWindow, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+    const DWORD backdrop = DWMSBT_NONE;
+    DwmSetWindowAttribute(
+        m_hoverPreviewWindow, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
+    const COLORREF border = DWMWA_COLOR_NONE;
+    DwmSetWindowAttribute(m_hoverPreviewWindow, DWMWA_BORDER_COLOR, &border, sizeof(border));
+    if (m_rendererInitialized) {
+        m_renderer.SetHoverPreviewWindow(m_hoverPreviewWindow);
     }
 }
 
@@ -4639,12 +4703,20 @@ HFONT DockApp::HoverLabelFont() {
 }
 
 void DockApp::DestroyHoverLabelWindow() {
+    HideHoverPreview();
     ClearHoverLabelCache(true);
     ReleaseLayerPresentDib(m_hoverLabelDib);
     m_hoverLabelVisible = false;
     m_hoverLabelScreenBounds = {};
     if (m_rendererInitialized) {
+        m_renderer.SetHoverPreviewWindow(nullptr);
         m_renderer.SetHoverLabelWindow(nullptr);
+    }
+    if (m_hoverPreviewWindow != nullptr) {
+        if (DestroyWindow(m_hoverPreviewWindow) == FALSE) {
+            Log(L"Could not destroy the hover preview window.");
+        }
+        m_hoverPreviewWindow = nullptr;
     }
     if (m_hoverLabelWindow == nullptr) {
         return;
@@ -5348,32 +5420,21 @@ void DockApp::UpdateHoverLabel(bool forceGlassRefresh) {
     }
 
     if (m_hoveredIcon == m_hoverLabelIcon && !forceGlassRefresh) {
-        // Label sits above the dock; dock HWND_TOPMOST bumps can still sink it.
-        // Re-assert topmost without re-baking glass.
-        if (m_hoverLabelWindow != nullptr && m_hoverLabelVisible) {
-            SetWindowPos(m_hoverLabelWindow, HWND_TOPMOST, 0, 0, 0, 0,
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_NOREDRAW);
+        const bool previewStale = m_hoverPreviewVisible &&
+            (m_hoverPreviewSource == nullptr || IsWindow(m_hoverPreviewSource) == FALSE);
+        if (!previewStale) {
+            // Label sits above the dock; dock HWND_TOPMOST bumps can still sink it.
+            // Re-assert topmost without re-baking glass.
+            if (m_hoverLabelWindow != nullptr && m_hoverLabelVisible) {
+                SetWindowPos(m_hoverLabelWindow, HWND_TOPMOST, 0, 0, 0, 0,
+                    SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_NOREDRAW);
+            }
+            if (m_hoverPreviewWindow != nullptr && m_hoverPreviewVisible) {
+                SetWindowPos(m_hoverPreviewWindow, HWND_TOPMOST, 0, 0, 0, 0,
+                    SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_NOREDRAW);
+            }
+            return;
         }
-        return;
-    }
-
-    std::wstring text;
-    if (IsTrashRenderIndex(m_hoveredIcon)) {
-        text = TrashHoverText();
-    } else if (IsWeatherRenderIndex(m_hoveredIcon)) {
-        const WeatherService::Snapshot snap = m_weather.GetSnapshot();
-        text = snap.tip.empty() ? L"Weather" : snap.tip;
-    } else if (IsTrayRenderIndex(m_hoveredIcon)) {
-        text = SystemTray::LabelForSlot(m_iconRenderData[static_cast<size_t>(m_hoveredIcon)].traySlot,
-            m_tray.Status());
-    } else if (static_cast<size_t>(m_hoveredIcon) < m_displayApps.size()) {
-        text = WindowCatalog::DisplayNameForApp(
-            m_displayApps[static_cast<size_t>(m_hoveredIcon)].app,
-            m_displayApps[static_cast<size_t>(m_hoveredIcon)].runningWindow);
-    }
-    if (text.empty() || text.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
-        HideHoverLabel();
-        return;
     }
 
     const UINT dpi = GetDpiForWindow(m_window);
@@ -5398,6 +5459,42 @@ void DockApp::UpdateHoverLabel(bool forceGlassRefresh) {
     const LONG gap = GreaterOf(4L, static_cast<LONG>(std::lround(8.0F * scale)));
     const LONG shadowMargin = DockShadowMarginPx(scale);
     const LONG glassTop = dockScreen.top + shadowMargin;
+
+    const bool isAppIcon = !IsTrashRenderIndex(m_hoveredIcon) &&
+        !IsWeatherRenderIndex(m_hoveredIcon) && !IsTrayRenderIndex(m_hoveredIcon) &&
+        static_cast<size_t>(m_hoveredIcon) < m_displayApps.size();
+    if (isAppIcon) {
+        const DisplayApp& displayApp = m_displayApps[static_cast<size_t>(m_hoveredIcon)];
+        const bool isSpecialOrLayout = IsSpecialDockTarget(displayApp.app.target) ||
+            IsLayoutOnlyTarget(displayApp.app.target);
+        if (hover_preview_policy::ShouldShowWindowPreview(m_config.WindowPreviews(), true,
+                isSpecialOrLayout, displayApp.runningWindow != nullptr)) {
+            const LONG iconCenterX = iconTopLeft.x + (iconBottomRight.x - iconTopLeft.x) / 2L;
+            if (TryShowHoverPreview(displayApp, scale, iconCenterX, glassTop)) {
+                return;
+            }
+        }
+    }
+    HideHoverPreview();
+
+    std::wstring text;
+    if (IsTrashRenderIndex(m_hoveredIcon)) {
+        text = TrashHoverText();
+    } else if (IsWeatherRenderIndex(m_hoveredIcon)) {
+        const WeatherService::Snapshot snap = m_weather.GetSnapshot();
+        text = snap.tip.empty() ? L"Weather" : snap.tip;
+    } else if (IsTrayRenderIndex(m_hoveredIcon)) {
+        text = SystemTray::LabelForSlot(m_iconRenderData[static_cast<size_t>(m_hoveredIcon)].traySlot,
+            m_tray.Status());
+    } else if (static_cast<size_t>(m_hoveredIcon) < m_displayApps.size()) {
+        text = WindowCatalog::DisplayNameForApp(
+            m_displayApps[static_cast<size_t>(m_hoveredIcon)].app,
+            m_displayApps[static_cast<size_t>(m_hoveredIcon)].runningWindow);
+    }
+    if (text.empty() || text.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        HideHoverLabel();
+        return;
+    }
 
     HFONT font = HoverLabelFont();
     if (dpi != m_hoverLabelCacheDpi || m_hoverLabelFontPx != m_hoverLabelCacheFontPx) {
@@ -5602,10 +5699,278 @@ void DockApp::ClearHoverLabelCache(bool releaseScratch) noexcept {
         m_hoverLabelCoverage.shrink_to_fit();
         m_hoverLabelShadow.clear();
         m_hoverLabelShadow.shrink_to_fit();
+        m_hoverPreviewCardBits.clear();
+        m_hoverPreviewCardBits.shrink_to_fit();
     }
 }
 
+void DockApp::HideHoverPreview() noexcept {
+    if (m_hoverPreviewThumb != nullptr) {
+        DwmUnregisterThumbnail(m_hoverPreviewThumb);
+        m_hoverPreviewThumb = nullptr;
+    }
+    m_hoverPreviewSource = nullptr;
+    if (!m_hoverPreviewVisible) {
+        return;
+    }
+    m_hoverPreviewVisible = false;
+    if (m_hoverPreviewWindow != nullptr) {
+        ShowWindow(m_hoverPreviewWindow, SW_HIDE);
+    }
+}
+
+bool DockApp::RasterizeHoverPreviewCard(const std::wstring& title,
+    const hover_preview_policy::HoverPreviewLayout& layout, float scale, uint8_t* bits) {
+    HFONT font = HoverLabelFont();
+    if (font == nullptr || bits == nullptr || !layout.valid ||
+        layout.outerWidth <= 0 || layout.outerHeight <= 0) {
+        return false;
+    }
+    const LONG outerW = layout.outerWidth;
+    const LONG outerH = layout.outerHeight;
+    const size_t pixelCount = static_cast<size_t>(outerW) * static_cast<size_t>(outerH);
+    m_hoverLabelCoverage.resize(pixelCount);
+
+    const float originX = static_cast<float>(layout.shadow);
+    const float originY = static_cast<float>(layout.shadow);
+    const float cardW = static_cast<float>(layout.cardWidth);
+    const float bodyH = static_cast<float>(layout.bodyHeight);
+    const float cornerR = static_cast<float>(layout.cornerRadius);
+    const float tailH = static_cast<float>(layout.tailHeight);
+    const float tailBase = static_cast<float>(layout.tailBase);
+    for (LONG y = 0; y < outerH; ++y) {
+        float* const covRow =
+            m_hoverLabelCoverage.data() + static_cast<size_t>(y) * static_cast<size_t>(outerW);
+        const float localY = static_cast<float>(y) + 0.5F - originY;
+        for (LONG x = 0; x < outerW; ++x) {
+            const float localX = static_cast<float>(x) + 0.5F - originX;
+            covRow[x] = hover_preview_policy::HoverPreviewCardCoverage(
+                localX, localY, cardW, bodyH, cornerR, layout.tailCenterX, tailH, tailBase);
+        }
+    }
+
+    m_hoverLabelShadow.assign(m_hoverLabelCoverage.begin(), m_hoverLabelCoverage.end());
+    const int blurRadius = std::max(3, static_cast<int>(std::lround(5.0F * scale)));
+    active_dock_policy::BoxBlurTruncated2Pass(
+        m_hoverLabelShadow.data(), SaturatedInt(outerW), SaturatedInt(outerH), blurRadius);
+
+    constexpr float kLabelC = 198.0F;
+    constexpr float kLabelAlpha = 204.0F / 255.0F;
+    constexpr float kShadowAlpha = 0.28F;
+    const LONG shadowDrop = std::max(1L, static_cast<LONG>(std::lround(2.0F * scale)));
+    for (LONG y = 0; y < outerH; ++y) {
+        for (LONG x = 0; x < outerW; ++x) {
+            const size_t index =
+                static_cast<size_t>(y) * static_cast<size_t>(outerW) + static_cast<size_t>(x);
+            const float cov = m_hoverLabelCoverage[index];
+            const LONG shadowY = y - shadowDrop;
+            const float shade = shadowY >= 0
+                ? m_hoverLabelShadow[static_cast<size_t>(shadowY) * static_cast<size_t>(outerW) +
+                      static_cast<size_t>(x)]
+                : 0.0F;
+            const float glassA = kLabelAlpha * cov;
+            const float outA = glassA + shade * kShadowAlpha * (1.0F - glassA);
+            const uint8_t c = static_cast<uint8_t>(std::lround(kLabelC * cov));
+            uint8_t* p = bits + index * 4U;
+            p[0] = c;
+            p[1] = c;
+            p[2] = c;
+            p[3] = static_cast<uint8_t>(std::lround(std::clamp(outA, 0.0F, 1.0F) * 255.0F));
+        }
+    }
+
+    SetFlyoutChromeInk(DOCK_INK_R, DOCK_INK_G, DOCK_INK_B);
+    const int widthInt = SaturatedInt(outerW);
+    const int heightInt = SaturatedInt(outerH);
+    const RECT thumbFrame{
+        layout.shadow + layout.thumbLocalX - 1L,
+        layout.shadow + layout.thumbLocalY - 1L,
+        layout.shadow + layout.thumbLocalX + layout.thumbWidth + 1L,
+        layout.shadow + layout.thumbLocalY + layout.thumbHeight + 1L,
+    };
+    FillRectPremul(bits, widthInt, heightInt, thumbFrame, 0.16F);
+
+    if (!title.empty()) {
+        const RECT headerBounds{
+            layout.shadow + layout.padX,
+            layout.shadow + layout.padTop,
+            layout.shadow + layout.cardWidth - layout.padX,
+            layout.shadow + layout.padTop + layout.headerHeight,
+        };
+        DrawFlyoutText(bits, widthInt, heightInt, headerBounds, font, title,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, 255);
+    }
+    return true;
+}
+
+bool DockApp::TryShowHoverPreview(const DisplayApp& displayApp, float scale, LONG iconCenterX,
+    LONG glassTop) {
+    if (m_hoverPreviewWindow == nullptr || m_hoverLabelWindow == nullptr) {
+        return false;
+    }
+
+    std::vector<HWND> candidates = m_windows.FindWindowsFor(displayApp.app);
+    if (candidates.empty() && displayApp.runningWindow != nullptr &&
+        IsWindow(displayApp.runningWindow) != FALSE &&
+        IsWindowVisible(displayApp.runningWindow) != FALSE) {
+        candidates.push_back(displayApp.runningWindow);
+    }
+    if (candidates.empty()) {
+        return false;
+    }
+
+    // Hide any prior preview window and unregister its thumbnail first so
+    // switching icons never flashes the new thumbnail at the old icon's rect.
+    HideHoverPreview();
+
+    const DWORD currentPid = GetCurrentProcessId();
+    HTHUMBNAIL newThumb = nullptr;
+    HWND previewSource = nullptr;
+    SIZE sourceSize{};
+    for (HWND candidate : candidates) {
+        if (candidate == nullptr || candidate == m_window || candidate == m_hoverLabelWindow ||
+            candidate == m_hoverPreviewWindow || IsWindow(candidate) == FALSE) {
+            continue;
+        }
+        DWORD pid = 0;
+        GetWindowThreadProcessId(candidate, &pid);
+        if (pid == currentPid) {
+            continue;
+        }
+        HTHUMBNAIL thumb = nullptr;
+        if (FAILED(DwmRegisterThumbnail(m_hoverPreviewWindow, candidate, &thumb)) ||
+            thumb == nullptr) {
+            continue;
+        }
+        SIZE queried{};
+        if (SUCCEEDED(DwmQueryThumbnailSourceSize(thumb, &queried)) &&
+            queried.cx > 0 && queried.cy > 0) {
+            newThumb = thumb;
+            previewSource = candidate;
+            sourceSize = queried;
+            break;
+        }
+        DwmUnregisterThumbnail(thumb);
+    }
+    if (newThumb == nullptr || previewSource == nullptr) {
+        return false;
+    }
+
+    // Ensure HoverLabelFont() is current so m_hoverLabelFontPx reflects DPI/dockScale.
+    static_cast<void>(HoverLabelFont());
+    const LONG minHeaderHeight = std::max(
+        GreaterOf(20L, static_cast<LONG>(std::lround(22.0F * scale))),
+        static_cast<LONG>(m_hoverLabelFontPx) +
+            GreaterOf(4L, static_cast<LONG>(std::lround(6.0F * scale))));
+
+    RECT monitorBounds = m_hostBounds;
+    if (active_dock_policy::RectIsEmpty(monitorBounds)) {
+        HMONITOR monitor = MonitorFromWindow(m_window, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO info{sizeof(info)};
+        if (monitor != nullptr && GetMonitorInfoW(monitor, &info) != FALSE) {
+            monitorBounds = info.rcMonitor;
+        }
+    }
+
+    const hover_preview_policy::HoverPreviewLayout layout =
+        hover_preview_policy::ComputeHoverPreviewLayout(sourceSize.cx, sourceSize.cy, scale,
+            minHeaderHeight, iconCenterX, glassTop, monitorBounds.left, monitorBounds.top,
+            monitorBounds.right, monitorBounds.bottom);
+    if (!layout.valid || layout.outerWidth <= 0 || layout.outerHeight <= 0 ||
+        layout.thumbWidth <= 0 || layout.thumbHeight <= 0) {
+        DwmUnregisterThumbnail(newThumb);
+        return false;
+    }
+
+    // Place and size the hidden host window before applying thumbnail properties
+    // so its client rect already matches rcDestination on the first shown frame.
+    SetWindowPos(m_hoverPreviewWindow, nullptr, SaturatedInt(layout.thumbScreenLeft),
+        SaturatedInt(layout.thumbScreenTop), SaturatedInt(layout.thumbWidth),
+        SaturatedInt(layout.thumbHeight), SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER);
+
+    DWM_THUMBNAIL_PROPERTIES props{};
+    props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY |
+        DWM_TNP_SOURCECLIENTAREAONLY;
+    props.rcDestination = RECT{0, 0, layout.thumbWidth, layout.thumbHeight};
+    props.opacity = 255;
+    props.fVisible = TRUE;
+    props.fSourceClientAreaOnly = FALSE;
+    if (FAILED(DwmUpdateThumbnailProperties(newThumb, &props))) {
+        DwmUnregisterThumbnail(newThumb);
+        return false;
+    }
+
+    wchar_t rawTitleBuf[256]{};
+    const int titleLen =
+        GetWindowTextW(previewSource, rawTitleBuf, static_cast<int>(std::size(rawTitleBuf)));
+    const std::wstring_view rawTitle(
+        rawTitleBuf, titleLen > 0 ? static_cast<size_t>(titleLen) : 0U);
+    const std::wstring appName = WindowCatalog::DisplayNameForApp(displayApp.app, previewSource);
+    const std::wstring title = hover_preview_policy::SelectPreviewTitle(rawTitle, appName);
+
+    const size_t cardBytes =
+        static_cast<size_t>(layout.outerWidth) * static_cast<size_t>(layout.outerHeight) * 4U;
+    m_hoverPreviewCardBits.resize(cardBytes);
+    if (!RasterizeHoverPreviewCard(title, layout, scale, m_hoverPreviewCardBits.data())) {
+        DwmUnregisterThumbnail(newThumb);
+        return false;
+    }
+
+    if (!EnsureLayerPresentDibAtLeast(m_hoverLabelDib, layout.outerWidth, layout.outerHeight) ||
+        m_hoverLabelDib.bits == nullptr || m_hoverLabelDib.dc == nullptr) {
+        DwmUnregisterThumbnail(newThumb);
+        return false;
+    }
+
+    const size_t rowBytes = static_cast<size_t>(layout.outerWidth) * 4U;
+    const size_t dstStride = static_cast<size_t>(m_hoverLabelDib.width) * 4U;
+    const uint8_t* src = m_hoverPreviewCardBits.data();
+    auto* dst = static_cast<uint8_t*>(m_hoverLabelDib.bits);
+    if (dstStride == rowBytes) {
+        std::memcpy(dst, src, cardBytes);
+    } else {
+        for (LONG y = 0; y < layout.outerHeight; ++y) {
+            std::memcpy(dst + static_cast<size_t>(y) * dstStride,
+                src + static_cast<size_t>(y) * rowBytes, rowBytes);
+        }
+    }
+
+    POINT destination{layout.outerLeft, layout.outerTop};
+    const RECT newBounds{destination.x, destination.y,
+        destination.x + layout.outerWidth, destination.y + layout.outerHeight};
+    if (m_rendererInitialized) {
+        const RECT dirtyUnion = m_hoverLabelVisible
+            ? active_dock_policy::UnionRects(m_hoverLabelScreenBounds, newBounds)
+            : newBounds;
+        m_renderer.NoteHoverLabelSelfPresent(dirtyUnion);
+    }
+
+    SIZE cardSize{layout.outerWidth, layout.outerHeight};
+    POINT source{0L, 0L};
+    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    if (UpdateLayeredWindow(m_hoverLabelWindow, nullptr, &destination, &cardSize,
+            m_hoverLabelDib.dc, &source, 0, &blend, ULW_ALPHA) == FALSE) {
+        DwmUnregisterThumbnail(newThumb);
+        return false;
+    }
+
+    const UINT cardPosFlags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_NOSIZE |
+        (m_hoverLabelVisible ? SWP_NOREDRAW : SWP_SHOWWINDOW);
+    SetWindowPos(m_hoverLabelWindow, HWND_TOPMOST, 0, 0, 0, 0, cardPosFlags);
+    SetWindowPos(m_hoverPreviewWindow, HWND_TOPMOST, 0, 0, 0, 0,
+        SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+
+    m_hoverPreviewThumb = newThumb;
+    m_hoverPreviewSource = previewSource;
+    m_hoverPreviewVisible = true;
+    m_hoverLabelVisible = true;
+    m_hoverLabelScreenBounds = newBounds;
+    m_hoverLabelIcon = m_hoveredIcon;
+    return true;
+}
+
 void DockApp::HideHoverLabel() noexcept {
+    HideHoverPreview();
     m_hoverLabelIcon = -1;
     if (!m_hoverLabelVisible) {
         return;
@@ -5692,6 +6057,7 @@ void DockApp::FinishRendererInitialization() {
         m_renderer.Initialize(m_window, m_dockWidth, m_dockHeight);
         m_rendererInitialized = true;
         m_renderer.SetHoverLabelWindow(m_hoverLabelWindow);
+        m_renderer.SetHoverPreviewWindow(m_hoverPreviewWindow);
         ApplyIconLoad(iconLoad, initialIcons, true);
         AssignIconTextureIndices();
     } catch (const std::exception& exception) {
@@ -8547,6 +8913,7 @@ void DockApp::ApplySettingsHoverHighlight(uint8_t* pixels, int width, int height
     case SettingsHitKind::DropShadow:
     case SettingsHitKind::DepthShade:
     case SettingsHitKind::HandsFree:
+    case SettingsHitKind::WindowPreviews:
     case SettingsHitKind::LightPanels:
     case SettingsHitKind::AiApiKey:
     case SettingsHitKind::AiModel: {
@@ -8803,6 +9170,9 @@ bool DockApp::ApplyOverflowLiveGlass(std::vector<uint8_t>& glassBits)
         m_qsContentScratch.data(), contentWidth, contentHeight);
     m_overflowBaseBits = m_overflowUnderlayBits;
     PaintQsLiveOverlays(m_overflowBaseBits.data(), width, height, scale);
+    if (m_qsPage == QuickSettingsPage::Fans && m_qsFansViewportValid) {
+        PaintFansViewportInto(m_overflowBaseBits.data(), width, height, scale, false, -1);
+    }
     m_overflowPresentBits = m_overflowBaseBits;
     m_overflowPresentSize = m_overflowSize;
     return true;
@@ -9189,6 +9559,13 @@ void DockApp::HandleSettingsClick(const SettingsHit& hit, UINT message) {
         QueueSettingsPaint();
         break;
     }
+    case SettingsHitKind::WindowPreviews: {
+        m_config.SetWindowPreviews(!m_config.WindowPreviews());
+        ScheduleConfigSave();
+        HideHoverLabel();
+        QueueSettingsPaint();
+        break;
+    }
     case SettingsHitKind::LightPanels: {
         m_config.SetLightPanels(!m_config.LightPanels());
         ScheduleConfigSave();
@@ -9350,6 +9727,8 @@ void DockApp::PaintSettingsPopup() {
             m_config.CheckForUpdates(), 0.0F},
         {SettingsHitKind::HandsFree, L"Hands-free (mic) for headsets",
             L"Restore Hands-Free after Bluetooth connect", false, m_config.HandsFree(), 0.0F},
+        {SettingsHitKind::WindowPreviews, L"Window previews",
+            L"Show live window preview on icon hover", false, m_config.WindowPreviews(), 0.0F},
         {SettingsHitKind::RevealSpeed, L"Reveal / hide speed",
             L"0s instant to 1s \u00B7 click value for 0ms\u20132s", false, false,
             dockconfig::RevealDurationMsToSliderFraction(m_config.RevealDurationMs()), false, true},
@@ -14782,6 +15161,9 @@ void DockApp::ApplyBackgroundRefresh(UINT generation) {
         if (runningVisualChanged) {
             QueueRenderFrame();
         }
+        if (m_hoverLabelIcon >= 0) {
+            UpdateHoverLabel(true);
+        }
     }
 }
 
@@ -16127,7 +16509,8 @@ HWND DockApp::ForegroundAppWindow(
         return nullptr;
     }
     if (foreground == m_window || foreground == m_inputWindow ||
-        foreground == m_hoverLabelWindow || foreground == m_dragGhostWindow ||
+        foreground == m_hoverLabelWindow || foreground == m_hoverPreviewWindow ||
+        foreground == m_dragGhostWindow ||
         foreground == m_searchWindow || foreground == m_overflowWindow ||
         foreground == m_settingsWindow || foreground == m_contextWindow) {
         return nullptr;

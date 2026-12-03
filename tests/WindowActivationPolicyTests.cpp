@@ -190,6 +190,18 @@ void TestSteamDirectoryPrefixAndAppExecLink() {
     EXPECT(!ParseAppExecLinkPayload(std::span<const uint8_t>(payload.data(), 10U), parsed));
 }
 
+void TestRestoreCommandSelection() {
+    using window_activation_policy::RestoreCommandForMinimizedWindow;
+    using window_activation_policy::RestoreShowCommand;
+
+    EXPECT(RestoreCommandForMinimizedWindow(false, false) == RestoreShowCommand::None);
+    EXPECT(RestoreCommandForMinimizedWindow(false, true) == RestoreShowCommand::None);
+    // Minimized normal/frameless window (e.g. CS2 after Win+D + Alt+Tab) -> SW_RESTORE.
+    EXPECT(RestoreCommandForMinimizedWindow(true, false) == RestoreShowCommand::Restore);
+    // Minimized-from-maximized window (WPF_RESTORETOMAXIMIZED) -> SW_SHOWMAXIMIZED.
+    EXPECT(RestoreCommandForMinimizedWindow(true, true) == RestoreShowCommand::ShowMaximized);
+}
+
 void TestActivationEscalationLadder() {
     using window_activation_policy::ActivationState;
     using window_activation_policy::ActivationStep;
@@ -227,9 +239,75 @@ void TestActivationEscalationLadder() {
     EXPECT(steps[4] == ActivationStep::AsyncRaiseAndFlash);
 
     // 3) Elevated foreground window (e.g. Admin Terminal running winget in foreground)
-    // while clicking Steam/Chrome: skips UIPI-blocked AttachThreadInput and SendInput,
-    // jumping straight to SwitchToWindow.
+    // while clicking Steam/Chrome/minimized CS2: skips UIPI-blocked AttachThreadInput
+    // and SendInput, jumping straight to SwitchToWindow.
     s = {};
+    s.currentFgValid = true;
+    s.currentFgElevated = true;
+    s.currentlyIconic = true;
+    steps.clear();
+    for (int i = 0; i < 8; ++i) {
+        t = NextActivationStep(s);
+        if (t.step == ActivationStep::Done) {
+            break;
+        }
+        steps.push_back(t.step);
+        s.stage = t.nextStage;
+    }
+    EXPECT(steps.size() == 3U);
+    EXPECT(steps[0] == ActivationStep::DirectForeground);
+    EXPECT(steps[1] == ActivationStep::SwitchToWindow);
+    EXPECT(steps[2] == ActivationStep::AsyncRaiseAndFlash);
+
+    // 4) Minimized non-maximized window (e.g. minimized CS2 after Win+D + Alt+Tab):
+    // ShowWindowAsync(SW_RESTORE) already ran before the ladder, so full foreground-lock
+    // escalation runs including SwitchToWindow if earlier stages fail.
+    s = {};
+    s.currentlyIconic = true;
+    s.currentFgValid = true;
+    steps.clear();
+    for (int i = 0; i < 8; ++i) {
+        t = NextActivationStep(s);
+        if (t.step == ActivationStep::Done) {
+            break;
+        }
+        steps.push_back(t.step);
+        s.stage = t.nextStage;
+    }
+    EXPECT(steps.size() == 5U);
+    EXPECT(steps[0] == ActivationStep::DirectForeground);
+    EXPECT(steps[1] == ActivationStep::AttachForegroundThread);
+    EXPECT(steps[2] == ActivationStep::InputNudgeForeground);
+    EXPECT(steps[3] == ActivationStep::SwitchToWindow);
+    EXPECT(steps[4] == ActivationStep::AsyncRaiseAndFlash);
+
+    // 5) Minimized-from-maximized window whose async SW_SHOWMAXIMIZED hasn't cleared
+    // WS_MINIMIZE yet: skips SwitchToWindow so it cannot queue a redundant SC_RESTORE
+    // that would un-maximize the window.
+    s = {};
+    s.restoreToMaximized = true;
+    s.currentlyIconic = true;
+    s.currentFgValid = true;
+    steps.clear();
+    for (int i = 0; i < 8; ++i) {
+        t = NextActivationStep(s);
+        if (t.step == ActivationStep::Done) {
+            break;
+        }
+        steps.push_back(t.step);
+        s.stage = t.nextStage;
+    }
+    EXPECT(steps.size() == 4U);
+    EXPECT(steps[0] == ActivationStep::DirectForeground);
+    EXPECT(steps[1] == ActivationStep::AttachForegroundThread);
+    EXPECT(steps[2] == ActivationStep::InputNudgeForeground);
+    EXPECT(steps[3] == ActivationStep::AsyncRaiseAndFlash);
+
+    // 6) Minimized-from-maximized window that already cleared WS_MINIMIZE before Stage 3:
+    // SwitchToWindow is safe and runs as normal.
+    s = {};
+    s.restoreToMaximized = true;
+    s.currentlyIconic = false;
     s.currentFgValid = true;
     s.currentFgElevated = true;
     steps.clear();
@@ -246,31 +324,11 @@ void TestActivationEscalationLadder() {
     EXPECT(steps[1] == ActivationStep::SwitchToWindow);
     EXPECT(steps[2] == ActivationStep::AsyncRaiseAndFlash);
 
-    // 4) Minimized window (e.g. minimized CS2 / Steam / Terminal): leads with
-    // SwitchToWindow (single restore+activate) and never calls SwitchToWindow twice.
-    s = {};
-    s.wasIconic = true;
-    s.currentFgValid = true;
-    steps.clear();
-    for (int i = 0; i < 8; ++i) {
-        t = NextActivationStep(s);
-        if (t.step == ActivationStep::Done) {
-            break;
-        }
-        steps.push_back(t.step);
-        s.stage = t.nextStage;
-    }
-    EXPECT(steps.size() == 4U);
-    EXPECT(steps[0] == ActivationStep::SwitchToWindow);
-    EXPECT(steps[1] == ActivationStep::AttachForegroundThread);
-    EXPECT(steps[2] == ActivationStep::InputNudgeForeground);
-    EXPECT(steps[3] == ActivationStep::AsyncRaiseAndFlash);
-
-    // 5) Hung target (e.g. fullscreen game mid-mode-switch): only DirectForeground,
+    // 7) Hung target (e.g. fullscreen game mid-mode-switch): only DirectForeground,
     // NEVER AttachThreadInput / SwitchToThisWindow / SendInput / Flash.
     s = {};
     s.targetHung = true;
-    s.wasIconic = true;
+    s.currentlyIconic = true;
     s.currentFgValid = true;
     t = NextActivationStep(s);
     EXPECT(t.step == ActivationStep::DirectForeground);
@@ -286,6 +344,7 @@ int main() {
     TestPictureInPictureDetection();
     TestPrimaryWindowSelection();
     TestSteamDirectoryPrefixAndAppExecLink();
+    TestRestoreCommandSelection();
     TestActivationEscalationLadder();
     if (g_failures > 0) {
         std::fprintf(stderr, "WindowActivationPolicyTests: %d failure(s)\n", g_failures);

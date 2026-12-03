@@ -253,6 +253,24 @@ struct AppExecLinkInfo {
     return !out.aumid.empty() || !out.targetPath.empty();
 }
 
+enum class RestoreShowCommand : uint8_t {
+    None = 0,
+    Restore = 1,
+    ShowMaximized = 2,
+};
+
+// Picks the exact ShowWindowAsync command for a minimized window so maximized
+// windows restore straight back to SW_SHOWMAXIMIZED while normal/frameless
+// windows (such as fullscreen games) un-minimize via SW_RESTORE.
+[[nodiscard]] constexpr RestoreShowCommand RestoreCommandForMinimizedWindow(
+    bool isIconic, bool restoreToMaximized) noexcept {
+    if (!isIconic) {
+        return RestoreShowCommand::None;
+    }
+    return restoreToMaximized ? RestoreShowCommand::ShowMaximized
+                              : RestoreShowCommand::Restore;
+}
+
 enum class ActivationStep : uint8_t {
     Done = 0,
     DirectForeground = 1,
@@ -265,7 +283,8 @@ enum class ActivationStep : uint8_t {
 struct ActivationState {
     uint8_t stage = 0U;
     bool targetHung = false;
-    bool wasIconic = false;
+    bool restoreToMaximized = false;
+    bool currentlyIconic = false;
     bool targetActivated = false;
     bool currentFgValid = false;
     bool currentFgIsTarget = false;
@@ -280,19 +299,22 @@ struct ActivationTransition {
 };
 
 // Pure decision table for non-blocking foreground activation from HoverDock's
-// WS_EX_NOACTIVATE windows. Guarantees:
+// WS_EX_NOACTIVATE windows. Minimized targets are already queued for async
+// restore via ShowWindowAsync before entering this ladder. Guarantees:
 //  - Hung targets never run AttachThreadInput / SwitchToThisWindow / SendInput.
-//  - Minimized (non-hung) targets lead with SwitchToThisWindow (single kernel
-//    Alt+Tab restore+activate so maximized windows are never double-restored).
+//  - Non-hung targets (including minimized windows such as CS2 after Win+D +
+//    Alt+Tab) run DirectForeground -> AttachForegroundThread ->
+//    InputNudgeForeground -> SwitchToWindow -> AsyncRaiseAndFlash.
+//  - Minimized-from-maximized targets that are still iconic skip SwitchToWindow
+//    so SwitchToThisWindow cannot queue a redundant WM_SYSCOMMAND/SC_RESTORE
+//    behind ShowWindowAsync(SW_SHOWMAXIMIZED) and un-maximize the window.
 //  - Elevated foreground skips UIPI-blocked AttachThreadInput and SendInput,
-//    escalating directly to SwitchToThisWindow.
+//    escalating directly to SwitchToWindow (or AsyncRaiseAndFlash when a
+//    minimized-from-maximized target is still iconic).
 //  - Every escalation step runs at most once.
 [[nodiscard]] constexpr ActivationTransition NextActivationStep(
     const ActivationState& s) noexcept {
     if (s.stage == 0U) {
-        if (s.wasIconic && !s.targetHung) {
-            return {ActivationStep::SwitchToWindow, 1U};
-        }
         return {ActivationStep::DirectForeground, 1U};
     }
     if (s.targetHung || s.targetActivated) {
@@ -305,7 +327,7 @@ struct ActivationTransition {
     if (s.stage <= 2U && !s.currentFgElevated) {
         return {ActivationStep::InputNudgeForeground, 3U};
     }
-    if (s.stage <= 3U && !s.wasIconic) {
+    if (s.stage <= 3U && !(s.restoreToMaximized && s.currentlyIconic)) {
         return {ActivationStep::SwitchToWindow, 4U};
     }
     if (s.stage <= 4U) {

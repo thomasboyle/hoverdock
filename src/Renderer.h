@@ -121,6 +121,7 @@ public:
         const std::vector<std::wstring>& candidates, UINT iconPixelExtent);
     [[nodiscard]] bool CaptureBackdrop(const RECT& screenRectangle, bool* changed = nullptr);
     void SetHoverLabelWindow(HWND window) noexcept;
+    void SetHoverPreviewWindow(HWND window) noexcept;
     void NoteHoverLabelSelfPresent(const RECT& bounds) noexcept;
     void NotePopupSelfPresent(int popupIndex) noexcept;
     void TrimIdlePanelResources() noexcept;
@@ -338,6 +339,7 @@ private:
     // consumed yet (a failed read or upload must retry on the next tick).
     bool m_backdropDirtPending = false;
     HWND m_hoverLabelWindow = nullptr;
+    HWND m_hoverPreviewWindow = nullptr;
     RECT m_hoverLabelBounds{};
     uint64_t m_lastHoverLabelSelfPresentMs = 0;
     uint64_t m_lastDockSelfPresentMs = 0;

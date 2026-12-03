@@ -2532,6 +2532,10 @@ void Renderer::SetHoverLabelWindow(HWND window) noexcept {
     }
 }
 
+void Renderer::SetHoverPreviewWindow(HWND window) noexcept {
+    m_hoverPreviewWindow = window;
+}
+
 void Renderer::NoteHoverLabelSelfPresent(const RECT& bounds) noexcept {
     if (active_dock_policy::RectIsEmpty(bounds)) {
         return;
@@ -2671,8 +2675,14 @@ bool Renderer::CaptureBackdrop(const RECT& screenRectangle, bool* changed) {
     // Magnifier exclusion leaves display affinity at WDA_NONE, so a recording
     // still sees the dock on every frame.
     ProfileScope::Mark("Renderer::BackdropBitBlt");
-    HWND excludeDock[2] = {m_window, m_hoverLabelWindow};
-    const UINT excludeCount = m_hoverLabelWindow != nullptr ? 2U : 1U;
+    HWND excludeDock[3] = {m_window};
+    UINT excludeCount = 1U;
+    if (m_hoverLabelWindow != nullptr) {
+        excludeDock[excludeCount++] = m_hoverLabelWindow;
+    }
+    if (m_hoverPreviewWindow != nullptr) {
+        excludeDock[excludeCount++] = m_hoverPreviewWindow;
+    }
     if (!CaptureScreenExcluding(
             screenRectangle, m_backdropDibPixels, m_backdropDc, excludeDock, excludeCount)) {
         return false;

@@ -76,6 +76,10 @@ public:
     // setting queues ONE disable/enable of 111E on the Bluetooth worker.
     [[nodiscard]] bool HandsFree() const noexcept;
     void SetHandsFree(bool enabled) noexcept;
+    // When true (default), hovering a running dock icon shows a live window
+    // content preview instead of the text hover label.
+    [[nodiscard]] bool WindowPreviews() const noexcept;
+    void SetWindowPreviews(bool enabled) noexcept;
     // Quick Settings Home module order, comma-separated module names; empty
     // means the shipped order. dock.ini key QuickSettingsLayout.
     [[nodiscard]] const std::wstring& QsLayout() const noexcept;
@@ -146,6 +150,7 @@ private:
     int m_revealDurationMs = 50;
     bool m_lightPanels = false;
     bool m_handsFree = true;
+    bool m_windowPreviews = true;
     std::wstring m_qsLayout;
     std::wstring m_fanSettings;
     bool m_boostAutoGame = false;

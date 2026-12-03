@@ -23,8 +23,10 @@
 #include "StaWorker.h"
 #include "WakePolicy.h"
 #include "ActiveDockPolicy.h"
+#include "HoverPreviewPolicy.h"
 
 #include <Windows.h>
+#include <dwmapi.h>
 
 #include <array>
 #include <atomic>
@@ -401,6 +403,7 @@ private:
         DropShadow,
         DepthShade,
         HandsFree,
+        WindowPreviews,
         LightPanels,
         CheckNow,
         Close,
@@ -431,6 +434,8 @@ private:
     static LRESULT CALLBACK InputWindowProcedure(HWND window, UINT message, WPARAM wParam,
         LPARAM lParam);
     static LRESULT CALLBACK HoverLabelWindowProcedure(HWND window, UINT message, WPARAM wParam,
+        LPARAM lParam);
+    static LRESULT CALLBACK HoverPreviewWindowProcedure(HWND window, UINT message, WPARAM wParam,
         LPARAM lParam);
     static LRESULT CALLBACK DragGhostWindowProcedure(HWND window, UINT message, WPARAM wParam,
         LPARAM lParam);
@@ -465,7 +470,12 @@ private:
     void ClearWakeLayout() noexcept;
     void UpdateHoverLabel(bool forceGlassRefresh = false);
     void HideHoverLabel() noexcept;
+    void HideHoverPreview() noexcept;
     void ClearHoverLabelCache(bool releaseScratch = false) noexcept;
+    [[nodiscard]] bool TryShowHoverPreview(const DisplayApp& displayApp, float scale,
+        LONG iconCenterX, LONG glassTop);
+    [[nodiscard]] bool RasterizeHoverPreviewCard(const std::wstring& title,
+        const hover_preview_policy::HoverPreviewLayout& layout, float scale, uint8_t* bits);
     // Liquid-glass hover label: BakeGlassPanel plate + flyout ink glyphs.
     // screenOrigin is the layered-window top-left (label sits above the dock).
     // Height is uniform for every label; width follows text up to a max with
@@ -981,6 +991,7 @@ private:
     HWND m_window = nullptr;
     HWND m_inputWindow = nullptr;
     HWND m_hoverLabelWindow = nullptr;
+    HWND m_hoverPreviewWindow = nullptr;
     HWND m_dragGhostWindow = nullptr;
     HWND m_searchWindow = nullptr;
     HHOOK m_mouseHook = nullptr;
@@ -1002,8 +1013,12 @@ private:
     int m_hoverLabelCacheFontPx = 0;
     std::vector<float> m_hoverLabelCoverage;
     std::vector<float> m_hoverLabelShadow;
+    std::vector<uint8_t> m_hoverPreviewCardBits;
     bool m_hoverLabelVisible = false;
     RECT m_hoverLabelScreenBounds{};
+    HTHUMBNAIL m_hoverPreviewThumb = nullptr;
+    HWND m_hoverPreviewSource = nullptr;
+    bool m_hoverPreviewVisible = false;
     HBITMAP m_dragGhostBitmap = nullptr;
     HDC m_dragGhostMemoryDc = nullptr;
     HGDIOBJ m_dragGhostPreviousBitmap = nullptr;

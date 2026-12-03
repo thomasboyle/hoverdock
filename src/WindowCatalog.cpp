@@ -1665,33 +1665,49 @@ bool WindowCatalog::TryActivate(const PinnedApp& app, HWND preferredWindow,
     }
 
     const bool targetHung = IsHungAppWindow(target) != FALSE;
-    const bool wasIconic = IsIconic(foreground) != FALSE ||
-        (target != foreground && IsIconic(target) != FALSE);
+    const auto windowRestoresToMaximized = [](HWND window) noexcept -> bool {
+        WINDOWPLACEMENT placement{};
+        placement.length = sizeof(placement);
+        return GetWindowPlacement(window, &placement) != FALSE &&
+            (placement.flags & WPF_RESTORETOMAXIMIZED) != 0;
+    };
+    const auto restoreMinimizedAsync = [&windowRestoresToMaximized](HWND window) noexcept {
+        if (IsIconic(window) == FALSE) {
+            return;
+        }
+        const auto cmd = window_activation_policy::RestoreCommandForMinimizedWindow(
+            true, windowRestoresToMaximized(window));
+        if (cmd == window_activation_policy::RestoreShowCommand::ShowMaximized) {
+            ShowWindowAsync(window, SW_SHOWMAXIMIZED);
+        } else if (cmd == window_activation_policy::RestoreShowCommand::Restore) {
+            ShowWindowAsync(window, SW_RESTORE);
+        }
+    };
+    const bool restoreToMaximized =
+        IsIconic(target) != FALSE && windowRestoresToMaximized(target);
 
-    // Restore sibling minimized windows bottom-first (async: never blocks on a
-    // hung app). For a non-hung minimized primary target, SwitchToThisWindow
-    // below performs a single kernel Alt+Tab restore+activate so maximized
-    // windows are never double-restored back to normal state.
+    // Restore minimized windows bottom-first (async: never blocks on a hung
+    // app). Choose SW_SHOWMAXIMIZED vs SW_RESTORE from GetWindowPlacement so
+    // maximized windows restore directly to maximized while frameless/fullscreen
+    // games (e.g. CS2 after Win+D + Alt+Tab) un-minimize reliably instead of
+    // depending on SwitchToThisWindow's WM_SYSCOMMAND/SC_RESTORE path.
     constexpr UINT kAsyncRaiseFlags =
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
     for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
-        if (*it == target && !targetHung) {
-            continue;
-        }
-        if (IsIconic(*it) != FALSE) {
-            ShowWindowAsync(*it, SW_RESTORE);
-        }
+        restoreMinimizedAsync(*it);
+    }
+    if (target != foreground) {
+        restoreMinimizedAsync(target);
     }
     if (windows.size() > 1U) {
         for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
-            if (*it == foreground || *it == target || IsIconic(*it) != FALSE ||
-                IsHungAppWindow(*it) != FALSE) {
+            if (*it == foreground || *it == target || IsHungAppWindow(*it) != FALSE) {
                 continue;
             }
             SetWindowPos(*it, HWND_TOP, 0, 0, 0, 0, kAsyncRaiseFlags);
         }
     }
-    if (!wasIconic && !targetHung) {
+    if (!targetHung) {
         if (foreground != target && IsHungAppWindow(foreground) == FALSE) {
             SetWindowPos(foreground, HWND_TOP, 0, 0, 0, 0, kAsyncRaiseFlags);
         }
@@ -1720,10 +1736,12 @@ bool WindowCatalog::TryActivate(const PinnedApp& app, HWND preferredWindow,
         const DWORD currentFgThread =
             currentFg != nullptr ? GetWindowThreadProcessId(currentFg, nullptr) : 0;
         const bool activated = isTargetActivated(target);
+        const bool currentlyIconic = IsIconic(target) != FALSE;
         const window_activation_policy::ActivationState state{
             stage,
             targetHung,
-            wasIconic,
+            restoreToMaximized,
+            currentlyIconic,
             activated,
             currentFg != nullptr,
             currentFg == target,
@@ -1746,9 +1764,7 @@ bool WindowCatalog::TryActivate(const PinnedApp& app, HWND preferredWindow,
         case window_activation_policy::ActivationStep::AttachForegroundThread:
             if (AttachThreadInput(thisThread, currentFgThread, TRUE) != FALSE) {
                 AllowSetForegroundWindow(targetPid != 0 ? targetPid : ASFW_ANY);
-                if (!wasIconic) {
-                    SetWindowPos(target, HWND_TOP, 0, 0, 0, 0, kAsyncRaiseFlags);
-                }
+                SetWindowPos(target, HWND_TOP, 0, 0, 0, 0, kAsyncRaiseFlags);
                 SetForegroundWindow(target);
                 AttachThreadInput(thisThread, currentFgThread, FALSE);
             }
@@ -1771,9 +1787,7 @@ bool WindowCatalog::TryActivate(const PinnedApp& app, HWND preferredWindow,
             break;
 
         case window_activation_policy::ActivationStep::AsyncRaiseAndFlash: {
-            if (!wasIconic) {
-                SetWindowPos(target, HWND_TOP, 0, 0, 0, 0, kAsyncRaiseFlags);
-            }
+            SetWindowPos(target, HWND_TOP, 0, 0, 0, 0, kAsyncRaiseFlags);
             FLASHWINFO flash{sizeof(flash)};
             flash.hwnd = target;
             flash.dwFlags = FLASHW_TRAY;

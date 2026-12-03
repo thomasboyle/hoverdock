@@ -286,10 +286,13 @@ void TestWindowsDockConfigDpapiAndUpdatePersistence() {
         EXPECT(cfg.LoadOrCreate());
         EXPECT(!cfg.MacosLiquidGlass());
         EXPECT(!cfg.MacosControlCentreGlass());
+        EXPECT(cfg.WindowPreviews());
         EXPECT(cfg.RimLight() && cfg.Lensing() && cfg.Dispersion());
         EXPECT(cfg.Specular() && cfg.DropShadow() && cfg.DepthShade());
         EXPECT(cfg.RevealDurationMs() == 50);
         cfg.StopFollowingTaskbarPins();
+        cfg.SetWindowPreviews(false);
+        EXPECT(!cfg.WindowPreviews());
         cfg.SetMacosLiquidGlass(true);
         EXPECT(cfg.MacosLiquidGlass());
         EXPECT(!cfg.RimLight() && !cfg.Lensing() && !cfg.Dispersion());
@@ -310,6 +313,7 @@ void TestWindowsDockConfigDpapiAndUpdatePersistence() {
         // Simulate updated Dock.exe startup + ReconcileLastUpdate.
         DockConfig restarted;
         EXPECT(restarted.LoadOrCreate());
+        EXPECT(!restarted.WindowPreviews());
         EXPECT(restarted.MacosLiquidGlass());
         EXPECT(!restarted.RimLight() && !restarted.Lensing() && restarted.Dispersion());
         EXPECT(!restarted.Specular() && !restarted.DropShadow() && !restarted.DepthShade());
@@ -317,6 +321,8 @@ void TestWindowsDockConfigDpapiAndUpdatePersistence() {
         EXPECT(restarted.RevealDurationMs() == 1750);
         EXPECT(restarted.GroqApiKey() == L"gsk_unit_test_secret_key_987654");
         EXPECT(restarted.LastInstalledVersion() == L"9.9.9");
+        restarted.SetWindowPreviews(true);
+        EXPECT(restarted.WindowPreviews());
         restarted.SetMacosLiquidGlass(false);
         EXPECT(!restarted.MacosLiquidGlass());
         EXPECT(restarted.RimLight() && restarted.Lensing() && restarted.Dispersion());
@@ -332,6 +338,7 @@ void TestWindowsDockConfigDpapiAndUpdatePersistence() {
         // Verify key still persists on subsequent launches and can be intentionally cleared.
         DockConfig afterUpdate;
         EXPECT(afterUpdate.LoadOrCreate());
+        EXPECT(afterUpdate.WindowPreviews());
         EXPECT(!afterUpdate.MacosLiquidGlass());
         EXPECT(afterUpdate.RimLight() && afterUpdate.Lensing() && afterUpdate.Dispersion());
         EXPECT(afterUpdate.Specular() && afterUpdate.DropShadow() && afterUpdate.DepthShade());
