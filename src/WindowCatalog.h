@@ -61,6 +61,10 @@ public:
     // resolved shortcut / launcher paths) or the running window's own AUMID.
     [[nodiscard]] bool MatchesAppUserModelId(const PinnedApp& app, HWND runningWindow,
         const std::wstring& aumid) const;
+    // Fast cached AUMID + executable stem for a foreground window (no disk I/O),
+    // used to record toast-seen timestamps while the badge worker is paused.
+    static void BadgeIdentifiersForWindow(HWND window, std::wstring& outAumid,
+        std::wstring& outExecutableName);
     [[nodiscard]] static bool TargetsMatch(const std::wstring& left, const std::wstring& right);
     [[nodiscard]] static std::wstring ResolveLauncherProcessPath(const PinnedApp& app);
     [[nodiscard]] static std::wstring IconCacheKey(const PinnedApp& app);

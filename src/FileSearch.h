@@ -111,6 +111,7 @@ private:
         HANDLE handle = INVALID_HANDLE_VALUE;
         uint64_t journalId = 0;
         int64_t nextUsn = 0;
+        int64_t savedUsn = 0;
         bool privileged = false;  // use FSCTL_READ_USN_JOURNAL
     };
 
@@ -126,7 +127,7 @@ private:
         FileSearchMode& mode);
     bool LoadCachedIndex(std::unique_ptr<filesearch::FileIndex>& index, std::vector<Journal>& journals,
         FileSearchMode& mode, bool metadataOnly = false, size_t* outLiveEntries = nullptr);
-    bool SaveCachedIndex() const noexcept;
+    bool SaveCachedIndex() noexcept;
     [[nodiscard]] bool NeedResident() const noexcept;
     // Drains live USN records into m_index and advances each journal's nextUsn.
     [[nodiscard]] PollStatus PollJournals();

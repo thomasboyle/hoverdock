@@ -978,7 +978,8 @@ struct SmiSource {
 // reads IA32_PACKAGE_THERM_STATUS / IA32_TEMPERATURE_TARGET the same way
 // LibreHardwareMonitor's IntelCpu does. Package C = TjMax - digital readout.
 // CreateFile requires elevation on Windows; when the dock UI is medium-IL we
-// publish via an elevated sibling (Dock.exe --cpu-sensor) writing cpu-temp.bin.
+// query an elevated sibling (Dock.exe --cpu-sensor) on demand over a same-user
+// named pipe (zero idle CPU, zero disk I/O), with legacy cpu-temp.bin fallback.
 constexpr uint32_t kCpuTempMagic = 0x54434448u;  // 'HDCT'
 constexpr uint32_t kCpuTempVersion = 1;
 constexpr ULONGLONG kCpuTempFreshMs = 5000;
@@ -987,6 +988,7 @@ constexpr wchar_t kCpuSensorTaskName[] = L"HoverDockCpuSensor";
 constexpr wchar_t kLegacyCpuTempTaskName[] = L"HoverDockCpuTemp";
 constexpr wchar_t kCpuSensorSingleton[] = L"Global\\HoverDockCpuSensor.Singleton";
 constexpr wchar_t kCpuSensorShutdownEvent[] = L"Local\\HoverDockCpuSensor.Shutdown";
+constexpr wchar_t kCpuTempPipeName[] = L"\\\\.\\pipe\\HoverDockCpuTemp";
 
 // Explicit DACL granting SYSTEM + Administrators full control and the current
 // user SID the specified rights (e.g. SYNCHRONIZE / EVENT_MODIFY_STATE) so the
@@ -1040,6 +1042,11 @@ constexpr uint32_t kMsrPackageThermStatus = 0x1B1;
 constexpr uint32_t kMsrTemperatureTarget = 0x1A2;
 
 #pragma pack(push, 1)
+struct CpuTempPipeRequest {
+    uint32_t magic = kCpuTempMagic;
+    uint32_t version = kCpuTempVersion;
+};
+
 struct HoverDockCpuTempFile {
     uint32_t magic = 0;
     uint32_t version = 0;
@@ -1051,6 +1058,18 @@ struct HoverDockCpuTempFile {
     wchar_t name[64]{};
 };
 #pragma pack(pop)
+
+bool ReadCpuTempPipe(HoverDockCpuTempFile& out) noexcept {
+    CpuTempPipeRequest req{};
+    HoverDockCpuTempFile resp{};
+    DWORD bytesRead = 0;
+    if (CallNamedPipeW(kCpuTempPipeName, &req, sizeof(req), &resp, sizeof(resp), &bytesRead, 250) != FALSE &&
+        bytesRead == sizeof(resp) && resp.magic == kCpuTempMagic && resp.version == kCpuTempVersion) {
+        out = resp;
+        return true;
+    }
+    return false;
+}
 
 // Resolved once: the elevated helper publishes and the dock reads at ~2 Hz,
 // and a known-folder lookup + CreateDirectory per call dominated that cost.
@@ -1529,6 +1548,10 @@ struct NativeCpuPackageSource {
         }
         nextEnsureAt = now + kHelperEnsureIntervalMs;
 
+        if (IsCpuSensorWorkerRunning()) {
+            return;
+        }
+
         HoverDockCpuTempFile file{};
         if (ReadCpuTempFile(file) && CpuTempFileFresh(file, now) && file.status == 0 &&
             file.cpuPackageC > 0) {
@@ -1601,7 +1624,9 @@ struct NativeCpuPackageSource {
         if (NeedAdmin()) {
             EnsureElevatedSibling(now);
             HoverDockCpuTempFile file{};
-            if (!ReadCpuTempFile(file) || !CpuTempFileFresh(file, now)) {
+            const bool haveReading = ReadCpuTempPipe(file) ||
+                (ReadCpuTempFile(file) && CpuTempFileFresh(file, now));
+            if (!haveReading) {
                 return false;
             }
             if (file.cpuPackageC > 0 && PlausibleTemp(static_cast<double>(file.cpuPackageC))) {
@@ -2427,25 +2452,13 @@ int RunCpuSensorWorkerImpl() {
     PawnIoAmdPackage amd;
     bool opened = amdPath ? amd.Open() : intel.Open();
     if (!opened) {
-        HoverDockCpuTempFile fail{};
-        fail.magic = kCpuTempMagic;
-        fail.version = kCpuTempVersion;
-        fail.sequence = 1;
-        fail.cpuPackageC = -1;
-        fail.cpuPackageW = -1;
-        fail.stampMs = GetTickCount64();
-        fail.status = 2;
-        wcsncpy_s(fail.name, L"no-sensor", _TRUNCATE);
-        WriteCpuTempFile(fail);
-        // If PawnIO device itself exists, stay alive parked on the fan pipe even
-        // when CPU MSR/SMN is unavailable (e.g., older CPUs with Super I/O or Dell SMM).
+        // Stay parked at 0% CPU on the fan pipe if PawnIO exists (e.g. Super I/O or Dell SMM).
         HANDLE pawnProbe = CreateFileW(L"\\\\?\\GLOBALROOT\\Device\\PawnIO",
             GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (pawnProbe != INVALID_HANDLE_VALUE) {
             CloseHandle(pawnProbe);
-            while (!waitOrShutdown(60000)) {
-            }
+            static_cast<void>(waitOrShutdown(INFINITE));
             StopElevatedFanPipeServer();
             if (shutdownEvent != nullptr) {
                 CloseHandle(shutdownEvent);
@@ -2461,42 +2474,110 @@ int RunCpuSensorWorkerImpl() {
         return 2;
     }
 
-    // Readers only need the value plus a stamp younger than kCpuTempFreshMs, so
-    // an unchanged reading is republished on a heartbeat instead of every poll.
-    constexpr ULONGLONG kUnchangedRepublishMs = 2000;
-    static_assert(kUnchangedRepublishMs + 1000 < kCpuTempFreshMs);
-    HoverDockCpuTempFile published{};
-    ULONGLONG publishedAt = 0;
+    // One-time marker so RestartCpuSensorIfStopped() detects prior installation without schtasks.
+    const std::wstring& markerPath = CpuTempPayloadPath();
+    if (!markerPath.empty() && GetFileAttributesW(markerPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        HoverDockCpuTempFile marker{kCpuTempMagic, kCpuTempVersion, 1, -1, -1, 0, 0, {}};
+        static_cast<void>(WriteCpuTempFile(marker));
+    }
+
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+
+    // Same-user on-demand pipe: 0% CPU and 0 disk I/O until Quick Settings or a fan curve queries.
+    SECURITY_ATTRIBUTES pipeSa{};
+    PSECURITY_DESCRIPTOR pipeSd = nullptr;
+    const bool hasPipeSec = BuildCurrentUserObjectSecurity(pipeSa, pipeSd, L"GRGW");
+    HANDLE ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE pipe = INVALID_HANDLE_VALUE;
     uint32_t seq = 0;
-    for (;;) {
-        const double celsius = amdPath ? amd.ReadPackageC() : intel.ReadPackageC();
-        HoverDockCpuTempFile file{};
-        file.magic = kCpuTempMagic;
-        file.version = kCpuTempVersion;
-        file.cpuPackageC = PlausibleTemp(celsius) ? static_cast<int>(std::lround(celsius)) : -1;
-        file.cpuPackageW = -1;  // RAPL / MSR package watts stay on the unelevated Dock path
-        file.stampMs = GetTickCount64();
-        file.status = file.cpuPackageC > 0 ? 0 : 2;
-        if (amdPath) {
-            wcsncpy_s(file.name, amd.tctlOffset < 0.0f ? L"Core (Tdie)" : L"Core (Tctl/Tdie)", _TRUNCATE);
-        } else {
-            wcsncpy_s(file.name, L"CPU Package", _TRUNCATE);
-        }
-        const bool same = publishedAt != 0 && file.cpuPackageC == published.cpuPackageC &&
-            file.cpuPackageW == published.cpuPackageW && file.status == published.status &&
-            std::wmemcmp(file.name, published.name, std::size(file.name)) == 0;
-        if (!same || file.stampMs - publishedAt >= kUnchangedRepublishMs) {
-            file.sequence = ++seq;
-            if (WriteCpuTempFile(file)) {
-                published = file;
-                publishedAt = file.stampMs;
-            } else {
-                publishedAt = 0;
+
+    auto finishIo = [&](BOOL ok, OVERLAPPED& ov, DWORD timeoutMs, DWORD* outBytes) noexcept -> bool {
+        DWORD bytes = 0;
+        if (ok != FALSE) {
+            if (outBytes != nullptr) {
+                GetOverlappedResult(pipe, &ov, outBytes, FALSE);
             }
+            return true;
         }
-        if (waitOrShutdown(500)) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_PIPE_CONNECTED) {
+            return true;
+        }
+        if (err != ERROR_IO_PENDING) {
+            return false;
+        }
+        HANDLE handles[2]{ov.hEvent, shutdownEvent};
+        const DWORD wait = WaitForMultipleObjects(shutdownEvent != nullptr ? 2U : 1U, handles, FALSE, timeoutMs);
+        if (wait == WAIT_OBJECT_0 && GetOverlappedResult(pipe, &ov, &bytes, FALSE) != FALSE) {
+            if (outBytes != nullptr) {
+                *outBytes = bytes;
+            }
+            return true;
+        }
+        CancelIoEx(pipe, &ov);
+        GetOverlappedResult(pipe, &ov, &bytes, TRUE);
+        return false;
+    };
+
+    while (!waitOrShutdown(0)) {
+        if (ioEvent == nullptr) {
+            static_cast<void>(waitOrShutdown(INFINITE));
             break;
         }
+        if (pipe == INVALID_HANDLE_VALUE) {
+            pipe = CreateNamedPipeW(kCpuTempPipeName, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1, sizeof(HoverDockCpuTempFile), sizeof(CpuTempPipeRequest), 500,
+                hasPipeSec ? &pipeSa : nullptr);
+            if (pipe == INVALID_HANDLE_VALUE) {
+                if (waitOrShutdown(2000)) {
+                    break;
+                }
+                continue;
+            }
+        }
+        auto nextOv = [&]() noexcept {
+            ResetEvent(ioEvent);
+            OVERLAPPED ov{};
+            ov.hEvent = ioEvent;
+            return ov;
+        };
+        OVERLAPPED ov = nextOv();
+        if (!finishIo(ConnectNamedPipe(pipe, &ov), ov, INFINITE, nullptr)) {
+            if (waitOrShutdown(0)) {
+                break;
+            }
+            CloseHandle(pipe);
+            pipe = INVALID_HANDLE_VALUE;
+            continue;
+        }
+        CpuTempPipeRequest req{};
+        DWORD bytes = 0;
+        ov = nextOv();
+        if (finishIo(ReadFile(pipe, &req, sizeof(req), &bytes, &ov), ov, 500, &bytes) &&
+            bytes == sizeof(req) && req.magic == kCpuTempMagic && req.version == kCpuTempVersion) {
+            const double celsius = amdPath ? amd.ReadPackageC() : intel.ReadPackageC();
+            const int32_t tempC = PlausibleTemp(celsius) ? static_cast<int32_t>(std::lround(celsius)) : -1;
+            HoverDockCpuTempFile resp{kCpuTempMagic, kCpuTempVersion, ++seq, tempC, -1,
+                GetTickCount64(), tempC > 0 ? 0 : 2, {}};
+            wcsncpy_s(resp.name, amdPath
+                ? (amd.tctlOffset < 0.0f ? L"Core (Tdie)" : L"Core (Tctl/Tdie)")
+                : L"CPU Package", _TRUNCATE);
+            ov = nextOv();
+            static_cast<void>(finishIo(WriteFile(pipe, &resp, sizeof(resp), &bytes, &ov), ov, 500, &bytes));
+            FlushFileBuffers(pipe);
+        }
+        DisconnectNamedPipe(pipe);
+    }
+
+    if (pipe != INVALID_HANDLE_VALUE) {
+        CloseHandle(pipe);
+    }
+    if (ioEvent != nullptr) {
+        CloseHandle(ioEvent);
+    }
+    if (pipeSd != nullptr) {
+        LocalFree(pipeSd);
     }
     StopElevatedFanPipeServer();
     if (shutdownEvent != nullptr) {

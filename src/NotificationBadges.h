@@ -44,13 +44,15 @@ public:
     NotificationBadges& operator=(const NotificationBadges&) = delete;
     ~NotificationBadges();
 
-    // notifyMessage is posted (no payload) whenever the badge set changes.
     void Start(HWND notifyWindow, UINT notifyMessage);
     void Stop() noexcept;
+    // Pause background polling/watch while hidden (0% CPU, 0 disk I/O).
+    void SetActive(bool active) noexcept;
+    [[nodiscard]] bool IsActive() const noexcept { return m_active.load(std::memory_order_acquire); }
     [[nodiscard]] std::vector<Badge> Snapshot() const;
-    // The app with this AUMID was just used: notifications that arrived before
-    // now no longer count toward its badge. Wakes the worker; never blocks.
-    void MarkSeen(const std::wstring& aumid);
+    // Records a seen timestamp for an AUMID (and optional executable stem).
+    // Wakes the worker only when active; never blocks.
+    void MarkSeen(const std::wstring& aumid, const std::wstring& executableName = {});
 
     // Badge XML value ("3", "alert", "none", ...) to display text. Returns
     // false when the value shows nothing (none, 0, presence/media glyphs).
@@ -68,11 +70,10 @@ private:
     HANDLE m_stopEvent = nullptr;
     HANDLE m_wakeEvent = nullptr;
     HANDLE m_thread = nullptr;
-    // Lower-cased AUMID -> FILETIME last seen; the worker counts toasts after
-    // max(m_since, seen). m_since = Start time, so old notifications in
-    // Notification Center do not light up every icon at launch.
+    // Lower-cased AUMID / "fam:<family>" / "exe:<stem>" -> FILETIME last seen.
     std::mutex m_seenMutex;
     std::unordered_map<std::wstring, long long> m_seen;
     long long m_since = 0;
+    std::atomic<bool> m_active{false};
     std::atomic<bool> m_forceRead{false};
 };

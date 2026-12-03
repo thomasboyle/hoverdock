@@ -112,6 +112,19 @@ std::wstring LowerAumid(std::wstring aumid) {
 // Toasts arriving after this FILETIME count as unread for an app.
 using SeenMap = std::unordered_map<std::wstring, long long>;
 
+// Matches WindowCatalog's unpackaged Squirrel/Electron AUMID rule (e.g.
+// com.squirrel.Discord.Discord -> discord).
+std::wstring UnpackagedExeSegmentLower(std::wstring_view aumid) {
+    if (aumid.empty() || aumid.find(L'!') != std::wstring_view::npos) {
+        return {};
+    }
+    if (aumid.size() > 4 && aumid.ends_with(L".exe")) {
+        aumid.remove_suffix(4);
+    }
+    const size_t dot = aumid.find_last_of(L'.');
+    return std::wstring(dot == std::wstring_view::npos ? aumid : aumid.substr(dot + 1));
+}
+
 class BadgeStore {
 public:
     explicit BadgeStore(const SqliteApi& api) noexcept : m_api(api) {}
@@ -278,8 +291,16 @@ bool BadgeStore::ReadBadges(std::vector<NotificationBadges::Badge>& out, Sqlite3
             const Sqlite3Int64 arrival = m_api.columnInt64(m_query, 4);
             std::wstring key = LowerAumid(aumid);
             Sqlite3Int64 floor = since;
-            if (const auto found = seen.find(key); found != seen.end()) {
-                floor = std::max(floor, static_cast<Sqlite3Int64>(found->second));
+            auto raiseFloor = [&](const std::wstring& k) {
+                if (const auto found = seen.find(k); found != seen.end()) {
+                    floor = std::max(floor, static_cast<Sqlite3Int64>(found->second));
+                }
+            };
+            raiseFloor(key);
+            if (const size_t bang = key.find(L'!'); bang != std::wstring::npos) {
+                raiseFloor(L"fam:" + key.substr(0, bang));
+            } else if (const std::wstring exe = UnpackagedExeSegmentLower(key); !exe.empty()) {
+                raiseFloor(L"exe:" + exe);
             }
             if (live && arrival > floor) {
                 if (expiry != 0 && (nextExpiry == 0 || expiry < nextExpiry)) {
@@ -509,6 +530,18 @@ void NotificationBadges::Start(HWND notifyWindow, UINT notifyMessage) {
     SetThreadPriority(m_thread, THREAD_PRIORITY_BELOW_NORMAL);
 }
 
+void NotificationBadges::SetActive(bool active) noexcept {
+    if (m_active.exchange(active, std::memory_order_acq_rel) == active) {
+        return;
+    }
+    if (active) {
+        m_forceRead.store(true, std::memory_order_release);
+    }
+    if (m_wakeEvent != nullptr) {
+        SetEvent(m_wakeEvent);
+    }
+}
+
 void NotificationBadges::Stop() noexcept {
     if (m_stopEvent != nullptr) {
         SetEvent(m_stopEvent);
@@ -530,16 +563,26 @@ void NotificationBadges::Stop() noexcept {
     m_notifyMessage = 0;
 }
 
-void NotificationBadges::MarkSeen(const std::wstring& aumid) {
-    if (aumid.empty()) {
+void NotificationBadges::MarkSeen(const std::wstring& aumid, const std::wstring& executableName) {
+    if (aumid.empty() && executableName.empty()) {
         return;
     }
+    const long long now = FileTimeNow();
     {
         const std::lock_guard lock(m_seenMutex);
-        m_seen[LowerAumid(aumid)] = FileTimeNow();
+        if (!aumid.empty()) {
+            std::wstring lower = LowerAumid(aumid);
+            if (const size_t bang = lower.find(L'!'); bang != std::wstring::npos && bang > 0) {
+                m_seen[L"fam:" + lower.substr(0, bang)] = now;
+            }
+            m_seen[std::move(lower)] = now;
+        }
+        if (!executableName.empty()) {
+            m_seen[L"exe:" + LowerAumid(executableName)] = now;
+        }
     }
-    m_forceRead.store(true);
-    if (m_wakeEvent != nullptr) {
+    m_forceRead.store(true, std::memory_order_release);
+    if (m_active.load(std::memory_order_acquire) && m_wakeEvent != nullptr) {
         SetEvent(m_wakeEvent);
     }
 }
@@ -574,13 +617,9 @@ void NotificationBadges::WorkerLoop() {
         return;
     }
     const std::wstring databasePath = directory + L"\\wpndatabase.db";
-    HANDLE change = FindFirstChangeNotificationW(directory.c_str(), FALSE,
-        FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_FILE_NAME);
-    if (change == INVALID_HANDLE_VALUE) {
-        change = nullptr;
-    }
-
     const std::wstring snapshotPath = SnapshotPath();
+    HANDLE change = nullptr;
+    bool watchTried = false;
     bool snapshotMode = false;
     {
         BadgeStore store(api);
@@ -592,7 +631,35 @@ void NotificationBadges::WorkerLoop() {
         std::vector<Badge> badges;
         DWORD wait = 0;
         while (true) {
-            // stop, MarkSeen wake, then the directory change handle (optional).
+            if (!m_active.load(std::memory_order_acquire)) {
+                if (change != nullptr) {
+                    FindCloseChangeNotification(change);
+                    change = nullptr;
+                }
+                watchTried = false;
+                if (snapshotMode) {
+                    DeleteSnapshot(snapshotPath);
+                    snapshotMode = false;
+                    liveFailures = 0;
+                    haveSignature = false;
+                }
+                HANDLE idle[2]{m_stopEvent, m_wakeEvent};
+                if (WaitForMultipleObjects(m_wakeEvent != nullptr ? 2U : 1U, idle, FALSE, INFINITE) == WAIT_OBJECT_0) {
+                    break;
+                }
+                wait = 0;
+                continue;
+            }
+            if (change == nullptr && !watchTried) {
+                watchTried = true;
+                change = FindFirstChangeNotificationW(directory.c_str(), FALSE,
+                    FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_FILE_NAME);
+                if (change == INVALID_HANDLE_VALUE) {
+                    change = nullptr;
+                }
+            }
+
+            // stop, MarkSeen/SetActive wake, then the directory change handle (optional).
             HANDLE handles[3]{m_stopEvent};
             DWORD count = 1;
             DWORD changeIndex = MAXDWORD;
@@ -615,6 +682,9 @@ void NotificationBadges::WorkerLoop() {
                 if (WaitForSingleObject(m_stopEvent, kDebounceMs) == WAIT_OBJECT_0) {
                     break;
                 }
+            }
+            if (!m_active.load(std::memory_order_acquire)) {
+                continue;
             }
 
             wait = kPollIntervalMs;

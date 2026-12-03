@@ -18,7 +18,9 @@ int g_failures = 0;
 
 void TestIconReloadAndWakeActivationPolicy() {
     using wake_policy::CatalogCatchUpBudgetSeconds;
+    using wake_policy::DesiredHiddenCatalogTimerMs;
     using wake_policy::ShouldReloadIconsForExtent;
+    using wake_policy::ShouldSaveFileSearchCache;
     using wake_policy::ShouldSuspendBackgroundWork;
     using wake_policy::ShouldUsePostWakeCursorWatch;
 
@@ -27,6 +29,22 @@ void TestIconReloadAndWakeActivationPolicy() {
     EXPECT(ShouldSuspendBackgroundWork(true, false));
     EXPECT(ShouldSuspendBackgroundWork(false, true));
     EXPECT(ShouldSuspendBackgroundWork(true, true));
+
+    // Hidden catalog timer is 0 Hz when WinEvent hooks are installed, falling
+    // back to the polling interval only when hooks are unavailable.
+    EXPECT(DesiredHiddenCatalogTimerMs(true, 400U) == 0U);
+    EXPECT(DesiredHiddenCatalogTimerMs(true, 2000U) == 0U);
+    EXPECT(DesiredHiddenCatalogTimerMs(false, 400U) == 400U);
+    EXPECT(DesiredHiddenCatalogTimerMs(false, 2000U) == 2000U);
+
+    // FileSearch cache rewrite on hibernate requires either structural entry
+    // mutations or a large enough USN advance to justify rewriting the file.
+    constexpr int64_t kThreshold = 4LL << 20;
+    EXPECT(!ShouldSaveFileSearchCache(false, 0LL, kThreshold));
+    EXPECT(!ShouldSaveFileSearchCache(false, kThreshold - 1LL, kThreshold));
+    EXPECT(ShouldSaveFileSearchCache(false, kThreshold, kThreshold));
+    EXPECT(ShouldSaveFileSearchCache(true, 0LL, kThreshold));
+    EXPECT(ShouldSaveFileSearchCache(true, 1024LL, kThreshold));
 
     // WM_DISPLAYCHANGE on wake with unchanged DPI/scale must NOT reload icons.
     EXPECT(!ShouldReloadIconsForExtent(84U, 84U));

@@ -140,6 +140,12 @@ constexpr BYTE kInputWindowAlpha = 1;
 #ifndef DWMSBT_NONE
 #define DWMSBT_NONE 1
 #endif
+#ifndef EVENT_OBJECT_CLOAKED
+#define EVENT_OBJECT_CLOAKED 0x8017
+#endif
+#ifndef EVENT_OBJECT_UNCLOAKED
+#define EVENT_OBJECT_UNCLOAKED 0x8018
+#endif
 constexpr wchar_t kStartTarget[] = L"dock:start";
 constexpr wchar_t kSearchTarget[] = L"dock:search";
 constexpr wchar_t kDividerTarget[] = L"dock:divider";
@@ -3496,6 +3502,7 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
         return 0;
 
     case WM_DISPLAYCHANGE: {
+        m_displayModesDirty = true;
         UpdatePrimaryMonitor();
         if (m_rendererInitialized) {
             m_renderer.ResetAfterWake();
@@ -3641,6 +3648,9 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
         HMONITOR fgMonitor = nullptr;
         active_dock_policy::ForegroundWindowSnapshot fgSnapshot{};
         const bool fgFullscreen = IsForegroundAppFullscreen(&fgMonitor, &fgSnapshot);
+        if (fgFullscreen || fgSnapshot.isGameWindowClass || !m_temporaryFullscreenMonitors.empty()) {
+            m_displayModesDirty = true;
+        }
         const bool deferForExclusiveFs = IsExclusiveFullscreenShellDeferActive();
         const bool exclusiveGameEntry = deferForExclusiveFs ||
             (fgSnapshot.hasForeground && !fgSnapshot.isDesktopLauncher &&
@@ -3809,6 +3819,17 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
         }
         m_deferredTaskbarSuppressAfterFullscreen = false;
         HideTaskbar();
+        return 0;
+
+    case kTaskbarReshowMessage:
+        if (m_taskbarHidden && !m_shellFlyoutHold && !m_sessionLocked &&
+            MaintainNativeTaskbarSuppression()) {
+            m_taskbarMonitorQuietPasses = 0;
+            if (!m_taskbarMonitorFast) {
+                m_taskbarMonitorFast = true;
+                SetTimer(window, kTaskbarMonitorTimerId, kTaskbarMonitorIntervalMs, nullptr);
+            }
+        }
         return 0;
 
     case kTaskbarPinsSyncMessage: {
@@ -5114,6 +5135,7 @@ void DockApp::SuspendBackgroundWork() noexcept {
     StopTrayTimer();
     StopGlint();
     StopChromeInk();
+    m_badges.SetActive(false);
     SyncCursorWatchInterval();
     if (m_rendererInitialized && !IsSearchOpen()) {
         m_renderer.ReleaseHiddenResources();
@@ -5121,6 +5143,7 @@ void DockApp::SuspendBackgroundWork() noexcept {
 }
 
 void DockApp::OnSystemWake(bool sessionJustUnlocked) {
+    m_displayModesDirty = true;
     if (m_rendererInitialized) {
         m_renderer.ResetAfterWake();
     }
@@ -5140,6 +5163,8 @@ void DockApp::OnSystemWake(bool sessionJustUnlocked) {
         StartRefreshTimer();
         RefreshTray(false);
         StartTrayTimer();
+        m_badges.SetActive(m_visibility == VisibilityState::Visible ||
+            m_visibility == VisibilityState::Showing);
         if (m_visibility == VisibilityState::Visible && !m_overlayHiddenForFlyout) {
             StartBackdropTimer();
             QueueRenderFrame();
@@ -5735,6 +5760,8 @@ void DockApp::EnsureDeferredBootServicesStarted() {
     m_weather.Start(m_window, kWeatherMessage);
     SetTimer(m_window, kWeatherTimerId, WeatherService::kRefreshIntervalMs, nullptr);
     m_badges.Start(m_window, kBadgeMessage);
+    m_badges.SetActive(m_visibility == VisibilityState::Visible ||
+        m_visibility == VisibilityState::Showing);
     m_bluetooth.Start(m_window, kBluetoothMessage);
     m_bluetooth.SetHandsFree(m_config.HandsFree(), false);
     // Load persisted fan rules (does NOT start the worker unless the user has
@@ -5951,11 +5978,6 @@ void DockApp::MarkBadgesSeenFor(HWND foreground) {
     if (foreground == nullptr || !IsWindow(foreground)) {
         return;
     }
-    const bool anyToastBadge = std::ranges::any_of(m_badgeSources,
-        [](const NotificationBadges::Badge& source) { return source.fromToasts; });
-    if (!anyToastBadge) {
-        return;
-    }
     HWND root = GetAncestor(foreground, GA_ROOTOWNER);
     if (root == nullptr) {
         root = foreground;
@@ -5963,6 +5985,17 @@ void DockApp::MarkBadgesSeenFor(HWND foreground) {
     DWORD foregroundPid = 0;
     GetWindowThreadProcessId(root, &foregroundPid);
     if (foregroundPid == 0 || foregroundPid == GetCurrentProcessId()) {
+        return;
+    }
+    if (!m_badges.IsActive()) {
+        std::wstring aumid;
+        std::wstring executableName;
+        WindowCatalog::BadgeIdentifiersForWindow(root, aumid, executableName);
+        m_badges.MarkSeen(aumid, executableName);
+    }
+    const bool anyToastBadge = std::ranges::any_of(m_badgeSources,
+        [](const NotificationBadges::Badge& source) { return source.fromToasts; });
+    if (!anyToastBadge) {
         return;
     }
     for (const DisplayApp& entry : m_displayApps) {
@@ -11855,13 +11888,16 @@ void DockApp::FlushPendingLayout() {
 }
 
 void DockApp::CatchUpHiddenCatalog() {
-    const double budget = wake_policy::CatalogCatchUpBudgetSeconds(QpcSeconds(), m_postWakeUntil);
-    if (m_hiddenCatalogDirty.load(std::memory_order_relaxed) &&
-        !m_refreshInFlight.load(std::memory_order_relaxed)) {
+    const double now = QpcSeconds();
+    const double budget = wake_policy::CatalogCatchUpBudgetSeconds(now, m_postWakeUntil);
+    const bool dirty = m_hiddenCatalogDirty.load(std::memory_order_relaxed);
+    const bool stale = !dirty && m_catalogHook != nullptr &&
+        (now - m_lastCatalogCompletedAt.load(std::memory_order_relaxed)) >= 0.4;
+    if ((dirty || stale) && !m_refreshInFlight.load(std::memory_order_relaxed)) {
         m_lastWindowRefresh = 0.0;
         RefreshRunningWindows(true);
     }
-    if (budget > 0.0 && m_refreshInFlight.load(std::memory_order_relaxed)) {
+    if (dirty && budget > 0.0 && m_refreshInFlight.load(std::memory_order_relaxed)) {
         const double deadline = QpcSeconds() + budget;
         while (m_refreshInFlight.load(std::memory_order_relaxed) && QpcSeconds() < deadline) {
             PumpCatalogMessages(true);
@@ -11931,6 +11967,7 @@ void DockApp::BeginShow() {
     // Tray COM/IPC refresh stays deferred (can be 2-12ms); first paint only
     // needs the backdrop above.
     m_visibility = VisibilityState::Showing;
+    m_badges.SetActive(true);
     // Park the renderer over the slide before it is shown, so capture sees the
     // reveal instead of a moving HWND. Clear the position cache because hidden
     // moves keep SWP_NOZORDER; showing must re-assert HWND_TOPMOST.
@@ -11969,6 +12006,7 @@ void DockApp::BeginHide() {
     StopTrayTimer();
     StopBackdropTimer();
     StopGlint();
+    m_badges.SetActive(false);
     m_visibility = VisibilityState::Hiding;
     ShowWindow(m_inputWindow, SW_HIDE);
     // Grow the renderer downward before the first tick so the slide is an
@@ -12016,8 +12054,7 @@ void DockApp::AdvanceAnimation() {
     m_currentY = m_hiddenY;
     StopBackdropTimer();
     StopGlint();
-    // Keep cataloging while Hidden so apps opened off-screen are already in
-    // the row when the dock comes back. Tray/backdrop stay stopped.
+    // Hidden catalog updates are event-driven (0 Hz timer when hooks are active).
     StartRefreshTimer();
     StopTrayTimer();
     BeginOverflowHide(false);
@@ -14152,9 +14189,14 @@ void DockApp::StartRefreshTimer() noexcept {
         return;
     }
     const UINT interval = m_visibility == VisibilityState::Hidden
-        ? perf_boost_policy::DesiredHiddenRefreshMs(m_boostActive, kHiddenRefreshIntervalMs)
+        ? wake_policy::DesiredHiddenCatalogTimerMs(m_catalogHook != nullptr,
+              perf_boost_policy::DesiredHiddenRefreshMs(m_boostActive, kHiddenRefreshIntervalMs))
         : kRefreshIntervalMs;
-    SetTimer(m_window, kRefreshTimerId, interval, nullptr);
+    if (interval == 0U) {
+        KillTimer(m_window, kRefreshTimerId);
+    } else {
+        SetTimer(m_window, kRefreshTimerId, interval, nullptr);
+    }
 }
 
 void DockApp::ScheduleDeferredRefresh() noexcept {
@@ -14566,21 +14608,27 @@ void DockApp::BeginBackgroundRefresh(bool force) {
         // Persistent worker catalog: RebuildPinProfiles only re-reads COM
         // shortcuts when pins or .lnk/Squirrel mtimes changed, and Refresh
         // compares against the previous window snapshot before enriching.
+        const UINT catalogEpoch = m_hiddenCatalogEpoch.load(std::memory_order_relaxed);
+        auto finishNoChange = [&]() noexcept {
+            m_lastCatalogCompletedAt.store(QpcSeconds(), std::memory_order_relaxed);
+            if (m_hiddenCatalogEpoch.load(std::memory_order_relaxed) == catalogEpoch) {
+                m_hiddenCatalogDirty.store(false, std::memory_order_relaxed);
+            }
+        };
         const bool profilesChanged = m_workerWindows.RebuildPinProfiles(pins);
         if (!m_workerWindows.Refresh() && !profilesChanged && !force && !retryIcons) {
+            finishNoChange();
             return;
         }
 
-        const UINT catalogEpoch = m_hiddenCatalogEpoch.load(std::memory_order_relaxed);
         RefreshSnapshot snapshot = DockApp::BuildDisplayAppsSnapshot(m_workerWindows, pins, currentApps);
         snapshot.catalogEpoch = catalogEpoch;
         snapshot.refreshGeneration = generation;
         if (!snapshot.layoutChanged && !snapshot.runningChanged && !profilesChanged && !retryIcons) {
-            if (m_hiddenCatalogEpoch.load(std::memory_order_relaxed) == catalogEpoch) {
-                m_hiddenCatalogDirty.store(false, std::memory_order_relaxed);
-            }
+            finishNoChange();
             return;
         }
+        m_lastCatalogCompletedAt.store(QpcSeconds(), std::memory_order_relaxed);
         snapshot.windows = m_workerWindows;
 
         if (snapshot.layoutChanged || snapshot.runningChanged || retryIcons) {
@@ -14670,7 +14718,7 @@ void DockApp::ApplyBackgroundRefresh(UINT generation) {
         RebuildLayout(false);
         if (m_visibility == VisibilityState::Hidden && !m_inBeginShow) {
             FlushPendingLayout();
-            Log(L"Hidden catalog updated dock layout.");
+            OutputDebugStringW(L"Hidden catalog updated dock layout.\n");
             // Resize blocks this thread, so a hot-zone move during the flush
             // never posts. Sample the cursor now or the dock stays hidden.
             POINT cursor{};
@@ -15294,6 +15342,7 @@ void DockApp::SnapHideForExclusiveFullscreen() {
     StopBackdropTimer();
     StopTrayTimer();
     StopGlint();
+    m_badges.SetActive(false);
     m_visibility = VisibilityState::Hidden;
     m_currentY = m_hiddenY;
     if (m_inputWindow != nullptr) {
@@ -15446,7 +15495,9 @@ bool DockApp::MaintainNativeTaskbarSuppression() {
         return true;
     }
 
-    if (IsExclusiveFullscreenShellDeferActive()) {
+    const bool refreshDisplayModes =
+        m_displayModesDirty || !m_temporaryFullscreenMonitors.empty();
+    if (IsExclusiveFullscreenShellDeferActive(refreshDisplayModes)) {
         m_deferredTaskbarSuppressAfterFullscreen = true;
         SuspendFullscreenClaimWindowsForExclusiveFullscreen();
         return false;
@@ -15614,16 +15665,20 @@ void DockApp::RegisterForegroundWatch() noexcept {
     if (m_catalogHook == nullptr) {
         Log(L"Window show/hide hook unavailable; hidden layout uses the catalog timer only.");
     }
+    m_cloakHook = SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, nullptr,
+        &DockApp::CatalogWinEventProc, 0, 0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    m_minimizeHook = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr,
+        &DockApp::CatalogWinEventProc, 0, 0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 }
 
 void DockApp::UnregisterForegroundWatch() noexcept {
-    if (m_foregroundHook != nullptr) {
-        UnhookWinEvent(m_foregroundHook);
-        m_foregroundHook = nullptr;
-    }
-    if (m_catalogHook != nullptr) {
-        UnhookWinEvent(m_catalogHook);
-        m_catalogHook = nullptr;
+    for (HWINEVENTHOOK* hook : {&m_foregroundHook, &m_catalogHook, &m_cloakHook, &m_minimizeHook}) {
+        if (*hook != nullptr) {
+            UnhookWinEvent(*hook);
+            *hook = nullptr;
+        }
     }
 }
 
@@ -15635,23 +15690,36 @@ void CALLBACK DockApp::ForegroundWinEventProc(HWINEVENTHOOK, DWORD, HWND hwnd, L
         s_instance->UpdateLastAppForegroundPid(hwnd);
         PostMessageW(s_instance->m_window, kBadgeSeenMessage, reinterpret_cast<WPARAM>(hwnd), 0);
     }
-    s_instance->m_renderer.RequestBackdropRefresh();
+    if (s_instance->m_visibility != VisibilityState::Hidden) {
+        s_instance->m_renderer.RequestBackdropRefresh();
+    }
     s_instance->SyncSearchHotkeyForFullscreen();
     if (s_instance->m_visibility == VisibilityState::Hidden ||
         s_instance->m_visibility == VisibilityState::Hiding) {
         s_instance->m_hiddenCatalogEpoch.fetch_add(1, std::memory_order_relaxed);
         s_instance->m_hiddenCatalogDirty.store(true, std::memory_order_relaxed);
+        if (s_instance->m_visibility == VisibilityState::Hidden) {
+            PostMessageW(s_instance->m_window, kHiddenCatalogMessage, 0, 0);
+        }
     }
     PostMessageW(s_instance->m_window, kCursorWatchSyncMessage, 0, 0);
 }
 
-void CALLBACK DockApp::CatalogWinEventProc(HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObject,
+void CALLBACK DockApp::CatalogWinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject,
     LONG idChild, DWORD, DWORD) {
     if (s_instance == nullptr || s_instance->m_window == nullptr || hwnd == nullptr) {
         return;
     }
     if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF) {
         return;
+    }
+    if (event == EVENT_OBJECT_SHOW && s_instance->m_taskbarHidden && !s_instance->m_shellFlyoutHold) {
+        for (HWND taskbar : s_instance->m_hiddenTaskbars) {
+            if (taskbar == hwnd) {
+                PostMessageW(s_instance->m_window, kTaskbarReshowMessage, 0, 0);
+                return;
+            }
+        }
     }
     const VisibilityState visibility = s_instance->m_visibility;
     if (visibility != VisibilityState::Hidden && visibility != VisibilityState::Hiding) {
@@ -16323,6 +16391,7 @@ bool DockApp::IsExclusiveFullscreenShellDeferActive(bool refreshDisplayModes,
     if (refreshDisplayModes) {
         const bool fgFullscreenOrGame = d3dFullscreen || IsForegroundBorderlessFullscreen();
         RefreshTemporaryFullscreenMonitors(fgFullscreenOrGame);
+        m_displayModesDirty = false;
     }
     const bool anyTempMode = !m_temporaryFullscreenMonitors.empty();
     if (d3dFullscreenOut != nullptr) {

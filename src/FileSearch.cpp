@@ -1,4 +1,5 @@
 #include "FileSearch.h"
+#include "WakePolicy.h"
 
 #include <KnownFolders.h>
 #include <ShlObj.h>
@@ -32,9 +33,10 @@ constexpr DWORD kHelperConnectTimeoutMs = 30000;
 constexpr DWORD kPipeReadTimeoutMs = 60000;
 constexpr DWORD kActivePollMs = 250;
 constexpr DWORD kWarmGracePollMs = 1000;
-constexpr DWORD kHibernatedPollMs = 60000;
+constexpr DWORD kHibernatedPollMs = 300000;
 constexpr ULONGLONG kResidentIdleGraceMs = 3000ULL;
-constexpr LONGLONG kMaxHibernatedJournalBacklogBytes = 16LL << 20;
+constexpr LONGLONG kMaxHibernatedJournalBacklogBytes = 24LL << 20;
+constexpr int64_t kMinUsnAdvanceForSaveBytes = 4LL << 20;
 constexpr DWORD kRetryBuildMs = 5U * 60U * 1000U;
 constexpr uint32_t kCacheFileMagic = 0x31434448U;  // "HDC1"
 constexpr uint32_t kFsiPayloadMagic = 0x31495346U; // "FSI1"
@@ -1180,7 +1182,8 @@ bool FileSearchService::BuildIndex(std::unique_ptr<FileIndex>& index, std::vecto
         if (handle == INVALID_HANDLE_VALUE) {
             continue;
         }
-        journals.push_back({start.volume, start.letter, handle, start.journalId, start.nextUsn, privileged});
+        journals.push_back({start.volume, start.letter, handle, start.journalId, start.nextUsn,
+            start.nextUsn, privileged});
     }
     std::lock_guard lock(m_statusLock);
     m_status.canEnableMft = mode == FileSearchMode::Folders && !elevated && !denied;
@@ -1277,7 +1280,8 @@ bool FileSearchService::LoadCachedIndex(std::unique_ptr<FileIndex>& index, std::
             closeOpened();
             return false;
         }
-        opened.push_back({cj.volume, letter, handle, cj.journalId, cj.nextUsn, privileged});
+        opened.push_back({cj.volume, letter, handle, cj.journalId, cj.nextUsn, cj.nextUsn,
+            privileged});
     }
     if (!metadataOnly) {
         auto loaded = std::make_unique<FileIndex>();
@@ -1298,7 +1302,7 @@ bool FileSearchService::LoadCachedIndex(std::unique_ptr<FileIndex>& index, std::
     return true;
 }
 
-bool FileSearchService::SaveCachedIndex() const noexcept {
+bool FileSearchService::SaveCachedIndex() noexcept {
     try {
         std::shared_lock lock(m_indexLock);
         FileSearchMode mode = FileSearchMode::Starting;
@@ -1340,6 +1344,9 @@ bool FileSearchService::SaveCachedIndex() const noexcept {
             DeleteFileW(tmpPath.c_str());
             return false;
         }
+        for (Journal& j : m_journals) {
+            j.savedUsn = j.nextUsn;
+        }
         return true;
     } catch (...) {
         return false;
@@ -1369,6 +1376,7 @@ FileSearchService::PollStatus FileSearchService::PollJournals() {
     std::vector<BYTE>& buffer = m_journalBuffer;
     buffer.resize(kJournalBufferBytes);
     PollStatus status = PollStatus::CaughtUp;
+    int64_t maxUsnAdvance = 0;
     for (Journal& journal : m_journals) {
         READ_USN_JOURNAL_DATA_V0 read{};
         read.StartUsn = journal.nextUsn;
@@ -1419,7 +1427,6 @@ FileSearchService::PollStatus FileSearchService::PollJournals() {
             // the 8-byte next USN after scanning past records outside kJournalReasons.
             const bool advanced = next > journal.nextUsn;
             if (advanced) {
-                m_dirtySinceSave = true;
                 read.StartUsn = next;
                 journal.nextUsn = next;
             }
@@ -1431,9 +1438,15 @@ FileSearchService::PollStatus FileSearchService::PollJournals() {
         if (!journalComplete && status == PollStatus::CaughtUp) {
             status = PollStatus::Incomplete;
         }
+        if (journal.nextUsn > journal.savedUsn) {
+            maxUsnAdvance = (std::max)(maxUsnAdvance, journal.nextUsn - journal.savedUsn);
+        }
+    }
+    if (wake_policy::ShouldSaveFileSearchCache(
+            !updates.empty(), maxUsnAdvance, kMinUsnAdvanceForSaveBytes)) {
+        m_dirtySinceSave = true;
     }
     if (!updates.empty()) {
-        m_dirtySinceSave = true;
         std::unique_lock lock(m_indexLock);
         if (m_index != nullptr) {
             for (const Update& update : updates) {
@@ -1550,7 +1563,7 @@ void FileSearchService::IndexThread() {
                             break;
                         }
                         const LONGLONG cap = live.MaximumSize > 0
-                            ? (std::min)(static_cast<LONGLONG>(live.MaximumSize / 2ULL),
+                            ? (std::min)(static_cast<LONGLONG>((live.MaximumSize * 3ULL) / 4ULL),
                                   kMaxHibernatedJournalBacklogBytes)
                             : kMaxHibernatedJournalBacklogBytes;
                         if (live.NextUsn - j.nextUsn >= cap) {

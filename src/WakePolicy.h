@@ -64,6 +64,23 @@ inline constexpr int kWorkAreaStormMaxEvents = 6;
     return sessionLocked || displayOff;
 }
 
+// When the WinEvent catalog hook is installed, hidden-dock updates are driven
+// by window show/hide/cloak/foreground events plus catch-up on reveal, so no
+// standing 400 ms polling timer is needed (0 Hz idle). Falls back to polling
+// only when the hook is unavailable.
+[[nodiscard]] constexpr uint32_t DesiredHiddenCatalogTimerMs(bool hasCatalogHook,
+    uint32_t fallbackIntervalMs) noexcept {
+    return hasCatalogHook ? 0U : fallbackIntervalMs;
+}
+
+// Rewriting the multi-megabyte search-index cache on hibernate is only worth
+// the disk I/O when structural index entries changed or the USN cursor moved
+// far enough that re-scanning on next open would be noticeable.
+[[nodiscard]] constexpr bool ShouldSaveFileSearchCache(bool indexEntriesMutated,
+    int64_t maxUsnAdvanceBytes, int64_t minUsnAdvanceForSaveBytes) noexcept {
+    return indexEntriesMutated || maxUsnAdvanceBytes >= minUsnAdvanceForSaveBytes;
+}
+
 [[nodiscard]] constexpr bool ShouldUsePostWakeCursorWatch(bool hidden, bool sessionLocked,
     double nowSeconds, double postWakeUntilSeconds) noexcept {
     return hidden && !sessionLocked && postWakeUntilSeconds > 0.0 &&

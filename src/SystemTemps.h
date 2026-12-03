@@ -28,7 +28,8 @@
 //      CreateFile requires elevation on Windows; when Dock is not elevated a
 //      one-time UAC installs scheduled task HoverDockCpuSensor (ONLOGON /
 //      RL HIGHEST) that runs Dock.exe --cpu-sensor (same binary, no .NET) and
-//      publishes %LOCALAPPDATA%\LiquidGlassDock\cpu-temp.bin.
+//      serves live CPU package temperature on demand over a same-user named
+//      pipe (zero idle CPU, zero disk writes).
 //   3. Core Temp shared memory ("CoreTempMappingObject") when Core Temp is
 //      running -- max core reading, converted from F / delta-to-TjMax.
 //   4. HWiNFO shared memory ("Global\HWiNFO_SENS_SM2") when Shared Memory
@@ -89,7 +90,8 @@ void RequestSystemTemps(HWND notifyHwnd, UINT notifyMsg) noexcept;
 bool LatestSystemTemps(SystemTempsReading& out);
 
 // Headless elevated sibling: Dock.exe --cpu-sensor
-// Opens PawnIO + IntelMSR, publishes cpu-temp.bin every ~1.5 s. Returns process exit code.
+// Opens PawnIO (IntelMSR / AMDFamily17) and serves on-demand CPU temp + fan
+// control requests over same-user named pipes (0% idle CPU, 0 disk writes).
 int RunCpuSensorWorker() noexcept;
 
 // One-shot elevated installer: Dock.exe --install-cpu-sensor

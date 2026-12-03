@@ -1500,6 +1500,24 @@ bool WindowCatalog::MatchesAppUserModelId(const PinnedApp& app, HWND runningWind
     return !path.empty() && PathMatchesPackageFamily(CachedNormalizedPathStatic(path), family);
 }
 
+void WindowCatalog::BadgeIdentifiersForWindow(HWND window, std::wstring& outAumid,
+    std::wstring& outExecutableName) {
+    outAumid.clear();
+    outExecutableName.clear();
+    if (window == nullptr || IsWindow(window) == FALSE) {
+        return;
+    }
+    outAumid = CachedAppUserModelId(window);
+    DWORD processId = 0;
+    GetWindowThreadProcessId(window, &processId);
+    if (processId != 0) {
+        const std::wstring path = CachedExecutablePath(processId);
+        if (!path.empty()) {
+            outExecutableName = FileNameWithoutExtension(path);
+        }
+    }
+}
+
 const WindowCatalog::PinMatchProfile* WindowCatalog::ProfileForPin(
     const PinnedApp& pin) const noexcept {
     for (const PinMatchProfile& profile : m_pinProfiles) {

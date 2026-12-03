@@ -234,8 +234,9 @@ void WeatherService::WorkerLoop() {
                     lon = m_lon;
                 }
             }
+            bool resolvedFreshLocation = false;
             if (!m_haveLocation) {
-                ResolveLocation(lat, lon);
+                resolvedFreshLocation = ResolveLocation(lat, lon);
             }
 
             Snapshot next;
@@ -253,7 +254,9 @@ void WeatherService::WorkerLoop() {
                     m_lon = lon;
                     m_haveLocation = true;
                 }
-                SaveCachedLocation(lat, lon);
+                if (resolvedFreshLocation) {
+                    SaveCachedLocation(lat, lon);
+                }
                 if (changed && m_notifyWindow != nullptr && IsWindow(m_notifyWindow) != FALSE &&
                     m_notifyMessage != 0) {
                     PostMessageW(m_notifyWindow, m_notifyMessage, 0, 0);
@@ -265,12 +268,11 @@ void WeatherService::WorkerLoop() {
         if (!m_running) {
             break;
         }
-        const DWORD wait = WaitForSingleObject(m_wakeEvent, kRefreshIntervalMs);
+        // DockApp's kWeatherTimerId drives the 12-minute cadence (and pauses
+        // during Boost gaming); park here at 0% CPU until signaled.
+        static_cast<void>(WaitForSingleObject(m_wakeEvent, INFINITE));
         if (!m_running) {
             break;
-        }
-        if (wait == WAIT_TIMEOUT) {
-            m_refreshRequested.store(true);
         }
     }
 }

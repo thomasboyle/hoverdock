@@ -204,6 +204,8 @@ private:
     static constexpr UINT kQsFansResultMessage = WM_APP + 48;
     // Wireless peripheral & AirPods battery worker published a new snapshot.
     static constexpr UINT kQsBatteryResultMessage = WM_APP + 49;
+    // Explorer attempted to unhide a suppressed taskbar window (EVENT_OBJECT_SHOW).
+    static constexpr UINT kTaskbarReshowMessage = WM_APP + 50;
     static constexpr UINT_PTR kWeatherTimerId = 10;
     static constexpr UINT_PTR kRefreshTimerId = 1;
     static constexpr UINT_PTR kDeferredRefreshTimerId = 2;
@@ -263,7 +265,7 @@ private:
     static constexpr UINT kBackdropIdleIntervalMs = 125;
     static constexpr UINT kBackdropRestingIntervalMs = 33;
     static constexpr UINT kTaskbarMonitorIntervalMs = 100;
-    static constexpr UINT kTaskbarMonitorSlowIntervalMs = 5000;
+    static constexpr UINT kTaskbarMonitorSlowIntervalMs = 30000;
     static constexpr int kTaskbarMonitorCalmPasses = 5;
     static constexpr UINT kTrayIntervalMs = 1000;
     // Dock face clock uses TIME_NOSECONDS. While Quick Settings is closed, StartTrayTimer
@@ -1151,8 +1153,12 @@ private:
     uint64_t m_lastHookEventCount = 0;
     HWINEVENTHOOK m_foregroundHook = nullptr;
     HWINEVENTHOOK m_catalogHook = nullptr;
+    HWINEVENTHOOK m_cloakHook = nullptr;
+    HWINEVENTHOOK m_minimizeHook = nullptr;
     bool m_inBeginShow = false;
+    bool m_displayModesDirty = true;
     std::atomic<bool> m_hiddenCatalogDirty{false};
+    std::atomic<double> m_lastCatalogCompletedAt{0.0};
     // Runs every catalog refresh (BeginBackgroundRefresh) on one COM thread.
     StaWorker m_catalogWorker;
     std::atomic<UINT> m_hiddenCatalogEpoch{0};
