@@ -146,6 +146,12 @@ constexpr BYTE kInputWindowAlpha = 1;
 #ifndef EVENT_OBJECT_UNCLOAKED
 #define EVENT_OBJECT_UNCLOAKED 0x8018
 #endif
+#ifndef HSHELL_WINDOWREPLACED
+#define HSHELL_WINDOWREPLACED 13
+#endif
+#ifndef HSHELL_RUDEAPPACTIVATED
+#define HSHELL_RUDEAPPACTIVATED (HSHELL_WINDOWACTIVATED | 0x8000)
+#endif
 constexpr wchar_t kStartTarget[] = L"dock:start";
 constexpr wchar_t kSearchTarget[] = L"dock:search";
 constexpr wchar_t kDividerTarget[] = L"dock:divider";
@@ -3442,6 +3448,19 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
         HandleOverflowClick(hit, WM_LBUTTONUP);
         return 0;
     }
+    if (m_shellHookMessage != 0 && message == m_shellHookMessage) {
+        const WPARAM code = wParam & 0x7FFFU;
+        if ((code == HSHELL_WINDOWCREATED || code == HSHELL_WINDOWDESTROYED ||
+                code == HSHELL_WINDOWREPLACED || code == HSHELL_WINDOWACTIVATED) &&
+            (m_visibility == VisibilityState::Hidden || m_visibility == VisibilityState::Hiding)) {
+            m_hiddenCatalogEpoch.fetch_add(1, std::memory_order_relaxed);
+            m_hiddenCatalogDirty.store(true, std::memory_order_relaxed);
+            if (m_visibility == VisibilityState::Hidden) {
+                ScheduleDeferredRefresh();
+            }
+        }
+        return 0;
+    }
 
     switch (message) {
     case WM_NCHITTEST: {
@@ -3625,6 +3644,10 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
         // Foreground just changed. Drop the elevation & fullscreen caches before
         // the cadence sync so Task Manager / fullscreen transitions take effect now.
         m_elevatedForegroundValid = false;
+        m_elevatedForegroundHwnd = nullptr;
+        m_elevatedFgHookCountAtFocus = m_mouseHookEventCount.load(std::memory_order_relaxed);
+        m_cursorWatchCalm = false;
+        m_cursorWatchStationaryPumps = 0;
         m_fgBorderlessValid = false;
         UpdateLastAppForegroundPid(GetForegroundWindow());
         if (m_lastAppForegroundPid != 0 && PerfBoost::MayNeedFocusRestore(m_lastAppForegroundPid)) {
@@ -3819,17 +3842,6 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
         }
         m_deferredTaskbarSuppressAfterFullscreen = false;
         HideTaskbar();
-        return 0;
-
-    case kTaskbarReshowMessage:
-        if (m_taskbarHidden && !m_shellFlyoutHold && !m_sessionLocked &&
-            MaintainNativeTaskbarSuppression()) {
-            m_taskbarMonitorQuietPasses = 0;
-            if (!m_taskbarMonitorFast) {
-                m_taskbarMonitorFast = true;
-                SetTimer(window, kTaskbarMonitorTimerId, kTaskbarMonitorIntervalMs, nullptr);
-            }
-        }
         return 0;
 
     case kTaskbarPinsSyncMessage: {
@@ -11891,7 +11903,7 @@ void DockApp::CatchUpHiddenCatalog() {
     const double now = QpcSeconds();
     const double budget = wake_policy::CatalogCatchUpBudgetSeconds(now, m_postWakeUntil);
     const bool dirty = m_hiddenCatalogDirty.load(std::memory_order_relaxed);
-    const bool stale = !dirty && m_catalogHook != nullptr &&
+    const bool stale = !dirty && m_shellHookRegistered &&
         (now - m_lastCatalogCompletedAt.load(std::memory_order_relaxed)) >= 0.4;
     if ((dirty || stale) && !m_refreshInFlight.load(std::memory_order_relaxed)) {
         m_lastWindowRefresh = 0.0;
@@ -14189,7 +14201,7 @@ void DockApp::StartRefreshTimer() noexcept {
         return;
     }
     const UINT interval = m_visibility == VisibilityState::Hidden
-        ? wake_policy::DesiredHiddenCatalogTimerMs(m_catalogHook != nullptr,
+        ? wake_policy::DesiredHiddenCatalogTimerMs(m_shellHookRegistered,
               perf_boost_policy::DesiredHiddenRefreshMs(m_boostActive, kHiddenRefreshIntervalMs))
         : kRefreshIntervalMs;
     if (interval == 0U) {
@@ -15609,10 +15621,16 @@ UINT DockApp::DesiredCursorWatchIntervalMs() const noexcept {
         if (m_mouseHookSuspendedForBoost || m_mouseHookSuspendedForExclusiveFullscreen) {
             return kCursorWatchHiddenIntervalMs;
         }
-        if (m_mouseHook == nullptr || IsElevatedForeground() ||
+        if (m_mouseHook == nullptr ||
             wake_policy::ShouldUsePostWakeCursorWatch(
                 true, m_sessionLocked, QpcSeconds(), m_postWakeUntil)) {
             return kCursorWatchIntervalMs;
+        }
+        if (IsElevatedForeground()) {
+            return wake_policy::DesiredHiddenElevatedWatchMs(m_mouseHook != nullptr,
+                m_elevatedFgHookCountAtFocus,
+                m_mouseHookEventCount.load(std::memory_order_relaxed),
+                m_cursorWatchCalm, kCursorWatchIntervalMs, kCursorWatchCalmIntervalMs);
         }
         return kCursorWatchHiddenIntervalMs;
     }
@@ -15659,11 +15677,14 @@ void DockApp::RegisterForegroundWatch() noexcept {
     if (m_foregroundHook == nullptr) {
         Log(L"Foreground WinEvent hook unavailable; elevated FG uses timer/taskbar sync only.");
     }
-    m_catalogHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, nullptr,
-        &DockApp::CatalogWinEventProc, 0, 0,
-        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    if (m_catalogHook == nullptr) {
-        Log(L"Window show/hide hook unavailable; hidden layout uses the catalog timer only.");
+    // Top-level shell window notifications only (zero child-control/caret/UIA wakeups).
+    if (m_window != nullptr && !m_shellHookRegistered) {
+        m_shellHookMessage = RegisterWindowMessageW(L"SHELLHOOK");
+        m_shellHookRegistered = m_shellHookMessage != 0 &&
+            RegisterShellHookWindow(m_window) != FALSE;
+        if (!m_shellHookRegistered) {
+            Log(L"Shell window hook unavailable; hidden layout uses the catalog timer only.");
+        }
     }
     m_cloakHook = SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, nullptr,
         &DockApp::CatalogWinEventProc, 0, 0,
@@ -15674,7 +15695,11 @@ void DockApp::RegisterForegroundWatch() noexcept {
 }
 
 void DockApp::UnregisterForegroundWatch() noexcept {
-    for (HWINEVENTHOOK* hook : {&m_foregroundHook, &m_catalogHook, &m_cloakHook, &m_minimizeHook}) {
+    if (m_shellHookRegistered && m_window != nullptr) {
+        DeregisterShellHookWindow(m_window);
+    }
+    m_shellHookRegistered = false;
+    for (HWINEVENTHOOK* hook : {&m_foregroundHook, &m_cloakHook, &m_minimizeHook}) {
         if (*hook != nullptr) {
             UnhookWinEvent(*hook);
             *hook = nullptr;
@@ -15705,21 +15730,13 @@ void CALLBACK DockApp::ForegroundWinEventProc(HWINEVENTHOOK, DWORD, HWND hwnd, L
     PostMessageW(s_instance->m_window, kCursorWatchSyncMessage, 0, 0);
 }
 
-void CALLBACK DockApp::CatalogWinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject,
+void CALLBACK DockApp::CatalogWinEventProc(HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObject,
     LONG idChild, DWORD, DWORD) {
     if (s_instance == nullptr || s_instance->m_window == nullptr || hwnd == nullptr) {
         return;
     }
     if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF) {
         return;
-    }
-    if (event == EVENT_OBJECT_SHOW && s_instance->m_taskbarHidden && !s_instance->m_shellFlyoutHold) {
-        for (HWND taskbar : s_instance->m_hiddenTaskbars) {
-            if (taskbar == hwnd) {
-                PostMessageW(s_instance->m_window, kTaskbarReshowMessage, 0, 0);
-                return;
-            }
-        }
     }
     const VisibilityState visibility = s_instance->m_visibility;
     if (visibility != VisibilityState::Hidden && visibility != VisibilityState::Hiding) {
@@ -15737,13 +15754,12 @@ void CALLBACK DockApp::CatalogWinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd
 }
 
 bool DockApp::IsElevatedForeground() const noexcept {
-    const double now = QpcSeconds();
-    constexpr double kCacheSeconds = 0.5;
-    if (m_elevatedForegroundValid && (now - m_elevatedForegroundCheckedAt) < kCacheSeconds) {
+    const HWND foreground = GetForegroundWindow();
+    if (m_elevatedForegroundValid && foreground == m_elevatedForegroundHwnd) {
         return m_elevatedForegroundCached;
     }
-    m_elevatedForegroundCached = IsWindowProcessElevated(GetForegroundWindow());
-    m_elevatedForegroundCheckedAt = now;
+    m_elevatedForegroundHwnd = foreground;
+    m_elevatedForegroundCached = IsWindowProcessElevated(foreground);
     m_elevatedForegroundValid = true;
     return m_elevatedForegroundCached;
 }
@@ -15769,11 +15785,12 @@ void DockApp::PumpCursorWatch() {
     }
     m_lastPointerSampleAt = now;
     if (cursor.x == m_lastCursor.x && cursor.y == m_lastCursor.y) {
-        if (m_visibility == VisibilityState::Visible && !IsDragActive()) {
+        if ((m_visibility == VisibilityState::Visible || m_visibility == VisibilityState::Hidden) &&
+            !IsDragActive()) {
             if (m_cursorWatchStationaryPumps < 0xFFFFu) {
                 ++m_cursorWatchStationaryPumps;
             }
-            // ~330 ms of stillness at 33 ms before calming (reduces visible idle wakes).
+            // ~330 ms of stillness at 33 ms before calming (reduces idle wakes).
             if (!m_cursorWatchCalm && m_cursorWatchStationaryPumps >= 10) {
                 m_cursorWatchCalm = true;
                 SyncCursorWatchInterval();

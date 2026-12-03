@@ -81,6 +81,18 @@ inline constexpr int kWorkAreaStormMaxEvents = 6;
     return indexEntriesMutated || maxUsnAdvanceBytes >= minUsnAdvanceForSaveBytes;
 }
 
+// Elevated-foreground hidden cursor watch: once WH_MOUSE_LL delivers an event
+// under the current elevated window it is proven not UIPI-blocked (0 Hz);
+// otherwise calm when stationary and poll fast while moving.
+[[nodiscard]] constexpr uint32_t DesiredHiddenElevatedWatchMs(bool hasHook,
+    uint64_t hookCountAtFocus, uint64_t currentHookCount, bool cursorCalm,
+    uint32_t activeMs, uint32_t calmMs) noexcept {
+    if (hasHook && currentHookCount != hookCountAtFocus) {
+        return 0U;
+    }
+    return cursorCalm ? calmMs : activeMs;
+}
+
 [[nodiscard]] constexpr bool ShouldUsePostWakeCursorWatch(bool hidden, bool sessionLocked,
     double nowSeconds, double postWakeUntilSeconds) noexcept {
     return hidden && !sessionLocked && postWakeUntilSeconds > 0.0 &&

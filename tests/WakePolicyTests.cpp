@@ -19,6 +19,7 @@ int g_failures = 0;
 void TestIconReloadAndWakeActivationPolicy() {
     using wake_policy::CatalogCatchUpBudgetSeconds;
     using wake_policy::DesiredHiddenCatalogTimerMs;
+    using wake_policy::DesiredHiddenElevatedWatchMs;
     using wake_policy::ShouldReloadIconsForExtent;
     using wake_policy::ShouldSaveFileSearchCache;
     using wake_policy::ShouldSuspendBackgroundWork;
@@ -45,6 +46,13 @@ void TestIconReloadAndWakeActivationPolicy() {
     EXPECT(ShouldSaveFileSearchCache(false, kThreshold, kThreshold));
     EXPECT(ShouldSaveFileSearchCache(true, 0LL, kThreshold));
     EXPECT(ShouldSaveFileSearchCache(true, 1024LL, kThreshold));
+
+    // Elevated-FG hidden cursor watch drops to 0 Hz once WH_MOUSE_LL proves
+    // delivery, and otherwise calms when stationary.
+    EXPECT(DesiredHiddenElevatedWatchMs(true, 10ULL, 11ULL, false, 33U, 250U) == 0U);
+    EXPECT(DesiredHiddenElevatedWatchMs(true, 10ULL, 10ULL, false, 33U, 250U) == 33U);
+    EXPECT(DesiredHiddenElevatedWatchMs(true, 10ULL, 10ULL, true, 33U, 250U) == 250U);
+    EXPECT(DesiredHiddenElevatedWatchMs(false, 10ULL, 11ULL, true, 33U, 250U) == 250U);
 
     // WM_DISPLAYCHANGE on wake with unchanged DPI/scale must NOT reload icons.
     EXPECT(!ShouldReloadIconsForExtent(84U, 84U));

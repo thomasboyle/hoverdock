@@ -204,8 +204,6 @@ private:
     static constexpr UINT kQsFansResultMessage = WM_APP + 48;
     // Wireless peripheral & AirPods battery worker published a new snapshot.
     static constexpr UINT kQsBatteryResultMessage = WM_APP + 49;
-    // Explorer attempted to unhide a suppressed taskbar window (EVENT_OBJECT_SHOW).
-    static constexpr UINT kTaskbarReshowMessage = WM_APP + 50;
     static constexpr UINT_PTR kWeatherTimerId = 10;
     static constexpr UINT_PTR kRefreshTimerId = 1;
     static constexpr UINT_PTR kDeferredRefreshTimerId = 2;
@@ -1151,10 +1149,12 @@ private:
     std::atomic<uint64_t> m_mouseHookEventCount{0};
     std::atomic<uint32_t> m_mouseHookEpoch{1};
     uint64_t m_lastHookEventCount = 0;
+    uint64_t m_elevatedFgHookCountAtFocus = 0;
     HWINEVENTHOOK m_foregroundHook = nullptr;
-    HWINEVENTHOOK m_catalogHook = nullptr;
     HWINEVENTHOOK m_cloakHook = nullptr;
     HWINEVENTHOOK m_minimizeHook = nullptr;
+    UINT m_shellHookMessage = 0;
+    bool m_shellHookRegistered = false;
     bool m_inBeginShow = false;
     bool m_displayModesDirty = true;
     std::atomic<bool> m_hiddenCatalogDirty{false};
@@ -1178,7 +1178,7 @@ private:
     // Invalidated on kCursorWatchSyncMessage when the foreground changes.
     mutable bool m_elevatedForegroundValid = false;
     mutable bool m_elevatedForegroundCached = false;
-    mutable double m_elevatedForegroundCheckedAt = 0.0;
+    mutable HWND m_elevatedForegroundHwnd = nullptr;
     mutable bool m_fgBorderlessValid = false;
     mutable bool m_fgBorderlessCached = false;
     mutable HMONITOR m_fgBorderlessMonitor = nullptr;

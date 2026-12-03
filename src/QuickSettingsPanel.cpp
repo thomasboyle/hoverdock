@@ -2031,11 +2031,15 @@ int64_t MediaPositionAt(const MediaState& state, ULONGLONG nowMs) noexcept {
 
 void WakeMedia(unsigned bits) {
     MediaBridge& media = Media();
+    bool notify = false;
     {
         std::lock_guard<std::mutex> lock(media.mutex);
         media.dirty |= bits;
+        notify = media.demandMs != 0 && GetTickCount64() - media.demandMs < kMediaDemandMs;
     }
-    media.wake.notify_one();
+    if (notify) {
+        media.wake.notify_one();
+    }
 }
 
 // Bounded, null-safe wait for a WinRT async call. A player that stalls
@@ -2588,11 +2592,10 @@ void MediaWorker() {
             for (;;) {
                 const ULONGLONG now = GetTickCount64();
                 demand = media.demandMs != 0 && now - media.demandMs < kMediaDemandMs;
-                if (media.dirty != 0 || !media.requests.empty()) {
+                if (!media.requests.empty() || (demand && media.dirty != 0)) {
                     break;
                 }
-                // Safety poll only while Quick Settings is open: corrects drift
-                // and catches apps that skip events. Closed = events only.
+                // Closed = sleep at 0% CPU; dirty events stay coalesced until Quick Settings opens.
                 if (!demand) {
                     media.sleeping = true;
                     media.wake.wait(lock);
