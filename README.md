@@ -39,6 +39,7 @@ No Electron. No WebView. No Acrylic hacks. Just a single, fast native executable
 - 🛟 **Safe by design.** It auto-imports your existing taskbar pins on first run, and restores your taskbar on exit or crash. You can't get locked out.
 - 🔎 **Spotlight for Windows.** Press **Ctrl + Space** and a glass search panel appears above the dock. Apps, files and folders match as you type, straight from the NTFS Master File Table, and stay current through the change journal. Results arrive in milliseconds, even on drives with millions of files. It opens on whichever screen your cursor is on. Like the dock, it stays out of fullscreen apps and games: Ctrl + Space goes to the game instead.
 - ✨ **Ask AI from Search.** Type a question and press **Ctrl + Enter** for a streamed answer from Groq (Qwen 3.8 27B by default) with formatted text, tables, highlighted code, links and images. When it searches the web, a **Sources** badge lists every page it used.
+- 📸 **macOS-style Screenshots.** Press **PrtScn** to replace Windows Snipping Tool with a crisp selection overlay (area drag, **Space**-drag to reposition, **Space** for window capture, or full screen), instant clipboard copy, a floating bottom-right preview, and a lean markup editor with **Pencil**, **Redact** (Solid & Mosaic), and UI-suited colours.
 - 🤫 **Stays out of your way.** Per-user install (no admin), launch at startup, and silent auto-updates from GitHub Releases.
 
 **And more:** Quick Settings (including a macOS-style **Battery** control for wireless peripherals and AirPods Left/Right/Case levels), a Start shortcut, Per-Monitor V2 DPI awareness, UWP app support, and a weather widget.
@@ -65,6 +66,7 @@ Your taskbar pins are imported automatically, so your dock is ready the first ti
 | Copy a result's path | **Ctrl + C** |
 | Ask AI about what you typed | **Ctrl + Enter** (Esc goes back to results) |
 | Attach an image for AI | **Ctrl + V** an image, or click 📎 in the search bar |
+| Take a screenshot (replaces Snipping Tool) | Press **PrtScn** to toggle selection (**Space** for window mode); auto-copies to clipboard; click the bottom preview to annotate with Pencil, Redact & colours |
 
 ### Search
 

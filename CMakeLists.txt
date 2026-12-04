@@ -53,6 +53,8 @@ add_executable(Dock WIN32
     src/FileSearchIndex.cpp
     src/FileSearch.cpp
     src/SearchHotkey.cpp
+    src/ScreenshotHotkey.cpp
+    src/ScreenshotController.cpp
     src/DockSearch.cpp
     src/AiMarkdown.cpp
     src/AiAnswerView.cpp
@@ -253,6 +255,7 @@ if(DOCK_BUILD_TESTS)
     add_dock_test(PeripheralBatteryTests tests/PeripheralBatteryTests.cpp)
     add_dock_test(PerfBoostPolicyTests tests/PerfBoostPolicyTests.cpp)
     add_dock_test(HoverPreviewPolicyTests tests/HoverPreviewPolicyTests.cpp)
+    add_dock_test(ScreenshotModelTests tests/ScreenshotModelTests.cpp)
     add_dock_test(DockConfigTests tests/DockConfigTests.cpp src/DockConfig.cpp src/GroqProtocol.cpp)
     target_link_libraries(DockConfigTests PRIVATE ole32 shell32 advapi32 crypt32)
     # AI answer pipeline benchmark (streaming parse/convert, request JSON); not a CTest.
@@ -260,6 +263,7 @@ if(DOCK_BUILD_TESTS)
     add_dock_test(FanControlBench tests/FanControlBench.cpp)
     add_dock_test(PerfBoostBench tests/PerfBoostBench.cpp)
     add_dock_test(BluetoothBench tests/BluetoothBench.cpp)
+    add_dock_test(ScreenshotBench tests/ScreenshotBench.cpp)
     add_test(NAME AiMarkdownTests COMMAND AiMarkdownTests)
     add_test(NAME GroqProtocolTests COMMAND GroqProtocolTests)
     add_test(NAME SearchAnimationTests COMMAND SearchAnimationTests)
@@ -274,6 +278,7 @@ if(DOCK_BUILD_TESTS)
     add_test(NAME PeripheralBatteryTests COMMAND PeripheralBatteryTests)
     add_test(NAME PerfBoostPolicyTests COMMAND PerfBoostPolicyTests)
     add_test(NAME HoverPreviewPolicyTests COMMAND HoverPreviewPolicyTests)
+    add_test(NAME ScreenshotModelTests COMMAND ScreenshotModelTests)
     add_test(NAME DockConfigTests COMMAND DockConfigTests)
 endif()
 

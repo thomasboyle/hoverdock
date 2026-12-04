@@ -12,6 +12,8 @@
 #include "SearchAnimation.h"
 #include "DockReorderAnimation.h"
 #include "SearchHotkey.h"
+#include "ScreenshotController.h"
+#include "ScreenshotHotkey.h"
 #include "WindowCatalog.h"
 #include "SystemTray.h"
 #include "Bluetooth.h"
@@ -208,6 +210,8 @@ private:
     static constexpr UINT kQsBatteryResultMessage = WM_APP + 49;
     // Asynchronous 1 Hz Quick Settings tray refresh completed on worker.
     static constexpr UINT kTrayAsyncResultMessage = WM_APP + 50;
+    // Global Print Screen hotkey toggled Hoverdock screenshots.
+    static constexpr UINT kScreenshotHotkeyMessage = WM_APP + 51;
     static constexpr UINT_PTR kWeatherTimerId = 10;
     static constexpr UINT_PTR kRefreshTimerId = 1;
     static constexpr UINT_PTR kDeferredRefreshTimerId = 2;
@@ -406,6 +410,7 @@ private:
         DepthShade,
         HandsFree,
         WindowPreviews,
+        ScreenshotHotkey,
         LightPanels,
         CheckNow,
         Close,
@@ -793,6 +798,8 @@ private:
     void EnsureSearchFonts(float scale);
     void DestroySearchFonts() noexcept;
     void StartSearchHotkey();
+    void StartScreenshotHotkey();
+    void StopScreenshotServices() noexcept;
     void StartSearchServices();
     void StopSearchServices() noexcept;
     // Search panel glass: the dock's own material and corner (live-refreshed
@@ -1308,6 +1315,9 @@ private:
     // ---- Spotlight Search ----
     FileSearchService m_fileSearch;
     SearchHotkey m_searchHotkey;
+    // ---- Screenshots (Print Screen) ----
+    ScreenshotHotkey m_screenshotHotkey;
+    ScreenshotController m_screenshot;
     bool m_searchHotkeyTrackMonitor = false;
     HMONITOR m_searchHotkeyLastMonitor = nullptr;
     RECT m_searchHotkeyLastMonitorRect{};

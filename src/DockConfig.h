@@ -38,6 +38,9 @@ public:
     // Ctrl+Space opens dock Search (dock.ini SearchHotkey=0 leaves Ctrl+Space
     // to apps and input methods).
     [[nodiscard]] bool SearchHotkey() const noexcept;
+    // Print Screen opens Hoverdock screenshots, replacing Windows Snipping Tool.
+    [[nodiscard]] bool ScreenshotHotkey() const noexcept;
+    void SetScreenshotHotkey(bool enabled) noexcept;
     [[nodiscard]] bool LaunchAtStartup() const noexcept;
     void SetLaunchAtStartup(bool enabled) noexcept;
     [[nodiscard]] bool CheckForUpdates() const noexcept;
@@ -136,6 +139,7 @@ private:
     bool m_hadUnreadableExistingFile = false;
     std::wstring m_aiModel;
     bool m_searchHotkey = true;
+    bool m_screenshotHotkey = true;
     bool m_launchAtStartup = false;
     bool m_checkForUpdates = true;
     bool m_rimLight = false;

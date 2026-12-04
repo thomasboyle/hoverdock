@@ -2672,6 +2672,7 @@ int DockApp::Run() {
     // triggerable immediately (Search falls back to CPU glass until D3D12 is
     // ready and upgrades seamlessly once kRendererReadyMessage arrives).
     StartSearchHotkey();
+    StartScreenshotHotkey();
 
     // Install WH_MOUSE_LL right before entering the message loop so hook
     // callbacks are pumped immediately with zero risk of LowLevelHooksTimeout
@@ -4259,6 +4260,10 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
         SyncSearchHotkeyForFullscreen();
         return 0;
 
+    case kScreenshotHotkeyMessage:
+        m_screenshot.Toggle(m_window);
+        return 0;
+
     case kSearchMftAccessMessage:
         m_searchMftPrompting = false;
         if (wParam != 0) {
@@ -4518,6 +4523,7 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
         UnregisterSystemResumeNotifications();
         StopShellFlyoutWatch();
         StopSearchServices();
+        StopScreenshotServices();
         DestroyDockSettings();
         BeginOverflowHide(false);
         DestroyOverflowPopup();
@@ -9152,6 +9158,7 @@ void DockApp::ApplySettingsHoverHighlight(uint8_t* pixels, int width, int height
     case SettingsHitKind::DepthShade:
     case SettingsHitKind::HandsFree:
     case SettingsHitKind::WindowPreviews:
+    case SettingsHitKind::ScreenshotHotkey:
     case SettingsHitKind::LightPanels:
     case SettingsHitKind::AiApiKey:
     case SettingsHitKind::AiModel: {
@@ -9806,6 +9813,18 @@ void DockApp::HandleSettingsClick(const SettingsHit& hit, UINT message) {
         QueueSettingsPaint();
         break;
     }
+    case SettingsHitKind::ScreenshotHotkey: {
+        const bool enabled = !m_config.ScreenshotHotkey();
+        m_config.SetScreenshotHotkey(enabled);
+        ScheduleConfigSave();
+        if (enabled) {
+            StartScreenshotHotkey();
+        } else {
+            m_screenshotHotkey.Stop();
+        }
+        QueueSettingsPaint();
+        break;
+    }
     case SettingsHitKind::LightPanels: {
         m_config.SetLightPanels(!m_config.LightPanels());
         ScheduleConfigSave();
@@ -9969,6 +9988,8 @@ void DockApp::PaintSettingsPopup() {
             L"Restore Hands-Free after Bluetooth connect", false, m_config.HandsFree(), 0.0F},
         {SettingsHitKind::WindowPreviews, L"Window previews",
             L"Show live window preview on icon hover", false, m_config.WindowPreviews(), 0.0F},
+        {SettingsHitKind::ScreenshotHotkey, L"Print Screen screenshots",
+            L"Replace Snipping Tool with PrtScn", false, m_config.ScreenshotHotkey(), 0.0F},
         {SettingsHitKind::RevealSpeed, L"Reveal / hide speed",
             L"0s instant to 1s \u00B7 click value for 0ms\u20132s", false, false,
             dockconfig::RevealDurationMsToSliderFraction(m_config.RevealDurationMs()), false, true},
@@ -12979,7 +13000,7 @@ void DockApp::HandlePointer(POINT cursor) {
         }
         return;
     }
-    if (m_shellFlyoutHold) {
+    if (m_shellFlyoutHold || m_screenshot.IsSelectionActive()) {
         return;
     }
 
@@ -17108,6 +17129,20 @@ void DockApp::NoteCursorMonitorForSearchHotkey(POINT cursor) noexcept {
         m_window != nullptr) {
         PostMessageW(m_window, kSearchHotkeySyncMessage, 0, 0);
     }
+}
+
+void DockApp::StartScreenshotHotkey() {
+    if (!m_config.ScreenshotHotkey()) {
+        return;
+    }
+    if (!m_screenshotHotkey.Start(m_window, kScreenshotHotkeyMessage)) {
+        Log(L"Screenshots: could not register Print Screen hotkey.");
+    }
+}
+
+void DockApp::StopScreenshotServices() noexcept {
+    m_screenshotHotkey.Stop();
+    m_screenshot.Shutdown();
 }
 
 bool DockApp::IsCursorInBottomHotZone(POINT cursor) const noexcept {

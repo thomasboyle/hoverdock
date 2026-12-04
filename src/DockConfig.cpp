@@ -1192,6 +1192,7 @@ bool DockConfig::Load() {
     ClearSecret(m_groqApiKey);
     m_aiModel.clear();
     m_searchHotkey = true;
+    m_screenshotHotkey = true;
     m_launchAtStartup = false;
     m_checkForUpdates = true;
     m_rimLight = dockconfig::kDefaultGlassEffectFx;
@@ -1243,6 +1244,10 @@ bool DockConfig::Load() {
         const auto searchHotkey = dockSection->second.find(L"searchhotkey");
         if (searchHotkey != dockSection->second.end()) {
             m_searchHotkey = ParseBoolean(searchHotkey->second);
+        }
+        const auto screenshotHotkey = dockSection->second.find(L"screenshothotkey");
+        if (screenshotHotkey != dockSection->second.end()) {
+            m_screenshotHotkey = ParseBoolean(screenshotHotkey->second);
         }
         const auto launchAtStartup = dockSection->second.find(L"launchatstartup");
         if (launchAtStartup != dockSection->second.end()) {
@@ -1437,6 +1442,9 @@ bool DockConfig::Save() const {
     }
     dockconfig::AppendSecretAndAiLines(
         contents, persistedTypeSafeKey, persistedGroqKey, m_aiModel, m_searchHotkey);
+    if (!m_screenshotHotkey) {
+        contents << L"ScreenshotHotkey=0\n";
+    }
     contents << L"\n";
 
     for (size_t index = 0; index < m_pins.size(); ++index) {
@@ -1686,6 +1694,14 @@ bool DockConfig::SearchHotkey() const noexcept {
     return m_searchHotkey;
 }
 
+bool DockConfig::ScreenshotHotkey() const noexcept {
+    return m_screenshotHotkey;
+}
+
+void DockConfig::SetScreenshotHotkey(bool enabled) noexcept {
+    m_screenshotHotkey = enabled;
+}
+
 std::wstring DockConfig::GroqApiKey() const {
     return ResolveSecret(m_groqApiKey, L"GROQ_API_KEY");
 }
@@ -1741,4 +1757,5 @@ void DockConfig::SetDefaults() {
     m_boostLinkFans = true;
     m_frostAmount = 0.0F;
     m_searchHotkey = true;
+    m_screenshotHotkey = true;
 }
