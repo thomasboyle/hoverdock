@@ -231,6 +231,42 @@ void TestRasterizerAndRedactionIntegrity() {
     EXPECT(down[0] == ink.b && down[2] == ink.r && down[3] == 255);
 }
 
+void TestPrintScreenKeyFilter() {
+    using namespace screenshot;
+
+    PrintScreenKeyFilter f;
+
+    // Normal press: keydown triggers & swallows; repeat swallows without firing;
+    // matching keyup swallows without firing.
+    auto d = f.OnKeyEvent(true, false, 1000);
+    EXPECT(d.swallow && d.trigger);
+    d = f.OnKeyEvent(true, false, 1050);
+    EXPECT(d.swallow && !d.trigger);
+    d = f.OnKeyEvent(false, false, 1120);
+    EXPECT(d.swallow && !d.trigger);
+
+    // Hotkey message right after hook trigger is deduplicated (< 200ms).
+    EXPECT(!f.OnHotkeyMessage(1150));
+    // Hotkey message after dedup window (e.g., elevated foreground window) triggers.
+    EXPECT(f.OnHotkeyMessage(1500));
+
+    // Modifier chords (Alt+PrtScn / Win+PrtScn) pass through untouched.
+    d = f.OnKeyEvent(true, true, 2000);
+    EXPECT(!d.swallow && !d.trigger);
+    d = f.OnKeyEvent(false, true, 2050);
+    EXPECT(!d.swallow && !d.trigger);
+
+    // WM_KEYUP-only driver/RDP Print Screen still swallows and triggers.
+    d = f.OnKeyEvent(false, false, 2500);
+    EXPECT(d.swallow && d.trigger);
+
+    // Stuck keydown recovers cleanly after timeout if keyup was lost.
+    d = f.OnKeyEvent(true, false, 3000);
+    EXPECT(d.swallow && d.trigger);
+    d = f.OnKeyEvent(true, false, 5500);
+    EXPECT(d.swallow && d.trigger);
+}
+
 }  // namespace
 
 int main() {
@@ -238,6 +274,7 @@ int main() {
     TestPreviewAndEditorLayout();
     TestAnnotationDocumentAndPalette();
     TestRasterizerAndRedactionIntegrity();
+    TestPrintScreenKeyFilter();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d ScreenshotModel test expectation(s) failed.\n", g_failures);
         return EXIT_FAILURE;

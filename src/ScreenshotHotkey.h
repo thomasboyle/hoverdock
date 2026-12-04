@@ -1,9 +1,15 @@
 #pragma once
 
 // Global Print Screen (VK_SNAPSHOT) hotkey for Hoverdock screenshots, replacing
-// Windows Snipping Tool. Runs on its own dedicated message-pump thread: tries
-// RegisterHotKey first, and falls back to a minimal WH_KEYBOARD_LL hook when
-// Windows Shell / Snipping Tool already owns VK_SNAPSHOT (the Windows 11 default).
+// Windows Snipping Tool. Runs on its own dedicated message-pump thread:
+//  1. Installs WH_KEYBOARD_LL unconditionally so plain VK_SNAPSHOT (including
+//     injected and WM_KEYUP-only drivers) is swallowed before Windows Shell /
+//     Snipping Tool sees it.
+//  2. Temporarily sets HKCU\Control Panel\Keyboard\PrintScreenKeyForSnippingEnabled=0
+//     (restored cleanly on Stop()) and registers RegisterHotKey(VK_SNAPSHOT) as
+//     an elevated-window fallback (UIPI prevents non-elevated hooks over admin apps).
+
+#include "ScreenshotModel.h"
 
 #include <Windows.h>
 
@@ -21,11 +27,13 @@ public:
     bool Start(HWND target, UINT message);
     void Stop() noexcept;
     [[nodiscard]] bool Running() const noexcept { return m_thread.joinable(); }
-    [[nodiscard]] bool UsingHookFallback() const noexcept { return m_usingHook.load(); }
+    [[nodiscard]] bool UsingHook() const noexcept { return m_usingHook.load(); }
 
 private:
     static LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lParam);
     LRESULT HandleLowLevelKey(WPARAM wParam, const KBDLLHOOKSTRUCT& info) noexcept;
+    void DisableWindowsSnippingForPrtScn() noexcept;
+    void RestoreWindowsSnippingForPrtScn() noexcept;
     void Run(HANDLE ready);
 
     std::thread m_thread;
@@ -33,7 +41,10 @@ private:
     HWND m_target = nullptr;
     UINT m_message = 0;
     HHOOK m_hook = nullptr;
-    bool m_swallowedDown = false;
+    screenshot::PrintScreenKeyFilter m_filter;
+    bool m_changedSnippingReg = false;
+    bool m_hadOrigSnippingReg = false;
+    DWORD m_origSnippingRegValue = 0;
     std::atomic<bool> m_installed{false};
     std::atomic<bool> m_usingHook{false};
 };

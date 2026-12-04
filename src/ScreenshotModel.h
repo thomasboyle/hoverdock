@@ -101,6 +101,73 @@ enum class StrokeWidthPreset : uint8_t {
 
 inline constexpr int kMinSelectionExtentPx = 4;
 
+// Pure state machine for Print Screen (VK_SNAPSHOT) interception.
+// Handles standard keydown+keyup, auto-repeat suppression, WM_KEYUP-only
+// drivers/RDP, stuck-keydown recovery, modifier passthrough (Alt/Win+PrtScn),
+// and dedup between WH_KEYBOARD_LL and RegisterHotKey (elevated-window fallback).
+struct PrintScreenKeyFilter {
+    static constexpr uint64_t kDedupWindowMs = 200ULL;
+    static constexpr uint64_t kStuckDownResetMs = 2000ULL;
+
+    struct Decision {
+        bool swallow = false;
+        bool trigger = false;
+    };
+
+    bool swallowedDown = false;
+    uint64_t downTickMs = 0;
+    uint64_t lastTriggerMs = 0;
+
+    void Reset() noexcept {
+        swallowedDown = false;
+        downTickMs = 0;
+        lastTriggerMs = 0;
+    }
+
+    [[nodiscard]] Decision OnKeyEvent(
+        bool isKeyDown, bool anyModifierDown, uint64_t nowMs) noexcept {
+        if (isKeyDown) {
+            if (swallowedDown && (nowMs - downTickMs) < kStuckDownResetMs) {
+                return {true, false};  // swallow hardware auto-repeat
+            }
+            if (anyModifierDown) {
+                return {false, false};  // preserve Alt+PrtScn / Win+PrtScn
+            }
+            swallowedDown = true;
+            downTickMs = nowMs;
+            const bool fire = lastTriggerMs == 0 || (nowMs - lastTriggerMs) >= kDedupWindowMs;
+            if (fire) {
+                lastTriggerMs = nowMs;
+            }
+            return {true, fire};
+        }
+
+        // Key-up event.
+        if (swallowedDown) {
+            swallowedDown = false;
+            return {true, false};
+        }
+        if (anyModifierDown) {
+            return {false, false};
+        }
+        // Some keyboard drivers and RDP sessions emit WM_KEYUP for VK_SNAPSHOT
+        // without a preceding WM_KEYDOWN; swallow and trigger cleanly.
+        const bool fire = lastTriggerMs == 0 || (nowMs - lastTriggerMs) >= kDedupWindowMs;
+        if (fire) {
+            lastTriggerMs = nowMs;
+        }
+        return {true, fire};
+    }
+
+    [[nodiscard]] bool OnHotkeyMessage(uint64_t nowMs) noexcept {
+        if (lastTriggerMs != 0 && (nowMs - lastTriggerMs) < kDedupWindowMs) {
+            return false;
+        }
+        lastTriggerMs = nowMs;
+        return true;
+    }
+};
+
 [[nodiscard]] inline float EaseOutCubic(float t) noexcept {
     const float c = std::clamp(t, 0.0F, 1.0F);
     const float inv = 1.0F - c;
