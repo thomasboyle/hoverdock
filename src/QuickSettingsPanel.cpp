@@ -4197,8 +4197,11 @@ void DockApp::OpenQuickSettingsPage(QuickSettingsPage page) {
     }
     if (page == QuickSettingsPage::Battery || previous == QuickSettingsPage::Battery) {
         static_cast<void>(ApplyQuickSettingsBatteries(m_qsCache));
-        SyncBatteryWorkerVisibility();
     }
+    // Always sync battery worker visibility on page changes so navigating from
+    // Home -> Bluetooth stops PeripheralBattery's BLE scanner and GATT polling
+    // (avoids radio contention during BT connect, discovery, and pairing).
+    SyncBatteryWorkerVisibility();
     if (page == QuickSettingsPage::Bluetooth) {
         m_lastBluetoothUiAt = QpcSeconds();
         m_lastBluetoothRefreshAt = m_lastBluetoothUiAt;
@@ -4255,8 +4258,8 @@ void DockApp::CloseQuickSettingsPage() {
     }
     if (leaving == QuickSettingsPage::Battery || back == QuickSettingsPage::Battery) {
         static_cast<void>(ApplyQuickSettingsBatteries(m_qsCache));
-        SyncBatteryWorkerVisibility();
     }
+    SyncBatteryWorkerVisibility();
     // Same as OpenQuickSettingsPage: reuse glass; do not sync-paint on the
     // hook thread.
     QueueOverflowPaint();

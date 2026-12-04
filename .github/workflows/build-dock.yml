@@ -37,6 +37,7 @@ jobs:
           out\bin\Release\GroqProtocolTests.exe || exit /b 1
           out\bin\Release\SearchAnimationTests.exe || exit /b 1
           out\bin\Release\AudioPolicyTests.exe || exit /b 1
+          out\bin\Release\BluetoothPolicyTests.exe || exit /b 1
           out\bin\Release\WakePolicyTests.exe || exit /b 1
           out\bin\Release\ActiveDockPolicyTests.exe || exit /b 1
           out\bin\Release\WindowActivationPolicyTests.exe || exit /b 1

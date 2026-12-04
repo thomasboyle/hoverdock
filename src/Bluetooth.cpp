@@ -3,6 +3,7 @@
 
 #include "Bluetooth.h"
 #include "AudioPolicy.h"
+#include "BluetoothPolicy.h"
 #include "Profile.h"
 
 #include <winioctl.h>
@@ -38,34 +39,53 @@ using ABI::Windows::Foundation::IAsyncInfo;
 
 namespace {
 
-constexpr DWORD kOpTimeoutMs = 20000;
-constexpr DWORD kStatusTimeoutMs = 2500;
-constexpr DWORD kPairTimeoutMs = 180000;
-// Round 1: event-driven link waits (fallback poll quantum + bounds).
-constexpr DWORD kLinkPollMs = 50;
-constexpr DWORD kDisconnectWaitMs = 3000;   // measured ACL down 150 ms median (IOCTL only)
-constexpr DWORD kPageLinkWaitMs = 6000;     // measured link-up 1.6 s median, 4.1 s max (+ margin: decides fail-fast)
-constexpr DWORD kToggleLinkWaitMs = 5000;   // after the toggle has returned
-constexpr DWORD kToggleTotalWaitMs = 12000; // round 2: toggle median 6.13 s, link up inside it
-constexpr DWORD kDisconnectGuardMs = 2000;  // round 3: late KS / HFP re-pages at 0.45-1.7 s
-constexpr DWORD kTaskJoinMs = 7000;         // bounded wait for a previous service task
-constexpr DWORD kTaskChainWaitMs = 15000;   // helper thread waits for its predecessor
+using bluetooth_policy::AddressFromTaggedId;
+using bluetooth_policy::AddressFromTwelveHex;
+using bluetooth_policy::AudioFallbackMode;
+using bluetooth_policy::AudioPagePlan;
+using bluetooth_policy::ChooseConnectRoute;
+using bluetooth_policy::ComputeAudioPagePlan;
+using bluetooth_policy::ComputeDisconnectGuardPlan;
+using bluetooth_policy::ConnectRoute;
+using bluetooth_policy::ContainsInsensitive;
+using bluetooth_policy::DisconnectGuardPlan;
+using bluetooth_policy::EnqueueJob;
+using bluetooth_policy::EnqueueOutcome;
+using bluetooth_policy::GuardRedropMode;
+using bluetooth_policy::Job;
+using bluetooth_policy::JobKind;
+using bluetooth_policy::LooksLikeAddress;
+using bluetooth_policy::ParseBluetoothAddress;
+using bluetooth_policy::RadioDevice;
+using bluetooth_policy::SameDevice;
+using bluetooth_policy::ShouldForceWinRtRefreshAfter;
+using bluetooth_policy::ShouldRunPostConnectServiceFallback;
+using bluetooth_policy::StripProfileSuffix;
+using bluetooth_policy::UpsertDevice;
+
+constexpr DWORD kOpTimeoutMs = bluetooth_policy::kOpTimeoutMs;
+constexpr DWORD kStatusTimeoutMs = bluetooth_policy::kStatusTimeoutMs;
+constexpr DWORD kPairTimeoutMs = bluetooth_policy::kPairTimeoutMs;
+constexpr DWORD kDisconnectWaitMs = bluetooth_policy::kDisconnectWaitMs;
+constexpr DWORD kToggleLinkWaitMs = bluetooth_policy::kToggleLinkWaitMs;
+constexpr DWORD kToggleTotalWaitMs = bluetooth_policy::kToggleTotalWaitMs;
+constexpr DWORD kTaskJoinMs = bluetooth_policy::kTaskJoinMs;
+constexpr DWORD kTaskChainWaitMs = bluetooth_policy::kTaskChainWaitMs;
 // KSPROPSETID_BtAudio (shared/ksmedia.h, 7FA06C40-B8F6-4C7E-8556-E8C33A12E54D).
 constexpr GUID kKsPropSetBtAudio = {0x7fa06c40, 0xb8f6, 0x4c7e, {0x85, 0x56, 0xe8, 0xc3, 0x3a, 0x12, 0xe5, 0x4d}};
 constexpr ULONG kKsPropOneShotReconnect = 0;  // KSPROPERTY_ONESHOT_RECONNECT
 constexpr ULONG kKsPropOneShotDisconnect = 1; // KSPROPERTY_ONESHOT_DISCONNECT
 // Graceful audio disconnect: profiles close and the ACL usually drops within
 // ~1 s; past this the link is forced down with the disconnect IOCTL.
-constexpr DWORD kKsDisconnectWaitMs = 2000;
+constexpr DWORD kKsDisconnectWaitMs = bluetooth_policy::kKsDisconnectWaitMs;
 constexpr ULONG kKsPropertyTypeGet = 0x00000001; // KSPROPERTY_TYPE_GET
-constexpr DWORD kAudioReadyWaitMs = 2500;
-constexpr DWORD kAudioReadyRetryKsMs = 600;
-constexpr DWORD kAudioReadyPollMs = 40;
-constexpr int kMaxRefreshRetries = 3;
-constexpr DWORD kRefreshRetryMs = 1500;
-constexpr size_t kMaxPaired = 6;
-constexpr size_t kMaxDiscovered = 4;
-constexpr size_t kMaxTracked = 32;
+constexpr DWORD kAudioReadyWaitMs = bluetooth_policy::kAudioReadyWaitMs;
+constexpr DWORD kAudioReadyRetryKsMs = bluetooth_policy::kAudioReadyRetryKsMs;
+constexpr DWORD kAudioReadyPollMs = bluetooth_policy::kAudioReadyPollMs;
+constexpr int kMaxRefreshRetries = bluetooth_policy::kMaxRefreshRetries;
+constexpr DWORD kRefreshRetryMs = bluetooth_policy::kRefreshRetryMs;
+constexpr size_t kMaxPaired = bluetooth_policy::kMaxPaired;
+constexpr size_t kMaxDiscovered = bluetooth_policy::kMaxDiscovered;
 
 // Discovery watcher: the selector shape BluetoothDevice / BluetoothLEDevice
 // GetDeviceSelectorFromPairingState(false) produce. The IssueInquiry terms
@@ -102,36 +122,6 @@ using LeDeviceAsync = __FIAsyncOperation_1_Windows__CDevices__CBluetooth__CBluet
 using GattAsync =
     __FIAsyncOperation_1_Windows__CDevices__CBluetooth__CGenericAttributeProfile__CGattDeviceServicesResult;
 
-enum class JobKind : uint8_t {
-    Refresh,
-    SetRadio,
-    Connect,
-    Disconnect,
-    StartDiscovery,
-    StopDiscovery,
-    Pair,
-    PostConnect, // Round 1: AVRCP / HFP enable after link-up, off the critical path
-    HfpPolicy,   // Round 4: user toggled Hands-free (mic) for headsets
-    Quit,
-};
-
-struct Job {
-    JobKind kind = JobKind::Refresh;
-    bool enableRadio = false;
-    std::wstring id;
-    bool forcePaired = false;
-};
-
-struct RadioDevice {
-    std::wstring id;
-    std::wstring name;
-    uint64_t address = 0;
-    int signal = 0;
-    bool connected = false;
-    bool canPair = false;
-    bool lowEnergy = false;
-};
-
 GUID ServiceUuid(unsigned short shortId) noexcept {
     return GUID{shortId, 0x0000, 0x1000, {0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB}};
 }
@@ -146,157 +136,6 @@ std::wstring HStringToWide(HSTRING value) {
         return {};
     }
     return std::wstring(raw, length);
-}
-
-int HexValue(wchar_t character) noexcept {
-    if (character >= L'0' && character <= L'9') {
-        return character - L'0';
-    }
-    if (character >= L'a' && character <= L'f') {
-        return character - L'a' + 10;
-    }
-    if (character >= L'A' && character <= L'F') {
-        return character - L'A' + 10;
-    }
-    return -1;
-}
-
-uint64_t ParseBluetoothAddress(const std::wstring& text) {
-    if (text.size() < 17) {
-        return 0;
-    }
-    uint64_t found = 0;
-    for (size_t start = 0; start + 17 <= text.size(); ++start) {
-        unsigned bytes[6]{};
-        bool matched = true;
-        size_t cursor = start;
-        for (int index = 0; index < 6; ++index) {
-            if (cursor + 1 >= text.size()) {
-                matched = false;
-                break;
-            }
-            const int high = HexValue(text[cursor]);
-            const int low = HexValue(text[cursor + 1]);
-            if (high < 0 || low < 0) {
-                matched = false;
-                break;
-            }
-            bytes[index] = static_cast<unsigned>((high << 4) | low);
-            cursor += 2;
-            if (index < 5) {
-                if (cursor >= text.size() || text[cursor] != L':') {
-                    matched = false;
-                    break;
-                }
-                ++cursor;
-            }
-        }
-        if (!matched) {
-            continue;
-        }
-        BLUETOOTH_ADDRESS address{};
-        for (int index = 0; index < 6; ++index) {
-            address.rgBytes[index] = static_cast<BYTE>(bytes[5 - index]);
-        }
-        found = address.ullLong;
-    }
-    return found;
-}
-
-uint64_t AddressFromTwelveHex(const wchar_t* hex) {
-    if (hex == nullptr) {
-        return 0;
-    }
-    unsigned bytes[6]{};
-    for (int index = 0; index < 6; ++index) {
-        const int high = HexValue(hex[index * 2]);
-        const int low = HexValue(hex[index * 2 + 1]);
-        if (high < 0 || low < 0) {
-            return 0;
-        }
-        bytes[index] = static_cast<unsigned>((high << 4) | low);
-    }
-    BLUETOOTH_ADDRESS address{};
-    for (int index = 0; index < 6; ++index) {
-        address.rgBytes[index] = static_cast<BYTE>(bytes[5 - index]);
-    }
-    return address.ullLong;
-}
-
-uint64_t AddressFromTaggedId(const std::wstring& text) {
-    const wchar_t* tags[] = {L"BLUETOOTHDEVICE_", L"DEV_"};
-    for (const wchar_t* tag : tags) {
-        const size_t tagLength = wcslen(tag);
-        if (text.size() < tagLength + 12) {
-            continue;
-        }
-        for (size_t start = 0; start + tagLength + 12 <= text.size(); ++start) {
-            bool matched = true;
-            for (size_t index = 0; index < tagLength; ++index) {
-                if (towlower(text[start + index]) != towlower(tag[index])) {
-                    matched = false;
-                    break;
-                }
-            }
-            if (!matched) {
-                continue;
-            }
-            const uint64_t address = AddressFromTwelveHex(text.c_str() + start + tagLength);
-            if (address != 0) {
-                return address;
-            }
-        }
-    }
-    return 0;
-}
-
-bool LooksLikeAddress(const std::wstring& name) {
-    if (name.size() != 17 || name[2] != L':' || name[5] != L':' || name[8] != L':' ||
-        name[11] != L':' || name[14] != L':') {
-        return false;
-    }
-    return ParseBluetoothAddress(name) != 0;
-}
-
-bool ContainsInsensitive(const std::wstring& text, const wchar_t* needle) {
-    if (needle == nullptr || needle[0] == L'\0' || text.empty()) {
-        return false;
-    }
-    const size_t needleLength = wcslen(needle);
-    if (needleLength > text.size()) {
-        return false;
-    }
-    const size_t last = text.size() - needleLength;
-    for (size_t start = 0; start <= last; ++start) {
-        if (_wcsnicmp(text.c_str() + start, needle, needleLength) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool IsProfileName(const std::wstring& name) {
-    return ContainsInsensitive(name, L"Hands-Free") || ContainsInsensitive(name, L"Avrcp") ||
-           ContainsInsensitive(name, L"Transport");
-}
-
-std::wstring StripProfileSuffix(std::wstring name) {
-    const wchar_t* suffixes[] = {L" Avrcp Transport", L" Hands-Free", L" Hands Free"};
-    bool stripped = true;
-    while (stripped) {
-        stripped = false;
-        for (const wchar_t* suffix : suffixes) {
-            const size_t length = wcslen(suffix);
-            if (name.size() <= length) {
-                continue;
-            }
-            if (_wcsnicmp(name.c_str() + (name.size() - length), suffix, length) == 0) {
-                name.resize(name.size() - length);
-                stripped = true;
-            }
-        }
-    }
-    return name;
 }
 
 class HStringIterator : public Microsoft::WRL::RuntimeClass<
@@ -488,14 +327,24 @@ bool RadioConnected(HANDLE radio, uint64_t address) {
     return LoadDeviceInfo(radio, address, info) && info.fConnected != FALSE;
 }
 
-bool AnyRadioConnected(uint64_t address) {
-    return ForEachRadio([&](HANDLE radio) { return RadioConnected(radio, address); });
-}
-
-// Radio handles opened once per wait instead of per poll.
+// Cached Win32 Bluetooth radio handles owned by the worker thread (reopened
+// only when empty, invalidated on radio change, or when a handle goes stale).
 class RadioHandles {
 public:
-    RadioHandles() {
+    RadioHandles() = default;
+    ~RadioHandles() { Clear(); }
+    RadioHandles(const RadioHandles&) = delete;
+    RadioHandles& operator=(const RadioHandles&) = delete;
+
+    void Clear() noexcept {
+        for (HANDLE handle : m_handles) {
+            CloseHandle(handle);
+        }
+        m_handles.clear();
+    }
+
+    void Refresh() {
+        Clear();
         BLUETOOTH_FIND_RADIO_PARAMS params{};
         params.dwSize = sizeof(params);
         HANDLE radio = nullptr;
@@ -514,18 +363,62 @@ public:
             CloseHandle(radio);
         }
     }
-    ~RadioHandles() {
-        for (HANDLE handle : m_handles) {
-            CloseHandle(handle);
+
+    void EnsureOpen() {
+        if (m_handles.empty()) {
+            Refresh();
         }
     }
-    RadioHandles(const RadioHandles&) = delete;
-    RadioHandles& operator=(const RadioHandles&) = delete;
 
-    [[nodiscard]] bool Any() const noexcept { return !m_handles.empty(); }
-    [[nodiscard]] bool Connected(uint64_t address) const {
+    [[nodiscard]] bool Any() {
+        EnsureOpen();
+        return !m_handles.empty();
+    }
+
+    bool ForEach(const auto& visit) {
+        EnsureOpen();
+        bool matched = false;
         for (HANDLE handle : m_handles) {
-            if (RadioConnected(handle, address)) {
+            if (visit(handle)) {
+                matched = true;
+                break;
+            }
+        }
+        return matched;
+    }
+
+    [[nodiscard]] bool Connected(uint64_t address) {
+        EnsureOpen();
+        bool sawInvalid = false;
+        for (HANDLE handle : m_handles) {
+            BLUETOOTH_DEVICE_INFO info{};
+            info.dwSize = sizeof(info);
+            info.Address.ullLong = address;
+            const DWORD rc = BluetoothGetDeviceInfo(handle, &info);
+            if (rc == ERROR_SUCCESS) {
+                if (info.fConnected != FALSE) {
+                    return true;
+                }
+            } else if (rc == ERROR_INVALID_HANDLE) {
+                sawInvalid = true;
+            }
+        }
+        if (sawInvalid) {
+            Refresh();
+            for (HANDLE handle : m_handles) {
+                if (RadioConnected(handle, address)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool Remembered(uint64_t address) {
+        EnsureOpen();
+        for (HANDLE handle : m_handles) {
+            BLUETOOTH_DEVICE_INFO info{};
+            if (LoadDeviceInfo(handle, address, info) && info.fRemembered != FALSE) {
                 return true;
             }
         }
@@ -543,8 +436,8 @@ enum class LinkWait : uint8_t {
     Extra, // caller-supplied handle (e.g. L2CAP page socket event) signalled
 };
 
-// Signal shared with a WinRT ConnectionStatusChanged callback. Held by
-// shared_ptr so a late callback on a thread-pool thread never touches a
+// Signal shared with a WinRT ConnectionStatusChanged / async completion callback.
+// Held by shared_ptr so a late callback on a thread-pool thread never touches a
 // closed handle.
 struct LinkSignal {
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -557,6 +450,41 @@ struct LinkSignal {
         }
     }
 };
+
+template <typename TMemFn>
+struct CompletedHandlerTraits;
+
+template <typename TBase, typename THandler>
+struct CompletedHandlerTraits<HRESULT (STDMETHODCALLTYPE TBase::*)(THandler*)> {
+    using Handler = THandler;
+};
+
+template <typename TMemFn>
+struct InvokeFirstArg;
+
+template <typename TClass, typename TArg1>
+struct InvokeFirstArg<HRESULT (STDMETHODCALLTYPE TClass::*)(TArg1, AsyncStatus)> {
+    using Type = TArg1;
+};
+
+// Attaches an event-driven WinRT put_Completed callback that signals
+// `signal->event` without polling.
+template <typename TAsync>
+bool AttachAsyncCompleted(TAsync* operation, const std::shared_ptr<LinkSignal>& signal) {
+    if (operation == nullptr || signal == nullptr || signal->event == nullptr) {
+        return false;
+    }
+    using Handler = typename CompletedHandlerTraits<decltype(&TAsync::put_Completed)>::Handler;
+    using Sender = typename InvokeFirstArg<decltype(&Handler::Invoke)>::Type;
+    auto callback = Microsoft::WRL::Callback<Handler>(
+        [signal](Sender, AsyncStatus) -> HRESULT {
+            if (signal->event != nullptr) {
+                SetEvent(signal->event);
+            }
+            return S_OK;
+        });
+    return callback != nullptr && SUCCEEDED(operation->put_Completed(callback.Get()));
+}
 
 // Timing-only instrumentation (phase 2): same scope names as 9d0c953.
 const char* ServiceScopeName(unsigned short id, DWORD state) noexcept {
@@ -651,13 +579,6 @@ void EnableGeneral(HANDLE radio, BLUETOOTH_DEVICE_INFO& info) {
     if (!enabled) {
         SetService(radio, info, 0x1124, BLUETOOTH_SERVICE_ENABLE);
     }
-}
-
-bool RememberedClassic(uint64_t address) {
-    return ForEachRadio([&](HANDLE radio) {
-        BLUETOOTH_DEVICE_INFO info{};
-        return LoadDeviceInfo(radio, address, info) && info.fRemembered != FALSE;
-    });
 }
 
 // Round 3: blocking BluetoothSetServiceState calls run on a helper thread
@@ -825,18 +746,24 @@ void CollectBtAudioEndpoints(IMMDeviceEnumerator* enumerator, DWORD stateMask,
     }
 }
 
-BtAudioEndpoints FindBtAudioEndpoints(uint64_t address) {
+BtAudioEndpoints FindBtAudioEndpoints(uint64_t address, IMMDeviceEnumerator* sharedEnum = nullptr) {
     ProfileScope profileScope("Bluetooth::FindBtAudioFilters");
     BtAudioEndpoints found;
-    ComPtr<IMMDeviceEnumerator> enumerator;
-    if (address == 0 ||
-        FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)))) {
+    if (address == 0) {
         return found;
     }
-    CollectBtAudioEndpoints(enumerator.Get(),
+    ComPtr<IMMDeviceEnumerator> owned;
+    IMMDeviceEnumerator* enumerator = sharedEnum;
+    if (enumerator == nullptr) {
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&owned)))) {
+            return found;
+        }
+        enumerator = owned.Get();
+    }
+    CollectBtAudioEndpoints(enumerator,
         DEVICE_STATE_ACTIVE | DEVICE_STATE_UNPLUGGED | DEVICE_STATE_DISABLED, &address, &found, 1);
     if (found.Empty()) {
-        CollectBtAudioEndpoints(enumerator.Get(), DEVICE_STATE_NOTPRESENT, &address, &found, 1);
+        CollectBtAudioEndpoints(enumerator, DEVICE_STATE_NOTPRESENT, &address, &found, 1);
     }
     return found;
 }
@@ -879,18 +806,27 @@ void EnsureDefaultAudioOutput(IMMDeviceEnumerator* enumerator, const std::wstrin
 }
 
 // One-shot `propertyId` on every filter; returns how many accepted it.
-int KsOneShot(const std::vector<std::wstring>& filters, ULONG propertyId) {
+int KsOneShot(const std::vector<std::wstring>& filters, ULONG propertyId,
+    const std::atomic<bool>* cancel = nullptr, IMMDeviceEnumerator* sharedEnum = nullptr) {
     ProfileScope profileScope(propertyId == kKsPropOneShotDisconnect ? "Bluetooth::KsDisconnect"
                                                                      : "Bluetooth::KsReconnect");
     if (filters.empty()) {
         return 0;
     }
-    ComPtr<IMMDeviceEnumerator> enumerator;
-    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)))) {
-        return 0;
+    ComPtr<IMMDeviceEnumerator> owned;
+    IMMDeviceEnumerator* enumerator = sharedEnum;
+    if (enumerator == nullptr) {
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&owned)))) {
+            return 0;
+        }
+        enumerator = owned.Get();
     }
     int accepted = 0;
     for (const std::wstring& filter : filters) {
+        if (cancel != nullptr && cancel->load(std::memory_order_acquire)) {
+            ProfileScope::Mark("Bluetooth::KsOneShot cancelled before filter");
+            break;
+        }
         ComPtr<IMMDevice> filterDevice;
         ComPtr<IKsControl> control;
         if (FAILED(enumerator->GetDevice(filter.c_str(), &filterDevice)) || filterDevice == nullptr ||
@@ -948,6 +884,7 @@ const wchar_t* PairFailureText(
 struct KsReconnectTask {
     std::vector<std::wstring> filters;
     std::atomic<int> accepted{0};
+    std::atomic<bool> cancel{false};
     HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     KsReconnectTask() = default;
     KsReconnectTask(const KsReconnectTask&) = delete;
@@ -976,7 +913,8 @@ std::shared_ptr<KsReconnectTask> StartKsReconnect(std::vector<std::wstring> filt
             const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
             if (SUCCEEDED(com) || com == RPC_E_CHANGED_MODE) {
                 task->accepted.store(
-                    KsOneShot(task->filters, kKsPropOneShotReconnect), std::memory_order_release);
+                    KsOneShot(task->filters, kKsPropOneShotReconnect, &task->cancel),
+                    std::memory_order_release);
             }
             if (SUCCEEDED(com)) {
                 CoUninitialize();
@@ -1040,6 +978,14 @@ public:
 
     [[nodiscard]] IMMDeviceEnumerator* Enumerator() const noexcept { return m_enumerator.Get(); }
 
+    [[nodiscard]] HANDLE EndpointActiveEvent() const noexcept {
+        return m_signal != nullptr ? m_signal->endpointActive : nullptr;
+    }
+
+    [[nodiscard]] uint64_t TopologyEpoch() const noexcept {
+        return m_signal != nullptr ? m_signal->topologyEpoch.load(std::memory_order_acquire) : 0;
+    }
+
     void Drain() {
         if (m_signal == nullptr || !m_signal->dirty.exchange(false, std::memory_order_acq_rel) ||
             m_enumerator == nullptr) {
@@ -1068,13 +1014,28 @@ private:
     struct Signal {
         std::mutex mutex;
         HANDLE wake = nullptr;
+        HANDLE endpointActive = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         std::atomic<bool> dirty{false};
+        std::atomic<uint64_t> topologyEpoch{0};
+        ~Signal() {
+            if (endpointActive != nullptr) {
+                CloseHandle(endpointActive);
+            }
+        }
         void Trigger() noexcept {
             dirty.store(true, std::memory_order_release);
             std::lock_guard<std::mutex> lock(mutex);
             if (wake != nullptr) {
                 SetEvent(wake);
             }
+        }
+        void SignalEndpointActive() noexcept {
+            if (endpointActive != nullptr) {
+                SetEvent(endpointActive);
+            }
+        }
+        void NoteTopologyChange() noexcept {
+            topologyEpoch.fetch_add(1, std::memory_order_release);
         }
     };
 
@@ -1085,15 +1046,33 @@ private:
     public:
         explicit Sink(std::shared_ptr<Signal> s) noexcept : m_s(std::move(s)) {}
         HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD state) override {
-            if (m_s && (state == DEVICE_STATE_ACTIVE || state == DEVICE_STATE_UNPLUGGED)) {
-                m_s->Trigger();
+            if (m_s && (state == DEVICE_STATE_ACTIVE || state == DEVICE_STATE_UNPLUGGED ||
+                           state == DEVICE_STATE_NOTPRESENT)) {
+                m_s->NoteTopologyChange();
+                if (state == DEVICE_STATE_ACTIVE) {
+                    m_s->SignalEndpointActive();
+                    m_s->Trigger();
+                } else if (state == DEVICE_STATE_UNPLUGGED) {
+                    m_s->Trigger();
+                }
             }
             return S_OK;
         }
-        HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
-        HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return S_OK; }
+        HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override {
+            if (m_s) {
+                m_s->NoteTopologyChange();
+            }
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override {
+            if (m_s) {
+                m_s->NoteTopologyChange();
+            }
+            return S_OK;
+        }
         HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole, LPCWSTR) override {
             if (m_s && flow == eRender) {
+                m_s->SignalEndpointActive();
                 m_s->Trigger();
             }
             return S_OK;
@@ -1221,7 +1200,21 @@ struct BluetoothService::Impl {
     std::map<std::wstring, ComPtr<ABI::Windows::Devices::Enumeration::IDeviceInformation>> candidates;
     // Worker-only: structured BT audio KS filters and endpoints per device address.
     std::map<uint64_t, BtAudioEndpoints> btAudio;
+    uint64_t btAudioEpoch = 0;
+    RadioHandles cachedRadios;
     BluetoothBalanceMonitor balanceMonitor;
+
+    void SyncAudioCacheEpoch() {
+        const uint64_t epoch = balanceMonitor.TopologyEpoch();
+        if (epoch != btAudioEpoch) {
+            btAudioEpoch = epoch;
+            btAudio.clear();
+        }
+    }
+
+    static uint64_t ResolveAddress(const RadioDevice& device) noexcept {
+        return bluetooth_policy::ResolveAddress(device.address, device.id);
+    }
 
     void WaitPollSlice(ULONGLONG deadline, DWORD maxSliceMs = 5) const noexcept {
         const ULONGLONG now = GetTickCount64();
@@ -1235,14 +1228,6 @@ struct BluetoothService::Impl {
         } else {
             Sleep(slice);
         }
-    }
-
-    static uint64_t ResolveAddress(const RadioDevice& device) {
-        if (device.address != 0) {
-            return device.address;
-        }
-        const uint64_t tagged = AddressFromTaggedId(device.id);
-        return tagged != 0 ? tagged : ParseBluetoothAddress(device.id);
     }
 
     void Track(IAsyncInfo* info) {
@@ -1261,65 +1246,21 @@ struct BluetoothService::Impl {
         }
     }
 
-    template <typename TAsync, typename TResult>
-    HRESULT WaitResult(TAsync* operation, TResult* result, DWORD timeoutMs) {
-        if (operation == nullptr || result == nullptr) {
-            return E_POINTER;
-        }
-        ComPtr<IAsyncInfo> info;
-        HRESULT hr = operation->QueryInterface(IID_PPV_ARGS(&info));
-        if (FAILED(hr)) {
-            return hr;
-        }
-        Track(info.Get());
-        const ULONGLONG deadline = GetTickCount64() + timeoutMs;
-        for (;;) {
-            if (JobCancelled()) {
-                info->Cancel();
-                hr = E_ABORT;
-                break;
-            }
-            AsyncStatus status = AsyncStatus::Started;
-            hr = info->get_Status(&status);
-            if (FAILED(hr)) {
-                break;
-            }
-            if (status == AsyncStatus::Completed) {
-                hr = operation->GetResults(result);
-                break;
-            }
-            if (status == AsyncStatus::Error) {
-                HRESULT error = E_FAIL;
-                info->get_ErrorCode(&error);
-                hr = FAILED(error) ? error : E_FAIL;
-                break;
-            }
-            if (status == AsyncStatus::Canceled) {
-                hr = E_ABORT;
-                break;
-            }
-            if (GetTickCount64() >= deadline) {
-                info->Cancel();
-                hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-                break;
-            }
-            WaitPollSlice(deadline);
-        }
-        Track(nullptr);
-        return hr;
-    }
-
     template <typename TAsync>
-    HRESULT WaitDone(TAsync* operation, DWORD timeoutMs) {
-        if (operation == nullptr) {
-            return E_POINTER;
+    HRESULT AwaitAsync(TAsync* operation, IAsyncInfo* info, DWORD timeoutMs) {
+        Track(info);
+        const auto signal = std::make_shared<LinkSignal>();
+        const bool eventDriven = AttachAsyncCompleted(operation, signal);
+        HANDLE handles[2]{};
+        DWORD handleCount = 0;
+        if (eventDriven && signal->event != nullptr) {
+            handles[handleCount++] = signal->event;
         }
-        ComPtr<IAsyncInfo> info;
-        HRESULT hr = operation->QueryInterface(IID_PPV_ARGS(&info));
-        if (FAILED(hr)) {
-            return hr;
+        if (cancelJob != nullptr) {
+            handles[handleCount++] = cancelJob;
         }
-        Track(info.Get());
+
+        HRESULT hr = S_OK;
         const ULONGLONG deadline = GetTickCount64() + timeoutMs;
         for (;;) {
             if (JobCancelled()) {
@@ -1346,14 +1287,37 @@ struct BluetoothService::Impl {
                 hr = E_ABORT;
                 break;
             }
-            if (GetTickCount64() >= deadline) {
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) {
                 info->Cancel();
                 hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
                 break;
             }
-            WaitPollSlice(deadline);
+            if (eventDriven && handleCount > 0) {
+                const DWORD remaining = static_cast<DWORD>(deadline - now);
+                static_cast<void>(WaitForMultipleObjects(handleCount, handles, FALSE, remaining));
+            } else {
+                WaitPollSlice(deadline);
+            }
         }
         Track(nullptr);
+        return hr;
+    }
+
+    template <typename TAsync, typename TResult>
+    HRESULT WaitResult(TAsync* operation, TResult* result, DWORD timeoutMs) {
+        if (operation == nullptr || result == nullptr) {
+            return E_POINTER;
+        }
+        ComPtr<IAsyncInfo> info;
+        HRESULT hr = operation->QueryInterface(IID_PPV_ARGS(&info));
+        if (FAILED(hr)) {
+            return hr;
+        }
+        hr = AwaitAsync(operation, info.Get(), timeoutMs);
+        if (SUCCEEDED(hr)) {
+            hr = operation->GetResults(result);
+        }
         return hr;
     }
 
@@ -1366,86 +1330,32 @@ struct BluetoothService::Impl {
             if (!running.load() && job.kind != JobKind::Quit) {
                 return false;
             }
-            if (job.kind == JobKind::Connect || job.kind == JobKind::Disconnect) {
-                // P3: newest intent per device wins. Drop queued Connect /
-                // Disconnect / PostConnect for the same id, and cancel an
-                // in-flight opposite job (its waits observe cancelJob).
-                const size_t before = queue.size();
-                std::erase_if(queue, [&](const Job& pending) {
-                    return pending.id == job.id &&
-                        (pending.kind == JobKind::Connect || pending.kind == JobKind::Disconnect ||
-                            pending.kind == JobKind::PostConnect);
-                });
-                if (queue.size() != before) {
-                    ProfileScope::Mark("Bluetooth::Supersede queued");
-                }
-                // Round 3 (4): user jobs never wait behind a refresh. Abort an
-                // in-flight refresh (its WinRT waits observe cancelJob; it keeps
-                // last-good state and retries) and queue ahead of refresh /
-                // PostConnect / discovery jobs.
-                if (job.kind == JobKind::Connect) {
-                    userConnectSeq.fetch_add(1);
-                }
-                // A disconnect guard never holds up another user job.
-                if (inflightActive && guardActive.load() && cancelJob != nullptr) {
-                    SetEvent(cancelJob);
-                    ProfileScope::Mark("Bluetooth::Supersede end disconnect guard");
-                }
-                if (inflightActive && inflightKind == JobKind::Refresh && cancelJob != nullptr) {
-                    SetEvent(cancelJob);
-                    ProfileScope::Mark("Bluetooth::Supersede preempt refresh");
-                }
-                if (inflightActive && inflightId == job.id && cancelJob != nullptr) {
-                    const bool opposite =
-                        (inflightKind == JobKind::Connect && job.kind == JobKind::Disconnect) ||
-                        (inflightKind == JobKind::Disconnect && job.kind == JobKind::Connect) ||
-                        (inflightKind == JobKind::PostConnect && job.kind == JobKind::Disconnect);
-                    if (opposite) {
-                        SetEvent(cancelJob);
-                        ProfileScope::Mark("Bluetooth::Supersede cancel in-flight");
-                    }
+            if (job.kind == JobKind::Connect) {
+                userConnectSeq.fetch_add(1);
+            }
+            const EnqueueOutcome outcome = EnqueueJob(
+                queue, inflightActive, inflightKind, inflightId, guardActive.load(), std::move(job));
+            if (outcome.supersededQueued) {
+                ProfileScope::Mark("Bluetooth::Supersede queued");
+            }
+            if (outcome.endedGuard) {
+                ProfileScope::Mark("Bluetooth::Supersede end disconnect guard");
+            }
+            if (outcome.preemptedRefresh) {
+                ProfileScope::Mark("Bluetooth::Supersede preempt refresh");
+            }
+            if (outcome.cancelInFlight && cancelJob != nullptr) {
+                SetEvent(cancelJob);
+                if (!outcome.endedGuard && !outcome.preemptedRefresh) {
+                    ProfileScope::Mark("Bluetooth::Supersede cancel in-flight");
                 }
             }
-            const bool discoveryJob = job.kind == JobKind::StartDiscovery || job.kind == JobKind::StopDiscovery;
-            if (discoveryJob || job.kind == JobKind::Pair) {
-                if (discoveryJob) {
-                    // Newest scan intent wins (expand / collapse in quick succession).
-                    std::erase_if(queue, [](const Job& pending) {
-                        return pending.kind == JobKind::StartDiscovery || pending.kind == JobKind::StopDiscovery;
-                    });
-                }
-                // Like Connect: never wait behind a paired-list refresh.
-                if (inflightActive && inflightKind == JobKind::Refresh && cancelJob != nullptr) {
-                    SetEvent(cancelJob);
-                    ProfileScope::Mark("Bluetooth::Supersede preempt refresh (discovery/pair)");
-                }
+            if (outcome.prioritizedAheadOfRefresh) {
+                ProfileScope::Mark("Bluetooth::Enqueue job ahead of refresh");
             }
-            if (job.kind == JobKind::Connect || job.kind == JobKind::Disconnect || discoveryJob ||
-                job.kind == JobKind::Pair) {
-                const auto at = std::find_if(queue.begin(), queue.end(), [](const Job& pending) {
-                    return pending.kind != JobKind::Connect && pending.kind != JobKind::Disconnect &&
-                        pending.kind != JobKind::Pair && pending.kind != JobKind::SetRadio &&
-                        pending.kind != JobKind::StartDiscovery && pending.kind != JobKind::StopDiscovery &&
-                        pending.kind != JobKind::Quit;
-                });
-                if (at != queue.end()) {
-                    ProfileScope::Mark("Bluetooth::Enqueue user job ahead of refresh");
-                }
-                queue.insert(at, std::move(job));
-                SetEvent(wake);
+            if (outcome.coalesced) {
                 return true;
             }
-            if (job.kind == JobKind::Refresh) {
-                for (Job& pending : queue) {
-                    if (pending.kind == JobKind::Refresh) {
-                        if (job.forcePaired) {
-                            pending.forcePaired = true;
-                        }
-                        return true;
-                    }
-                }
-            }
-            queue.push_back(std::move(job));
         }
         SetEvent(wake);
         return true;
@@ -1734,7 +1644,7 @@ struct BluetoothService::Impl {
             }
             found.push_back(std::move(radio));
         }
-        if (found.empty() && radioPresent && RadioHandles().Any()) {
+        if (found.empty() && radioPresent && cachedRadios.Any()) {
             // WinRT lists no Bluetooth radio but the Win32 stack still has one
             // (seen during the profile-disable tail): don't publish radio=0.
             keepLast("Bluetooth::RefreshRadio keep-last (WinRT no radio, Win32 radio present)");
@@ -1743,6 +1653,7 @@ struct BluetoothService::Impl {
         radios = std::move(found);
         radioPresent = !radios.empty();
         radioOn = foundOn;
+        cachedRadios.Refresh();
         lastRadioRefreshMs = GetTickCount64();
         if (radioOn && hint == L"Bluetooth access was denied") {
             hint.clear();
@@ -1775,6 +1686,8 @@ struct BluetoothService::Impl {
         // P5: read the cached IRadio state; RefreshRadio re-enumerates only if
         // get_State fails (avoids the measured 4.9 s cold GetRadiosAsync).
         RefreshRadio(false);
+        cachedRadios.Refresh();
+        btAudio.clear();
         return changed || radioOn == enabled;
     }
 
@@ -1871,68 +1784,8 @@ struct BluetoothService::Impl {
         return false;
     }
 
-    static bool SameDevice(const RadioDevice& left, const RadioDevice& right) {
-        if (!left.id.empty() && left.id == right.id) {
-            return true;
-        }
-        return left.address != 0 && left.address == right.address;
-    }
-
-    static bool Prefer(const RadioDevice& candidate, const RadioDevice& current) {
-        if (candidate.connected != current.connected) {
-            return candidate.connected;
-        }
-        const bool candidateNamed = !candidate.name.empty() && !LooksLikeAddress(candidate.name);
-        const bool currentNamed = !current.name.empty() && !LooksLikeAddress(current.name);
-        if (candidateNamed != currentNamed) {
-            return candidateNamed;
-        }
-        const bool candidateProfile = IsProfileName(candidate.name);
-        const bool currentProfile = IsProfileName(current.name);
-        if (candidateProfile != currentProfile) {
-            return !candidateProfile;
-        }
-        if (candidate.lowEnergy != current.lowEnergy) {
-            return !candidate.lowEnergy;
-        }
-        return candidate.name.size() > current.name.size();
-    }
-
     void Upsert(std::vector<RadioDevice>& list, RadioDevice device) {
-        if (device.id.empty()) {
-            return;
-        }
-        for (RadioDevice& existing : list) {
-            if (!SameDevice(existing, device)) {
-                continue;
-            }
-            if (Prefer(device, existing)) {
-                if (device.name.empty()) {
-                    device.name = existing.name;
-                }
-                if (device.address == 0) {
-                    device.address = existing.address;
-                }
-                device.connected = device.connected || existing.connected;
-                existing = std::move(device);
-            } else {
-                if (existing.name.empty()) {
-                    existing.name = device.name;
-                }
-                if (existing.address == 0) {
-                    existing.address = device.address;
-                }
-                existing.connected = existing.connected || device.connected;
-                existing.canPair = existing.canPair || device.canPair;
-                if (device.signal > existing.signal) {
-                    existing.signal = device.signal;
-                }
-            }
-            return;
-        }
-        if (list.size() < kMaxTracked) {
-            list.push_back(std::move(device));
-        }
+        UpsertDevice(list, std::move(device));
     }
 
     void RemoveId(const std::wstring& id) {
@@ -2120,7 +1973,7 @@ struct BluetoothService::Impl {
                 device.connected = false;
             }
         }
-        ForEachRadio([&](HANDLE radio) {
+        cachedRadios.ForEach([&](HANDLE radio) {
             for (RadioDevice& device : devices) {
                 if (device.address == 0 || device.lowEnergy) {
                     continue;
@@ -2170,7 +2023,7 @@ struct BluetoothService::Impl {
                 const bool present = std::any_of(next.begin(), next.end(), [&](const RadioDevice& device) {
                     return device.id == previous.id || (device.address != 0 && device.address == previous.address);
                 });
-                if (!present && RememberedClassic(previous.address)) {
+                if (!present && cachedRadios.Remembered(previous.address)) {
                     ProfileScope::Mark("Bluetooth::RefreshPaired keep-last (paired device missing from AEP)");
                     refreshSuspect = true;
                     next.push_back(previous);
@@ -2190,28 +2043,54 @@ struct BluetoothService::Impl {
         if (dryRun || JobCancelled()) {
             return;
         }
+        SyncAudioCacheEpoch();
         std::vector<uint64_t> missing;
         for (const RadioDevice& device : paired) {
             const uint64_t address = ResolveAddress(device);
-            if (!device.lowEnergy && address != 0 && !btAudio.contains(address)) {
-                missing.push_back(address);
+            if (!device.lowEnergy && address != 0) {
+                const auto it = btAudio.find(address);
+                if (it == btAudio.end() || it->second.Empty()) {
+                    missing.push_back(address);
+                }
             }
         }
         if (missing.empty()) {
             return;
         }
-        ComPtr<IMMDeviceEnumerator> enumerator = balanceMonitor.Enumerator();
-        if (enumerator == nullptr &&
-            FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                IID_PPV_ARGS(&enumerator)))) {
-            return;
+        ComPtr<IMMDeviceEnumerator> owned;
+        IMMDeviceEnumerator* enumerator = balanceMonitor.Enumerator();
+        if (enumerator == nullptr) {
+            if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                    IID_PPV_ARGS(&owned)))) {
+                return;
+            }
+            enumerator = owned.Get();
         }
         std::vector<BtAudioEndpoints> scanned(missing.size());
-        CollectBtAudioEndpoints(enumerator.Get(),
+        CollectBtAudioEndpoints(enumerator,
             DEVICE_STATE_ACTIVE | DEVICE_STATE_UNPLUGGED | DEVICE_STATE_DISABLED,
             missing.data(), scanned.data(), missing.size());
+        // Batch NOTPRESENT endpoints off the Connect critical path so disconnected
+        // headsets already have warm KS filters ready on the very first Connect.
+        std::vector<uint64_t> stillMissing;
+        std::vector<size_t> stillMissingIdx;
         for (size_t i = 0; i < missing.size(); ++i) {
-            btAudio.emplace(missing[i], std::move(scanned[i]));
+            if (!scanned[i].Empty()) {
+                btAudio[missing[i]] = std::move(scanned[i]);
+            } else {
+                stillMissing.push_back(missing[i]);
+                stillMissingIdx.push_back(i);
+            }
+        }
+        if (!stillMissing.empty() && !JobCancelled()) {
+            std::vector<BtAudioEndpoints> notPresent(stillMissing.size());
+            CollectBtAudioEndpoints(enumerator, DEVICE_STATE_NOTPRESENT,
+                stillMissing.data(), notPresent.data(), stillMissing.size());
+            for (size_t i = 0; i < stillMissing.size(); ++i) {
+                if (!notPresent[i].Empty()) {
+                    btAudio[stillMissing[i]] = std::move(notPresent[i]);
+                }
+            }
         }
     }
 
@@ -2401,6 +2280,7 @@ struct BluetoothService::Impl {
     }
 
     bool ConnectLe(uint64_t address) {
+        ProfileScope profileScope("Bluetooth::ConnectLe");
         if (address == 0) {
             return false;
         }
@@ -2415,23 +2295,52 @@ struct BluetoothService::Impl {
             return false;
         }
         ComPtr<ABI::Windows::Devices::Bluetooth::IBluetoothLEDevice> device;
-        // Keep LE connect bounded â€” a 20s GATT wait made classic-fallback
-        // attempts feel like Connect did nothing.
-        constexpr DWORD kLeConnectTimeoutMs = 5000;
+        constexpr DWORD kLeConnectTimeoutMs = bluetooth_policy::kLeConnectTimeoutMs;
         if (FAILED(WaitResult(operation.Get(), device.GetAddressOf(), kLeConnectTimeoutMs)) ||
             device == nullptr) {
             return false;
         }
-        ComPtr<ABI::Windows::Devices::Bluetooth::IBluetoothLEDevice3> gatt;
-        if (FAILED(device.As(&gatt)) || gatt == nullptr) {
-            return false;
+        bool connected = false;
+        ABI::Windows::Devices::Bluetooth::BluetoothConnectionStatus connStatus =
+            ABI::Windows::Devices::Bluetooth::BluetoothConnectionStatus_Disconnected;
+        if (SUCCEEDED(device->get_ConnectionStatus(&connStatus)) &&
+            connStatus == ABI::Windows::Devices::Bluetooth::BluetoothConnectionStatus_Connected) {
+            connected = true;
         }
-        ComPtr<GattAsync> services;
-        if (FAILED(gatt->GetGattServicesWithCacheModeAsync(
-                ABI::Windows::Devices::Bluetooth::BluetoothCacheMode_Cached, &services))) {
-            return false;
+        if (!connected) {
+            ComPtr<ABI::Windows::Devices::Bluetooth::IBluetoothLEDevice3> gatt;
+            if (SUCCEEDED(device.As(&gatt)) && gatt != nullptr) {
+                ComPtr<GattAsync> services;
+                // Uncached forces Windows to actually establish a BLE radio link
+                // (Cached returns registry data without paging the radio).
+                if (SUCCEEDED(gatt->GetGattServicesWithCacheModeAsync(
+                        ABI::Windows::Devices::Bluetooth::BluetoothCacheMode_Uncached, &services)) &&
+                    services != nullptr) {
+                    ComPtr<ABI::Windows::Devices::Bluetooth::GenericAttributeProfile::IGattDeviceServicesResult>
+                        result;
+                    if (SUCCEEDED(WaitResult(services.Get(), result.GetAddressOf(), kLeConnectTimeoutMs)) &&
+                        result != nullptr) {
+                        ABI::Windows::Devices::Bluetooth::GenericAttributeProfile::GattCommunicationStatus
+                            gattStatus = ABI::Windows::Devices::Bluetooth::GenericAttributeProfile::
+                                GattCommunicationStatus_Unreachable;
+                        if (SUCCEEDED(result->get_Status(&gattStatus)) &&
+                            gattStatus == ABI::Windows::Devices::Bluetooth::GenericAttributeProfile::
+                                              GattCommunicationStatus_Success) {
+                            connected = true;
+                        }
+                    }
+                }
+            }
+            if (!connected && SUCCEEDED(device->get_ConnectionStatus(&connStatus)) &&
+                connStatus == ABI::Windows::Devices::Bluetooth::BluetoothConnectionStatus_Connected) {
+                connected = true;
+            }
         }
-        return SUCCEEDED(WaitDone(services.Get(), kLeConnectTimeoutMs));
+        ComPtr<ABI::Windows::Foundation::IClosable> closable;
+        if (SUCCEEDED(device.As(&closable)) && closable != nullptr) {
+            closable->Close();
+        }
+        return connected;
     }
 
     [[nodiscard]] bool JobCancelled() const noexcept {
@@ -2439,30 +2348,42 @@ struct BluetoothService::Impl {
             (cancelJob != nullptr && WaitForSingleObject(cancelJob, 0) == WAIT_OBJECT_0);
     }
 
-    // Event-driven link wait. Wakes on: the job cancel event, the classic
-    // BluetoothDevice.ConnectionStatusChanged notification, an optional
-    // caller handle, or a kLinkPollMs fallback that reads ACL fConnected on
-    // radio handles opened once. Bounded by timeoutMs. Never runs on the UI
-    // thread (worker only).
-    LinkWait WaitLink(uint64_t address, bool wantConnected, DWORD timeoutMs, HANDLE extra = nullptr) {
-        ProfileScope profileScope("Bluetooth::WaitForLink");
-        const RadioHandles radiosForWait;
-        const auto signal = std::make_shared<LinkSignal>();
+    // Reusable RAII link-wait session per Connect / Disconnect / Guard operation:
+    // opens IBluetoothDevice once, attaches put_Completed so ConnectionStatusChanged
+    // registers immediately (~18 ms vs 50-62 ms poll), and stays subscribed across
+    // Phase 1 / Phase 2 / ServiceTask / Guard sub-waits without teardown churn.
+    struct LinkWaitSession {
+        uint64_t address = 0;
+        std::shared_ptr<LinkSignal> signal = std::make_shared<LinkSignal>();
         ComPtr<ABI::Windows::Devices::Bluetooth::IBluetoothDevice> device;
         ComPtr<ClassicDeviceAsync> opening;
         EventRegistrationToken token{};
         bool registered = false;
-        {
+
+        explicit LinkWaitSession(uint64_t addr) : address(addr) {
+            if (addr == 0 || signal == nullptr || signal->event == nullptr) {
+                return;
+            }
             ComPtr<ABI::Windows::Devices::Bluetooth::IBluetoothDeviceStatics> statics;
             Microsoft::WRL::Wrappers::HStringReference className(
                 RuntimeClass_Windows_Devices_Bluetooth_BluetoothDevice);
-            if (SUCCEEDED(RoGetActivationFactory(className.Get(), IID_PPV_ARGS(&statics))) && statics != nullptr) {
-                // Started, not awaited: polled below so it never delays the wait.
-                statics->FromBluetoothAddressAsync(address, opening.GetAddressOf());
+            if (SUCCEEDED(RoGetActivationFactory(className.Get(), IID_PPV_ARGS(&statics))) &&
+                statics != nullptr &&
+                SUCCEEDED(statics->FromBluetoothAddressAsync(addr, opening.GetAddressOf())) &&
+                opening != nullptr) {
+                // Wake the worker as soon as FromBluetoothAddressAsync finishes
+                // so ConnectionStatusChanged attaches with zero poll lag.
+                static_cast<void>(AttachAsyncCompleted(opening.Get(), signal));
             }
         }
-        const auto tryRegister = [&]() {
-            if (registered || opening == nullptr || signal->event == nullptr) {
+
+        LinkWaitSession(const LinkWaitSession&) = delete;
+        LinkWaitSession& operator=(const LinkWaitSession&) = delete;
+
+        ~LinkWaitSession() { Close(); }
+
+        void TryRegister() {
+            if (registered || opening == nullptr || signal == nullptr || signal->event == nullptr) {
                 return;
             }
             ComPtr<IAsyncInfo> info;
@@ -2474,29 +2395,65 @@ struct BluetoothService::Impl {
             if (status == AsyncStatus::Started) {
                 return;
             }
-            if (status == AsyncStatus::Completed && SUCCEEDED(opening->GetResults(device.GetAddressOf())) &&
-                device != nullptr) {
+            if (status == AsyncStatus::Completed &&
+                SUCCEEDED(opening->GetResults(device.GetAddressOf())) && device != nullptr) {
+                const auto sig = signal;
                 auto handler = Microsoft::WRL::Callback<
                     __FITypedEventHandler_2_Windows__CDevices__CBluetooth__CBluetoothDevice_IInspectable>(
-                    [signal](ABI::Windows::Devices::Bluetooth::IBluetoothDevice*, IInspectable*) -> HRESULT {
-                        SetEvent(signal->event);
+                    [sig](ABI::Windows::Devices::Bluetooth::IBluetoothDevice*, IInspectable*) -> HRESULT {
+                        if (sig->event != nullptr) {
+                            SetEvent(sig->event);
+                        }
                         return S_OK;
                     });
-                if (handler != nullptr && SUCCEEDED(device->add_ConnectionStatusChanged(handler.Get(), &token))) {
+                if (handler != nullptr &&
+                    SUCCEEDED(device->add_ConnectionStatusChanged(handler.Get(), &token))) {
                     registered = true;
                 }
             }
             opening.Reset();
-        };
-        const auto deviceSays = [&]() {
+        }
+
+        [[nodiscard]] bool DeviceSays(bool wantConnected) const {
             if (!registered || device == nullptr) {
                 return false;
             }
             ABI::Windows::Devices::Bluetooth::BluetoothConnectionStatus status =
                 ABI::Windows::Devices::Bluetooth::BluetoothConnectionStatus_Disconnected;
             return SUCCEEDED(device->get_ConnectionStatus(&status)) &&
-                (status == ABI::Windows::Devices::Bluetooth::BluetoothConnectionStatus_Connected) == wantConnected;
-        };
+                (status == ABI::Windows::Devices::Bluetooth::BluetoothConnectionStatus_Connected) ==
+                    wantConnected;
+        }
+
+        void Close() noexcept {
+            if (registered && device != nullptr) {
+                device->remove_ConnectionStatusChanged(token);
+                registered = false;
+            }
+            if (opening != nullptr) {
+                ComPtr<IAsyncInfo> info;
+                if (SUCCEEDED(opening.As(&info))) {
+                    info->Cancel();
+                }
+                opening.Reset();
+            }
+            if (device != nullptr) {
+                ComPtr<ABI::Windows::Foundation::IClosable> closable;
+                if (SUCCEEDED(device.As(&closable)) && closable != nullptr) {
+                    closable->Close();
+                }
+                device.Reset();
+            }
+        }
+    };
+
+    // Event-driven link wait using a reusable LinkWaitSession. Wakes immediately
+    // on cancelJob, ConnectionStatusChanged, async registration completion, or
+    // optional caller handle; uses adaptive fallback poll slice (15 ms while
+    // unregistered, 250 ms once OS event delivery is active).
+    LinkWait WaitLinkSession(
+        LinkWaitSession& session, bool wantConnected, DWORD timeoutMs, HANDLE extra = nullptr) {
+        ProfileScope profileScope("Bluetooth::WaitForLink");
         constexpr DWORD kNone = MAXDWORD;
         HANDLE handles[3]{};
         DWORD count = 0;
@@ -2504,9 +2461,9 @@ struct BluetoothService::Impl {
             handles[count++] = cancelJob;
         }
         DWORD linkIndex = kNone;
-        if (signal->event != nullptr) {
+        if (session.signal != nullptr && session.signal->event != nullptr) {
             linkIndex = count;
-            handles[count++] = signal->event;
+            handles[count++] = session.signal->event;
         }
         DWORD extraIndex = kNone;
         if (extra != nullptr) {
@@ -2514,9 +2471,12 @@ struct BluetoothService::Impl {
             handles[count++] = extra;
         }
         LinkWait result = LinkWait::Timeout;
-        const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+        const ULONGLONG started = GetTickCount64();
+        const ULONGLONG deadline = started + timeoutMs;
+        session.TryRegister();
         for (;;) {
-            if (radiosForWait.Connected(address) == wantConnected || deviceSays()) {
+            if (cachedRadios.Connected(session.address) == wantConnected ||
+                session.DeviceSays(wantConnected)) {
                 ProfileScope::Mark(wantConnected ? "Bluetooth::WaitForLink up" : "Bluetooth::WaitForLink down");
                 result = LinkWait::Reached;
                 break;
@@ -2531,7 +2491,9 @@ struct BluetoothService::Impl {
                 ProfileScope::Mark("Bluetooth::WaitForLink timeout");
                 break;
             }
-            const DWORD slice = static_cast<DWORD>(std::min<ULONGLONG>(kLinkPollMs, deadline - now));
+            const DWORD pollCap = bluetooth_policy::LinkWaitPollSliceMs(
+                static_cast<uint32_t>(now - started), session.registered);
+            const DWORD slice = static_cast<DWORD>(std::min<ULONGLONG>(pollCap, deadline - now));
             DWORD waited = WAIT_TIMEOUT;
             if (count == 0) {
                 Sleep(slice);
@@ -2546,24 +2508,14 @@ struct BluetoothService::Impl {
             } else if (waited == WAIT_FAILED) {
                 Sleep(slice);
             }
-            tryRegister();
-        }
-        if (registered && device != nullptr) {
-            device->remove_ConnectionStatusChanged(token);
-        }
-        if (opening != nullptr) {
-            ComPtr<IAsyncInfo> info;
-            if (SUCCEEDED(opening.As(&info))) {
-                info->Cancel();
-            }
-        }
-        if (device != nullptr) {
-            ComPtr<ABI::Windows::Foundation::IClosable> closable;
-            if (SUCCEEDED(device.As(&closable))) {
-                closable->Close();
-            }
+            session.TryRegister();
         }
         return result;
+    }
+
+    LinkWait WaitLink(uint64_t address, bool wantConnected, DWORD timeoutMs, HANDLE extra = nullptr) {
+        LinkWaitSession session(address);
+        return WaitLinkSession(session, wantConnected, timeoutMs, extra);
     }
 
     // Starts steps on a helper thread, chained after the previous task.
@@ -2613,7 +2565,7 @@ struct BluetoothService::Impl {
 
     // Watches the link while a service task runs; returns at link-up even if
     // the task is still inside SetServiceState (round 3, item 2).
-    LinkWait WaitLinkDuringTask(uint64_t address, const std::shared_ptr<ServiceTask>& task) {
+    LinkWait WaitLinkDuringTask(LinkWaitSession& session, const std::shared_ptr<ServiceTask>& task) {
         const ULONGLONG deadline = GetTickCount64() + kToggleTotalWaitMs;
         HANDLE extra = task != nullptr ? task->done : nullptr;
         ULONGLONG tailDeadline = deadline;
@@ -2621,7 +2573,7 @@ struct BluetoothService::Impl {
             const ULONGLONG now = GetTickCount64();
             const ULONGLONG until = std::min(deadline, tailDeadline);
             const DWORD remaining = now >= until ? 0 : static_cast<DWORD>(until - now);
-            const LinkWait waited = WaitLink(address, true, remaining, extra);
+            const LinkWait waited = WaitLinkSession(session, true, remaining, extra);
             if (waited != LinkWait::Extra) {
                 if (waited == LinkWait::Reached && task != nullptr && !task->Done()) {
                     ProfileScope::Mark("Bluetooth::Connect link-up during service task");
@@ -2638,10 +2590,19 @@ struct BluetoothService::Impl {
     }
 
     BtAudioEndpoints& EnsureBtAudioEndpoints(uint64_t address, bool forceRediscover = false) {
+        SyncAudioCacheEpoch();
         auto it = btAudio.find(address);
         if (forceRediscover || it == btAudio.end() || it->second.Empty()) {
-            btAudio[address] = FindBtAudioEndpoints(address);
-            return btAudio[address];
+            BtAudioEndpoints found = FindBtAudioEndpoints(address, balanceMonitor.Enumerator());
+            if (!found.Empty()) {
+                btAudio[address] = std::move(found);
+                return btAudio[address];
+            }
+            if (it != btAudio.end()) {
+                return it->second;
+            }
+            static BtAudioEndpoints empty;
+            return empty;
         }
         return it->second;
     }
@@ -2656,12 +2617,14 @@ struct BluetoothService::Impl {
         if (address == 0) {
             return 0;
         }
+        SyncAudioCacheEpoch();
+        IMMDeviceEnumerator* sharedEnum = balanceMonitor.Enumerator();
         if (const auto cached = btAudio.find(address);
             cached != btAudio.end() && !cached->second.Empty()) {
             const int accepted = KsOneShot(
                 audio_policy::SelectDisconnectFilters(
                     cached->second.a2dpFilters, cached->second.hfpFilters),
-                kKsPropOneShotDisconnect);
+                kKsPropOneShotDisconnect, nullptr, sharedEnum);
             if (accepted > 0) {
                 return accepted;
             }
@@ -2669,27 +2632,31 @@ struct BluetoothService::Impl {
         const BtAudioEndpoints& fresh = EnsureBtAudioEndpoints(address, true);
         return KsOneShot(
             audio_policy::SelectDisconnectFilters(fresh.a2dpFilters, fresh.hfpFilters),
-            kKsPropOneShotDisconnect);
+            kKsPropOneShotDisconnect, nullptr, sharedEnum);
     }
 
-    LinkWait PageWithFilters(uint64_t address, std::vector<std::wstring> filters,
+    LinkWait PageWithFilters(LinkWaitSession& session, std::vector<std::wstring> filters,
         ULONGLONG deadline, bool& acceptedOut) {
         acceptedOut = false;
         if (filters.empty()) {
             return LinkWait::Timeout;
         }
+        if (lastKsTask != nullptr) {
+            lastKsTask->cancel.store(true, std::memory_order_release);
+        }
         lastKsTask = StartKsReconnect(filters);
         HANDLE extra = lastKsTask != nullptr ? lastKsTask->done : nullptr;
         if (extra == nullptr) {
-            acceptedOut = KsOneShot(filters, kKsPropOneShotReconnect) > 0;
+            acceptedOut = KsOneShot(filters, kKsPropOneShotReconnect, nullptr,
+                              balanceMonitor.Enumerator()) > 0;
             if (!acceptedOut) {
                 return LinkWait::Timeout;
             }
         }
         for (;;) {
             const ULONGLONG now = GetTickCount64();
-            const LinkWait w = WaitLink(
-                address, true, now >= deadline ? 0 : static_cast<DWORD>(deadline - now), extra);
+            const LinkWait w = WaitLinkSession(
+                session, true, now >= deadline ? 0 : static_cast<DWORD>(deadline - now), extra);
             if (w != LinkWait::Extra) {
                 acceptedOut = acceptedOut || extra == nullptr ||
                     lastKsTask->accepted.load(std::memory_order_acquire) > 0;
@@ -2703,48 +2670,85 @@ struct BluetoothService::Impl {
         }
     }
 
-    // Audio page: KS one-shot reconnect on the stereo A2DP filter first (async
-    // helper so ACL link-up publishes immediately without HFP contention).
-    LinkWait PageAudio(uint64_t address, bool& requested) {
+    // Audio page: two-phase KS one-shot reconnect on the stereo A2DP filter
+    // within one bounded budget, reusing a single LinkWaitSession across phases.
+    LinkWait PageAudio(LinkWaitSession& session, const AudioPagePlan& plan, bool& requested) {
         ProfileScope profileScope("Bluetooth::PageAudio");
+        const uint64_t address = session.address;
         requested = false;
-        const ULONGLONG deadline = GetTickCount64() + kPageLinkWaitMs;
+        SyncAudioCacheEpoch();
+        const ULONGLONG started = GetTickCount64();
+        const ULONGLONG finalDeadline = started + plan.totalBudgetMs;
         const bool hadCache = btAudio.contains(address) && !btAudio[address].Empty();
-        LinkWait waited =
-            PageWithFilters(address, ReconnectFilters(address, !hadCache), deadline, requested);
-        if (waited == LinkWait::Timeout && !requested && hadCache && !JobCancelled()) {
-            waited = PageWithFilters(address, ReconnectFilters(address, true), deadline, requested);
+        const bool hasSecondAttempt =
+            plan.maxKsAttempts >= 2 && plan.nudgeRetryAtMs > 0 && plan.nudgeRetryAtMs < plan.totalBudgetMs;
+        const ULONGLONG phase1Deadline =
+            hasSecondAttempt ? (started + plan.nudgeRetryAtMs) : finalDeadline;
+
+        std::vector<std::wstring> filters = ReconnectFilters(address, !hadCache);
+        LinkWait waited = PageWithFilters(session, filters, phase1Deadline, requested);
+        if (waited == LinkWait::Reached || waited == LinkWait::Cancelled) {
+            return waited;
+        }
+        if (JobCancelled()) {
+            return LinkWait::Cancelled;
+        }
+        if (!requested && hadCache) {
+            // Cached filter IDs may be stale after sleep/driver restart: refresh now.
+            filters = ReconnectFilters(address, true);
+            waited = PageWithFilters(session, filters, finalDeadline, requested);
+            return (waited == LinkWait::Timeout && JobCancelled()) ? LinkWait::Cancelled : waited;
+        }
+        if (hasSecondAttempt && requested && !filters.empty() && GetTickCount64() < finalDeadline) {
+            ProfileScope::Mark("Bluetooth::PageAudio phase-2 KS nudge");
+            bool phase2Accepted = false;
+            waited = PageWithFilters(session, std::move(filters), finalDeadline, phase2Accepted);
+            requested = requested || phase2Accepted;
+            return (waited == LinkWait::Timeout && JobCancelled()) ? LinkWait::Cancelled : waited;
         }
         return (waited == LinkWait::Timeout && JobCancelled()) ? LinkWait::Cancelled : waited;
     }
 
-    // P2 connect. Audio: KS reconnect page, then (only if no link) ONE A2DP
+    // P2 connect. Audio: KS reconnect page (with mid-window nudge), then (only
+    // if no KS filter accepted) 110B enable-only when disabled or ONE A2DP
     // toggle on a helper thread, publishing at link-up even mid-toggle.
-    LinkWait ConnectClassic(uint64_t address, bool& audio) {
+    LinkWait ConnectClassic(uint64_t address, bool isLowEnergy, bool& audio) {
         ProfileScope profileScope("Bluetooth::ConnectClassic");
+        SyncAudioCacheEpoch();
         audio = btAudio.contains(address) && !btAudio[address].Empty();
         if (address == 0 || !running.load()) {
             return LinkWait::Timeout;
         }
         bool alreadyConnected = false;
-        ForEachRadio([&](HANDLE radio) {
+        bool remembered = false;
+        cachedRadios.ForEach([&](HANDLE radio) {
             BLUETOOTH_DEVICE_INFO info{};
             if (!LoadDeviceInfo(radio, address, info)) {
                 return false;
             }
+            remembered = remembered || info.fRemembered != FALSE;
             audio = audio || UsesAudio(radio, info);
             alreadyConnected = alreadyConnected || info.fConnected != FALSE;
-            return alreadyConnected && audio;
+            return alreadyConnected && audio && remembered;
         });
-        if (alreadyConnected) {
+        const ConnectRoute route = ChooseConnectRoute(isLowEnergy, remembered, alreadyConnected, audio);
+        if (route == ConnectRoute::AlreadyConnected) {
             ProfileScope::Mark("Bluetooth::Connect already up");
             if (audio) {
                 lastKsTask = StartKsReconnect(ReconnectFilters(address, false));
             }
             return LinkWait::Reached;
         }
-        if (!audio) {
-            // Non-audio devices: unchanged profile nudge, event-driven waits.
+        if (route == ConnectRoute::LowEnergyDirect) {
+            ProfileScope::Mark("Bluetooth::Connect branch=ble-direct");
+            return ConnectLe(address) ? LinkWait::Reached : LinkWait::Timeout;
+        }
+        if (route == ConnectRoute::FailFastUnknown) {
+            ProfileScope::Mark("Bluetooth::Connect fail-fast unknown device");
+            return LinkWait::Timeout;
+        }
+        LinkWaitSession linkSession(address);
+        if (route == ConnectRoute::ClassicGeneral) {
             const auto nudge = [&](HANDLE radio) {
                 BLUETOOTH_DEVICE_INFO info{};
                 if (LoadDeviceInfo(radio, address, info)) {
@@ -2752,14 +2756,15 @@ struct BluetoothService::Impl {
                 }
                 return false;
             };
-            ForEachRadio(nudge);
-            LinkWait waited = WaitLink(address, true, 3500);
+            cachedRadios.ForEach(nudge);
+            LinkWait waited = WaitLinkSession(linkSession, true, bluetooth_policy::kGeneralConnectFirstWaitMs);
             if (waited != LinkWait::Timeout) {
                 return waited;
             }
-            ForEachRadio(nudge);
-            return WaitLink(address, true, 2000);
+            cachedRadios.ForEach(nudge);
+            return WaitLinkSession(linkSession, true, bluetooth_policy::kGeneralConnectRetryWaitMs);
         }
+        // ClassicAudio path.
         // A superseded toggle may still be inside the driver: never stack a
         // page on top of it (bounded, cancellable).
         if (!WaitTaskIdle(kTaskJoinMs)) {
@@ -2768,22 +2773,22 @@ struct BluetoothService::Impl {
             }
             ProfileScope::Mark("Bluetooth::Connect previous service task still running");
         }
-        if (toggleTask != nullptr && toggleTask->address == address && toggleTask->Done() &&
-            toggleTask->leftDisabled.load()) {
-            // A cancelled toggle left 110B disabled: enable-only is the page
-            // (round 1: enabling a disabled 110B paged, link-up 1.6 s median).
+        const bool leftDisabled = toggleTask != nullptr && toggleTask->address == address &&
+            toggleTask->Done() && toggleTask->leftDisabled.load();
+        if (leftDisabled) {
             ProfileScope::Mark("Bluetooth::Connect branch=reenable-a2dp");
             toggleTask = StartServiceTask(address, "Bluetooth::A2dpReenable",
                 {ServiceStep{0x110B, BLUETOOTH_SERVICE_ENABLE}});
             if (toggleTask != nullptr) {
-                const LinkWait waited = WaitLinkDuringTask(address, toggleTask);
+                const LinkWait waited = WaitLinkDuringTask(linkSession, toggleTask);
                 if (waited != LinkWait::Timeout) {
                     return waited;
                 }
             }
         }
+        AudioPagePlan pagePlan = ComputeAudioPagePlan(leftDisabled, false, true);
         bool requested = false;
-        const LinkWait paged = PageAudio(address, requested);
+        const LinkWait paged = PageAudio(linkSession, pagePlan, requested);
         if (paged != LinkWait::Timeout) {
             return paged; // Reached or Cancelled
         }
@@ -2792,19 +2797,43 @@ struct BluetoothService::Impl {
         }
         if (requested) {
             // The audio stack accepted the reconnect and paged the device but
-            // it never answered (off / out of range): a service toggle pages
-            // the same way, so report the failure now instead of ~12 s later.
+            // it never answered (off / out of range): report failure now.
             ProfileScope::Mark("Bluetooth::Connect paged, no answer");
             return LinkWait::Timeout;
         }
-        ProfileScope::Mark("Bluetooth::Connect page failed, A2DP toggle");
-        ProfileScope::Mark("Bluetooth::Connect branch=toggle");
-        toggleTask = StartServiceTask(address, "Bluetooth::A2dpToggle",
-            {ServiceStep{0x110B, BLUETOOTH_SERVICE_DISABLE}, ServiceStep{0x110B, BLUETOOTH_SERVICE_ENABLE}});
+        // Check whether 110B is currently disabled (externally or from a prior
+        // run) before running a full disable+enable toggle (~1.6 s vs ~6.1 s).
+        bool a2dpKnown = false;
+        bool a2dpInstalled = true;
+        cachedRadios.ForEach([&](HANDLE radio) {
+            BLUETOOTH_DEVICE_INFO info{};
+            if (!LoadDeviceInfo(radio, address, info)) {
+                return false;
+            }
+            const std::vector<GUID> installed = InstalledServices(radio, info);
+            if (!installed.empty()) {
+                a2dpKnown = true;
+                const GUID a2dpGuid = ServiceUuid(0x110B);
+                a2dpInstalled = std::any_of(installed.begin(), installed.end(),
+                    [&](const GUID& s) { return IsEqualGUID(s, a2dpGuid) != FALSE; });
+            }
+            return a2dpKnown;
+        });
+        pagePlan = ComputeAudioPagePlan(leftDisabled, a2dpKnown, a2dpInstalled);
+        if (pagePlan.fallbackIfNotRequested == AudioFallbackMode::EnableA2dpOnly) {
+            ProfileScope::Mark("Bluetooth::Connect branch=enable-a2dp-only");
+            toggleTask = StartServiceTask(address, "Bluetooth::A2dpEnableOnly",
+                {ServiceStep{0x110B, BLUETOOTH_SERVICE_ENABLE}});
+        } else {
+            ProfileScope::Mark("Bluetooth::Connect page failed, A2DP toggle");
+            ProfileScope::Mark("Bluetooth::Connect branch=toggle");
+            toggleTask = StartServiceTask(address, "Bluetooth::A2dpToggle",
+                {ServiceStep{0x110B, BLUETOOTH_SERVICE_DISABLE}, ServiceStep{0x110B, BLUETOOTH_SERVICE_ENABLE}});
+        }
         if (toggleTask == nullptr) {
             return LinkWait::Timeout;
         }
-        return WaitLinkDuringTask(address, toggleTask);
+        return WaitLinkDuringTask(linkSession, toggleTask);
     }
 
     // P1: IOCTL_BTH_DISCONNECT_DEVICE only (no BluetoothSetServiceState
@@ -2816,12 +2845,15 @@ struct BluetoothService::Impl {
         if (address == 0) {
             return LinkWait::Timeout;
         }
+        if (lastKsTask != nullptr) {
+            lastKsTask->cancel.store(true, std::memory_order_release);
+        }
         if (lastTask != nullptr && !lastTask->Done() && lastTask->address == address) {
             lastTask->cancel.store(true);
             ProfileScope::Mark("Bluetooth::Disconnect cancel running service task");
         }
         bool issued = false;
-        ForEachRadio([&](HANDLE radio) {
+        cachedRadios.ForEach([&](HANDLE radio) {
             DWORD returned = 0;
             ProfileScope ioctlScope("Bluetooth::DisconnectIoctl");
             if (DeviceIoControl(radio, kDisconnectIoctl, &address, sizeof(address), nullptr, 0, &returned,
@@ -2834,7 +2866,7 @@ struct BluetoothService::Impl {
             ProfileScope::Mark("Bluetooth::DisconnectIoctl failed");
         }
         const LinkWait waited = WaitLink(address, false, kDisconnectWaitMs);
-        if (waited == LinkWait::Timeout && !AnyRadioConnected(address)) {
+        if (waited == LinkWait::Timeout && !cachedRadios.Connected(address)) {
             return LinkWait::Reached;
         }
         return waited;
@@ -2844,13 +2876,18 @@ struct BluetoothService::Impl {
     // headset does not treat it as link loss (and auto-reconnect), and the
     // next one-shot reconnect pages cleanly. Falls back to / finishes with
     // the ACL disconnect IOCTL when no filter accepts or the link stays up.
-    LinkWait DisconnectDevice(uint64_t address) {
+    LinkWait DisconnectDevice(uint64_t address, bool& audioOut) {
+        audioOut = false;
         if (address == 0) {
             return LinkWait::Timeout;
         }
+        if (lastKsTask != nullptr) {
+            lastKsTask->cancel.store(true, std::memory_order_release);
+        }
+        SyncAudioCacheEpoch();
         bool audio = btAudio.contains(address) && !btAudio[address].Empty();
         if (!audio) {
-            ForEachRadio([&](HANDLE radio) {
+            cachedRadios.ForEach([&](HANDLE radio) {
                 BLUETOOTH_DEVICE_INFO info{};
                 if (!LoadDeviceInfo(radio, address, info)) {
                     return false;
@@ -2859,6 +2896,7 @@ struct BluetoothService::Impl {
                 return true;
             });
         }
+        audioOut = audio;
         if (audio) {
             if (lastTask != nullptr && !lastTask->Done() && lastTask->address == address) {
                 lastTask->cancel.store(true);
@@ -2885,33 +2923,62 @@ struct BluetoothService::Impl {
         if (!WaitTaskIdle(kTaskJoinMs) || JobCancelled()) {
             return;
         }
-        if (AnyRadioConnected(address)) {
+        if (cachedRadios.Connected(address)) {
             ProfileScope::Mark("Bluetooth::Disconnect re-drop after service task");
             DisconnectClassic(address);
         }
     }
 
-    // Round 4 (a)/(b): after a disconnect, watch ~2 s for the link to come
-    // back (a KS reconnect from a superseded connect, or a profile driver
-    // reconnecting after a fresh HFP enable) and drop it again. Ends early,
-    // without re-dropping, if any newer user Connect/Disconnect arrives.
-    void GuardAfterDisconnect(uint64_t address) {
+    // Round 4 / Cycle 10: after a disconnect, watch ~2 s for the link to bounce
+    // back and drop it gracefully (KS one-shot before ACL IOCTL for audio
+    // headsets so the guard itself does not trigger link-loss auto-reconnect),
+    // allowing up to plan.maxRedrops inside the guard window. Ends immediately
+    // on ANY newer user job (Connect/Disconnect/SetRadio/Discovery/Pair).
+    void GuardAfterDisconnect(uint64_t address, bool isAudio) {
         if (address == 0 || !running.load()) {
             return;
         }
         ProfileScope profileScope("Bluetooth::DisconnectGuard");
+        const DisconnectGuardPlan plan = ComputeDisconnectGuardPlan(isAudio);
         const uint64_t connectSeq = userConnectSeq.load();
-        guardActive.store(true);
-        const LinkWait waited = JobCancelled() ? LinkWait::Cancelled : WaitLink(address, true, kDisconnectGuardMs);
-        guardActive.store(false);
-        if (waited == LinkWait::Reached && !JobCancelled() && userConnectSeq.load() == connectSeq) {
+        const ULONGLONG deadline = GetTickCount64() + plan.windowMs;
+        LinkWaitSession linkSession(address);
+        int redrops = 0;
+        while (redrops < plan.maxRedrops && !JobCancelled() && userConnectSeq.load() == connectSeq) {
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) {
+                ProfileScope::Mark("Bluetooth::Disconnect guard quiet");
+                break;
+            }
+            guardActive.store(true);
+            const LinkWait waited = JobCancelled()
+                ? LinkWait::Cancelled
+                : WaitLinkSession(linkSession, true, static_cast<DWORD>(deadline - now));
+            guardActive.store(false);
+            if (waited != LinkWait::Reached) {
+                ProfileScope::Mark(waited == LinkWait::Cancelled ? "Bluetooth::Disconnect guard cancelled"
+                                                                 : "Bluetooth::Disconnect guard quiet");
+                break;
+            }
+            if (JobCancelled() || userConnectSeq.load() != connectSeq) {
+                ProfileScope::Mark("Bluetooth::Disconnect guard cancelled");
+                break;
+            }
+            ++redrops;
             ProfileScope::Mark("Bluetooth::Disconnect guard re-drop");
+            if (plan.audioRedropMode == GuardRedropMode::GracefulKsThenAcl &&
+                KsDisconnectAll(address) > 0) {
+                const LinkWait ksDrop = WaitLinkSession(linkSession, false, plan.ksRedropWaitMs);
+                if (ksDrop == LinkWait::Reached) {
+                    continue;
+                }
+                if (ksDrop == LinkWait::Cancelled) {
+                    break;
+                }
+            }
             DisconnectClassic(address);
-        } else if (waited == LinkWait::Reached || waited == LinkWait::Cancelled) {
-            ProfileScope::Mark("Bluetooth::Disconnect guard cancelled");
-        } else {
-            ProfileScope::Mark("Bluetooth::Disconnect guard quiet");
         }
+        guardActive.store(false);
     }
 
     // Round 4: explicit user change of the HFP policy. ONE 111E disable (off)
@@ -2931,7 +2998,7 @@ struct BluetoothService::Impl {
                 continue;
             }
             bool act = false;
-            ForEachRadio([&](HANDLE radio) {
+            cachedRadios.ForEach([&](HANDLE radio) {
                 BLUETOOTH_DEVICE_INFO info{};
                 if (!LoadDeviceInfo(radio, address, info) || info.fRemembered == FALSE || !UsesAudio(radio, info)) {
                     return false;
@@ -2958,14 +3025,7 @@ struct BluetoothService::Impl {
     LinkWait ConnectDevice(const RadioDevice& device, bool& audio) {
         audio = false;
         const uint64_t address = ResolveAddress(device);
-        const LinkWait classic = ConnectClassic(address, audio);
-        if (classic == LinkWait::Reached || classic == LinkWait::Cancelled) {
-            return classic;
-        }
-        if (device.lowEnergy && !RememberedClassic(address)) {
-            return ConnectLe(address) ? LinkWait::Reached : LinkWait::Timeout;
-        }
-        return classic;
+        return ConnectClassic(address, device.lowEnergy, audio);
     }
 
     static bool FindActiveEndpointById(IMMDeviceEnumerator* enumerator,
@@ -2996,36 +3056,55 @@ struct BluetoothService::Impl {
         ProfileScope profileScope("Bluetooth::PostConnect");
         const RadioDevice* device = FindMutable(job.id);
         const uint64_t address = device != nullptr ? ResolveAddress(*device) : 0;
-        if (address == 0 || JobCancelled() || !AnyRadioConnected(address)) {
+        if (address == 0 || JobCancelled() || !cachedRadios.Connected(address)) {
             return;
         }
 
-        ComPtr<IMMDeviceEnumerator> enumerator = balanceMonitor.Enumerator();
+        ComPtr<IMMDeviceEnumerator> ownedEnum;
+        IMMDeviceEnumerator* enumerator = balanceMonitor.Enumerator();
         if (enumerator == nullptr) {
             static_cast<void>(CoCreateInstance(
-                __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator)));
+                __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&ownedEnum)));
+            enumerator = ownedEnum.Get();
         }
 
+        SyncAudioCacheEpoch();
         BtAudioEndpoints& ep = EnsureBtAudioEndpoints(
             address, !btAudio.contains(address) || btAudio[address].a2dpEndpointIds.empty());
 
+        ComPtr<IMMDevice> activeA2dp;
+        std::wstring activeId;
+        const bool hasA2dpEndpointOrFilter =
+            !ep.a2dpEndpointIds.empty() || !ep.a2dpFilters.empty();
+
         if (!ep.Empty() && enumerator != nullptr) {
-            ComPtr<IMMDevice> activeA2dp;
-            std::wstring activeId;
             const ULONGLONG started = GetTickCount64();
             const ULONGLONG deadline = started + kAudioReadyWaitMs;
+            const ULONGLONG retryAt = started + kAudioReadyRetryKsMs;
+            HANDLE endpointActive = balanceMonitor.EndpointActiveEvent();
+            HANDLE waitHandles[2]{};
+            DWORD waitCount = 0;
+            if (endpointActive != nullptr) {
+                waitHandles[waitCount++] = endpointActive;
+            }
+            if (cancelJob != nullptr) {
+                waitHandles[waitCount++] = cancelJob;
+            }
             bool retriedKs = false;
             while ((!ep.a2dpEndpointIds.empty() || !ep.a2dpFilters.empty()) && !JobCancelled()) {
-                if (FindActiveEndpointById(enumerator.Get(), ep.a2dpEndpointIds, &activeA2dp, &activeId)) {
+                if (FindActiveEndpointById(enumerator, ep.a2dpEndpointIds, &activeA2dp, &activeId)) {
                     break;
                 }
                 const ULONGLONG now = GetTickCount64();
-                if (!retriedKs && (now - started) >= kAudioReadyRetryKsMs &&
-                    (lastKsTask == nullptr || lastKsTask->Done())) {
+                if (!retriedKs && now >= retryAt && (lastKsTask == nullptr || lastKsTask->Done())) {
                     retriedKs = true;
-                    ep = FindBtAudioEndpoints(address);
+                    BtAudioEndpoints refreshed = FindBtAudioEndpoints(address, enumerator);
+                    if (!refreshed.Empty()) {
+                        btAudio[address] = std::move(refreshed);
+                        ep = btAudio[address];
+                    }
                     if (FindActiveEndpointById(
-                            enumerator.Get(), ep.a2dpEndpointIds, &activeA2dp, &activeId)) {
+                            enumerator, ep.a2dpEndpointIds, &activeA2dp, &activeId)) {
                         break;
                     }
                     lastKsTask = StartKsReconnect(ep.a2dpFilters);
@@ -3033,14 +3112,21 @@ struct BluetoothService::Impl {
                 if (now >= deadline) {
                     break;
                 }
-                WaitPollSlice(deadline, kAudioReadyPollMs);
+                const ULONGLONG nextWake = (!retriedKs && retryAt < deadline) ? retryAt : deadline;
+                if (endpointActive != nullptr && waitCount > 0) {
+                    const DWORD slice = static_cast<DWORD>(
+                        std::min<ULONGLONG>(250ULL, nextWake - now));
+                    static_cast<void>(WaitForMultipleObjects(waitCount, waitHandles, FALSE, slice));
+                } else {
+                    WaitPollSlice(nextWake, kAudioReadyPollMs);
+                }
             }
             if (JobCancelled()) {
                 return;
             }
             const bool hfpOn = handsFree.load();
             if (activeA2dp != nullptr) {
-                EnsureDefaultAudioOutput(enumerator.Get(), activeId, address, hfpOn);
+                EnsureDefaultAudioOutput(enumerator, activeId, address, hfpOn);
                 ComPtr<IAudioEndpointVolume> volume;
                 if (SUCCEEDED(activeA2dp->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL,
                         nullptr, reinterpret_cast<void**>(volume.GetAddressOf())))) {
@@ -3049,18 +3135,22 @@ struct BluetoothService::Impl {
                 balanceMonitor.MarkDirty();
             }
             const bool anyHfpActive =
-                FindActiveEndpointById(enumerator.Get(), ep.hfpEndpointIds, nullptr, nullptr);
+                FindActiveEndpointById(enumerator, ep.hfpEndpointIds, nullptr, nullptr);
             if (audio_policy::ShouldReconnectHfpPostConnect(
                     hfpOn, activeA2dp != nullptr, anyHfpActive, !ep.hfpFilters.empty()) &&
                 !JobCancelled()) {
                 static_cast<void>(StartKsReconnect(ep.hfpFilters));
             }
-            return;
         }
 
-        // Fallback only when no BT audio KS filters exist in PnP.
+        // Recover missing A2DP (110B) / AVRCP (110E) / HFP (111E) services if
+        // no A2DP filter/endpoint existed (even when an HFP filter was present).
+        if (!ShouldRunPostConnectServiceFallback(
+                !ep.Empty(), hasA2dpEndpointOrFilter, activeA2dp != nullptr)) {
+            return;
+        }
         std::vector<ServiceStep> steps;
-        ForEachRadio([&](HANDLE radio) {
+        cachedRadios.ForEach([&](HANDLE radio) {
             BLUETOOTH_DEVICE_INFO info{};
             if (!LoadDeviceInfo(radio, address, info) || !UsesAudio(radio, info)) {
                 return false;
@@ -3074,6 +3164,9 @@ struct BluetoothService::Impl {
                 };
                 if (!has(0x110B)) {
                     steps.push_back(ServiceStep{0x110B, BLUETOOTH_SERVICE_ENABLE});
+                }
+                if (!has(0x110E)) {
+                    steps.push_back(ServiceStep{0x110E, BLUETOOTH_SERVICE_ENABLE});
                 }
                 if (!has(0x111E) && handsFree.load()) {
                     steps.push_back(ServiceStep{0x111E, BLUETOOTH_SERVICE_ENABLE});
@@ -3268,7 +3361,8 @@ struct BluetoothService::Impl {
                 address = ParseBluetoothAddress(copy.id);
             }
             bool audio = false;
-            const LinkWait outcome = connect ? ConnectDevice(copy, audio) : DisconnectDevice(address);
+            const LinkWait outcome =
+                connect ? ConnectDevice(copy, audio) : DisconnectDevice(address, audio);
             const bool ok = outcome == LinkWait::Reached;
             const bool cancelled = outcome == LinkWait::Cancelled;
             if (connect && ok) {
@@ -3289,7 +3383,7 @@ struct BluetoothService::Impl {
                     // reflect the real link, the queued job decides the rest.
                     ProfileScope::Mark("Bluetooth::Job superseded");
                     if (address != 0) {
-                        current->connected = AnyRadioConnected(address);
+                        current->connected = cachedRadios.Connected(address);
                     }
                 } else {
                     RememberError(job.id, connect ? L"Couldn't connect" : L"Couldn't disconnect", false);
@@ -3300,25 +3394,30 @@ struct BluetoothService::Impl {
             Publish();
             if (!connect && ok && running.load()) {
                 ReapTaskAfterDisconnect(address);
-                GuardAfterDisconnect(address);
-                if (address != 0 && AnyRadioConnected(address)) {
+                GuardAfterDisconnect(address, audio);
+                if (address != 0 && cachedRadios.Connected(address)) {
                     if (RadioDevice* current = FindMutable(job.id); current != nullptr) {
                         current->connected = true;
                     }
                     Publish();
                 }
             }
-            // Activate stereo audio + default endpoint routing BEFORE paired
-            // AEP enumeration so FindAllAsync / GetDeviceInfo never contend
-            // with AVDTP stream startup right after ACL link-up.
+            // Activate stereo audio + default endpoint routing immediately;
+            // reconcile classic links cheaply via cached radio handles instead
+            // of hammering WinRT FindAllAsync right during AVDTP startup.
             if (ok && running.load()) {
                 if (connect && audio) {
                     Job post{JobKind::PostConnect, false, job.id};
                     Enqueue(std::move(post));
                 }
-                Job refresh{JobKind::Refresh, false, {}};
-                refresh.forcePaired = true;
-                Enqueue(std::move(refresh));
+                if (ShouldForceWinRtRefreshAfter(job.kind)) {
+                    Job refresh{JobKind::Refresh, false, {}};
+                    refresh.forcePaired = true;
+                    Enqueue(std::move(refresh));
+                } else {
+                    ReconcileClassicLinks(paired);
+                    Publish();
+                }
             }
             break;
         }
@@ -3533,6 +3632,7 @@ struct BluetoothService::Impl {
             if (job.kind == JobKind::Quit || !running.load()) {
                 StopWatcher();
                 balanceMonitor.Stop();
+                cachedRadios.Clear();
                 discovering = false;
                 if (ro != RPC_E_CHANGED_MODE && SUCCEEDED(ro)) {
                     RoUninitialize();
@@ -3545,6 +3645,7 @@ struct BluetoothService::Impl {
         }
         StopWatcher();
         balanceMonitor.Stop();
+        cachedRadios.Clear();
         if (SUCCEEDED(ro)) {
             RoUninitialize();
         }
@@ -3580,6 +3681,10 @@ struct BluetoothService::Impl {
             if (lastTask != nullptr) {
                 lastTask->cancel.store(true);
             }
+            if (lastKsTask != nullptr) {
+                lastKsTask->cancel.store(true, std::memory_order_release);
+            }
+            cachedRadios.Clear();
             for (HANDLE helper : taskThreads) {
                 if (WaitForSingleObject(helper, 50) == WAIT_OBJECT_0) {
                     CloseHandle(helper);
