@@ -215,6 +215,8 @@ bool ApplyQuickSettingsBatteries(QuickSettingsCache& cache);
 void RequestQuickSettingsCacheAsync(HWND notifyHwnd, UINT notifyMsg, QuickSettingsPage page);
 // Merge the worker network/audio/power snapshot into cache. True on change.
 bool ApplyQuickSettingsCacheResult(QuickSettingsCache& cache);
+// Stop persistent Quick Settings background STA workers cleanly at shutdown.
+void ShutdownQuickSettingsWorkers() noexcept;
 // Open the mic capture client on a worker if the peak pump is not running.
 void EnsureQuickSettingsCaptureAsync() noexcept;
 // Older versions ran Automatic on a "Hoverdock Automatic" power plan: move off

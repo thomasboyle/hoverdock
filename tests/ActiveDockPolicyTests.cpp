@@ -503,6 +503,50 @@ void TestExclusiveFullscreenModeAndHookPolicy() {
     EXPECT(!ShouldSuspendMouseHookForExclusiveFullscreen(false, true, true, false, false, false));
 }
 
+void TestPopupSelfDirtSuppression() {
+    using active_dock_policy::EvaluatePopupRegionDirt;
+    using active_dock_policy::kPopupSelfCatchUpDelayMs;
+    using active_dock_policy::NotePopupSelfPresent;
+    using active_dock_policy::PopupSelfDirtState;
+
+    const RECT qsRegion{1400, 700, 1820, 1360};
+    const RECT micDirty{1480, 920, 1590, 940};
+    const RECT videoBehindQs{1420, 740, 1780, 1100};
+    const RECT outsideQs{100, 100, 500, 500};
+
+    PopupSelfDirtState state{};
+
+    // Partial mic-meter present suppresses its own dirty rect on the next tick.
+    NotePopupSelfPresent(state, micDirty, 1000ULL);
+    const RECT micArr[1] = {micDirty};
+    EXPECT(!EvaluatePopupRegionDirt(qsRegion, micArr, true, 1016ULL, state));
+    EXPECT(state.deferredCheckDueMs == 1016ULL + kPopupSelfCatchUpDelayMs);
+
+    // External video moving behind QS (not contained inside micDirty) triggers immediately!
+    const RECT videoArr[1] = {videoBehindQs};
+    EXPECT(EvaluatePopupRegionDirt(qsRegion, videoArr, true, 1020ULL, state));
+    EXPECT(state.deferredCheckDueMs == 0ULL);
+
+    // Dirt outside QS never marks QS dirty.
+    const RECT outsideArr[1] = {outsideQs};
+    EXPECT(!EvaluatePopupRegionDirt(qsRegion, outsideArr, true, 1025ULL, state));
+
+    // Continuous 25 Hz mic ticks cannot slide the deferred catch-up deadline forever.
+    NotePopupSelfPresent(state, micDirty, 2000ULL);
+    EXPECT(!EvaluatePopupRegionDirt(qsRegion, micArr, true, 2016ULL, state));
+    const uint64_t firstDue = state.deferredCheckDueMs;
+    EXPECT(firstDue == 2016ULL + kPopupSelfCatchUpDelayMs);
+    NotePopupSelfPresent(state, micDirty, 2040ULL);
+    EXPECT(!EvaluatePopupRegionDirt(qsRegion, micArr, true, 2056ULL, state));
+    EXPECT(state.deferredCheckDueMs == firstDue);
+    NotePopupSelfPresent(state, micDirty, 2080ULL);
+    EXPECT(!EvaluatePopupRegionDirt(qsRegion, micArr, true, 2096ULL, state));
+    EXPECT(state.deferredCheckDueMs == firstDue);
+    // Once catch-up deadline is reached, EvaluatePopupRegionDirt returns true once and clears it.
+    EXPECT(EvaluatePopupRegionDirt(qsRegion, micArr, true, firstDue, state));
+    EXPECT(state.deferredCheckDueMs == 0ULL);
+}
+
 }  // namespace
 
 int main() {
@@ -514,6 +558,7 @@ int main() {
     TestHoverLabelSelfDirtSuppression();
     TestBackdropCadenceBackoff();
     TestExclusiveFullscreenModeAndHookPolicy();
+    TestPopupSelfDirtSuppression();
     if (g_failures != 0) {
         std::fprintf(stderr, "ActiveDockPolicyTests: %d failure(s).\n", g_failures);
         return 1;

@@ -91,8 +91,9 @@ float SdSquircleRectN(float2 p, float2 halfSize, float r, float n, out float2 nr
         const float2 u = a / m;
         const float2 un = pow(u, n);
         const float sum = un.x + un.y;
-        const float k = m * pow(sum, 1.0 / n);
-        const float2 g = pow(u, n - 1.0) * pow(sum, 1.0 / n - 1.0);
+        const float sumRoot = pow(sum, 1.0 / n);
+        const float k = m * sumRoot;
+        const float2 g = (un / u) * (sumRoot / sum);
         const float gl = max(length(g), 1e-4);
         nrm = sign(p) * g / gl;
         return (k - r) / gl;
@@ -486,7 +487,7 @@ static const float2 kGaussSubstepPairs[8] = {
 };
 
 float3 SampleBlurRgb(Texture2D tex, float2 uv, float2 texel, float2 lo, float2 hi,
-    float step, float2 axis, bool allowFast17)
+    float step, float2 axis, bool allowFast17, float substepLimit = 0.55)
 {
     const float2 cUv = clamp(uv, lo, hi);
     if (allowFast17 && abs(step - 1.0) < 0.0001)
@@ -512,7 +513,7 @@ float3 SampleBlurRgb(Texture2D tex, float2 uv, float2 texel, float2 lo, float2 h
         }
         return sum;
     }
-    if (allowFast17 && step <= 0.55)
+    if (allowFast17 && step <= substepLimit)
     {
         float3 accSub = tex.Sample(linearClamp, cUv).rgb * kGaussW[0];
         [unroll]
@@ -591,12 +592,17 @@ float3 CcSampleAxis(Texture2D tex, float2 uv, float2 texel, float blurPx, float2
 }
 
 // CC blur axis on half-res blurTemp/blurTemp2 (BlurVPS, BlurHPS2).
-float3 CcSampleAxisHalf(Texture2D tex, float2 uv, float2 outputSize, float2 texel, float blurPx, float2 axis)
+// preblurredAxis is true only in BlurHPS2 (horizontal pass 2+, after BlurHPS
+// already low-pass filtered the horizontal axis), where paired bilinear taps
+// stay within <0.18/255 error up to step = 1.25.
+float3 CcSampleAxisHalf(Texture2D tex, float2 uv, float2 outputSize, float2 texel, float blurPx,
+    float2 axis, bool preblurredAxis = false)
 {
     float2 halfLo;
     float2 halfHi;
     CcHalfBounds(outputSize, texel, halfLo, halfHi);
-    return SampleBlurRgb(tex, uv, texel, halfLo, halfHi, max(blurPx * 0.0625, 0.25) * 0.5, axis, true);
+    return SampleBlurRgb(tex, uv, texel, halfLo, halfHi, max(blurPx * 0.0625, 0.25) * 0.5, axis,
+        true, preblurredAxis ? 1.25 : 0.55);
 }
 
 float SdRoundRectCc(float2 p, float2 halfSize, float r)
@@ -769,7 +775,7 @@ float4 CcGlass(float2 pixel, float2 outputSize, float dpi)
         // Rim: peaks top-left / bottom-right, minima top-right / bottom-left.
         // |cos(atan2(-nOut.y, nOut.x) - 3*pi/4)| == |nOut.x + nOut.y| / sqrt(2).
         const float band = saturate(1.0 - d / (liquid ? max(1.25 * dpi, 1.0) : dpi));
-        if (liquid || band > 0.0)
+        if (band > 0.0 || (liquid && d < 56.0 * dpi))
         {
             const float diag = pow(0.70710678 * abs(nOut.x + nOut.y), liquid ? 1.15 : 1.08);
             const float rimA = (liquid ? 0.24 : 0.18) + (liquid ? 0.56 : 0.545) * diag;
@@ -927,6 +933,10 @@ float4 MacosLiquidGlassDockPS(float2 pixel, float2 outputSize, float dpi)
 
     if (mask <= 0.0)
     {
+        if (distance > (DOCK_MACOS_GLASS_SHADOW_OFFSET_Y_PT + 10.5) * dpi && outerLine <= 0.0)
+        {
+            return float4(0.0, 0.0, 0.0, 0.0);
+        }
         const float2 shadowCenter = outputSize * 0.5 + float2(0.0, DOCK_MACOS_GLASS_SHADOW_OFFSET_Y_PT) * dpi;
         float2 shadowNrm;
         const float shadowSdf = SdSquircleRectN(pixel - shadowCenter, halfSize,
@@ -959,7 +969,7 @@ float4 MacosLiquidGlassDockPS(float2 pixel, float2 outputSize, float dpi)
     const float refractAmt = min(DOCK_MACOS_GLASS_REFRACT_AMT_RATIO * dockHeightPt,
         DOCK_MACOS_GLASS_REFRACT_AMT_MAX_PT) * dpi;
     const float t = saturate(1.0 - insideDistance / bevelH);
-    const float baseDisp = refractAmt * (1.0 - sqrt(max(1.0 - t * t, 0.0)));
+    const float baseDisp = t > 0.0 ? refractAmt * (1.0 - sqrt(max(1.0 - t * t, 0.0))) : 0.0;
 
     float extraDispG = 0.0;
     float extraDispR = 0.0;
@@ -1060,14 +1070,19 @@ float4 MacosLiquidGlassDockPS(float2 pixel, float2 outputSize, float dpi)
 
     // Diagonal Top-Left (-45 deg) + Bottom-Right (+135 deg) specular rim
     // (CASDFKeyFillHighlightEffect: keyHeight = 1 pt, curvature = 0.7).
-    const float diag = pow(max(0.70710678 * abs(dockNrm.x + dockNrm.y), 1e-5), 0.7);
-    const float rimAng = 0.06 + 0.685 * diag;
-    const float rimBand = saturate(1.0 - insideDistance / max(1.0 * dpi, 1.0));
-    const float rimGlow = 0.05 * exp(-insideDistance / max(2.5 * dpi, 1.0));
-    const float rimScale = lerp(0.75, 0.95, lightMode);
-    const float rimStrength = saturate(rimAng * (rimBand + rimGlow) * rimScale);
-    const float3 rimColor = lerp(saturate(0.65 + 0.35 * inside), float3(1.0, 1.0, 1.0), lightMode);
-    inside = lerp(inside, rimColor, rimStrength);
+    float rimBand = 0.0;
+    float rimGlow = 0.0;
+    if (insideDistance < 25.0 * dpi)
+    {
+        const float diag = pow(max(0.70710678 * abs(dockNrm.x + dockNrm.y), 1e-5), 0.7);
+        const float rimAng = 0.06 + 0.685 * diag;
+        rimBand = saturate(1.0 - insideDistance / max(1.0 * dpi, 1.0));
+        rimGlow = 0.05 * exp(-insideDistance / max(2.5 * dpi, 1.0));
+        const float rimScale = lerp(0.75, 0.95, lightMode);
+        const float rimStrength = saturate(rimAng * (rimBand + rimGlow) * rimScale);
+        const float3 rimColor = lerp(saturate(0.65 + 0.35 * inside), float3(1.0, 1.0, 1.0), lightMode);
+        inside = lerp(inside, rimColor, rimStrength);
+    }
 
     if (extraRimOn > 0.5)
     {
@@ -1606,13 +1621,13 @@ float4 BlurHPS2(VertexOutput input) : SV_Target
     {
         const float2 halfUv = input.position.xy * texel;
         const float blurPx = CcBlurPxAt(input.position.xy * 2.0, max(scene1.y, 1.0));
-        return float4(CcSampleAxisHalf(blurTemp2, halfUv, outputSize, texel, blurPx, float2(1.0, 0.0)), 1.0);
+        return float4(CcSampleAxisHalf(blurTemp2, halfUv, outputSize, texel, blurPx, float2(1.0, 0.0), true), 1.0);
     }
     if (MacosLiquidGlassDock())
     {
         const float2 halfUv = input.position.xy * texel;
         const float blurPx = MacosLiquidGlassBlurPx(outputSize, max(scene1.y, 1.0));
-        return float4(CcSampleAxisHalf(blurTemp2, halfUv, outputSize, texel, blurPx, float2(1.0, 0.0)), 1.0);
+        return float4(CcSampleAxisHalf(blurTemp2, halfUv, outputSize, texel, blurPx, float2(1.0, 0.0), true), 1.0);
     }
     float2 uvR;
     float2 uvG;
@@ -1718,7 +1733,7 @@ float4 IconPS(VertexOutput input) : SV_Target
             const float coverage = max(a, max(rgb.r, max(rgb.g, rgb.b)));
             rgb = ChromeInk() * coverage;
             a = coverage;
-            if (inside && scene3.x < 0.999)
+            if (inside && coverage < 0.999 && scene3.x < 0.999)
             {
                 ApplyChromeShadow(a, ShadowLoad(texel, (int)input.textureIndex, int2(icon.iconRect.zw),
                     max(1.0, icon.iconRect.w / 28.0)));
@@ -1743,7 +1758,7 @@ float4 IconPS(VertexOutput input) : SV_Target
         const float coverage = max(alpha, max(sampled.r, max(sampled.g, sampled.b)));
         color = ChromeInk() * coverage * iconBrightness;
         float shaded = coverage;
-        if (input.uv.y <= contentHeightRatio && scene3.x < 0.999)
+        if (input.uv.y <= contentHeightRatio && coverage < 0.999 && scene3.x < 0.999)
         {
             // Content is square (iconRect.z px each way).
             const float side = max(icon.iconRect.z, 1.0);

@@ -64,6 +64,11 @@ struct TrayNotifyIcon {
 class SystemTray {
 public:
     [[nodiscard]] bool Refresh();
+    // Worker-safe full snapshot query (COM/WLAN/Audio/Power); apply on UI thread
+    // with ApplyStatus() so 1 Hz Quick Settings ticks never stall WH_MOUSE_LL.
+    [[nodiscard]] static TrayStatus QueryFullStatus(int ddcPercent);
+    [[nodiscard]] bool ApplyStatus(TrayStatus next);
+    [[nodiscard]] int CachedDdcPercent() const noexcept { return m_ddcPercent; }
     // Cheap 1 Hz poll for the visible dock: clock + battery only. The dock face
     // shows Overflow, Power, and Clock; volume/network/brightness tiles live in
     // Quick Settings and are refreshed by the full Refresh() while the popup is

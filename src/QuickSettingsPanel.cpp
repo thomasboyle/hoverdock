@@ -4,6 +4,7 @@
 #include "BatteryGlyph.h"
 #include "QuickSettingsPanel.h"
 #include "FanGlyph.h"
+#include "StaWorker.h"
 #include "SystemTemps.h"
 
 #include <winsock2.h>
@@ -3038,6 +3039,8 @@ void FillSoftDisc(uint8_t* dest, int destWidth, int destHeight, float cx, float 
 
 // Anti-aliased convex polygon (3-4 vertices, either winding) with rounded
 // corners: every edge is pulled in by `corner`, then the SDF is re-inflated.
+// Zero heap allocations; composites directly into dest with interior/exterior
+// early-outs skipping sqrt.
 void FillRoundedPolygonPremul(uint8_t* dest, int destWidth, int destHeight, const float* xs, const float* ys,
     int count, float corner, float alpha, uint8_t blue, uint8_t green, uint8_t red) {
     if (dest == nullptr || count < 3 || count > 4 || alpha <= 0.0F) {
@@ -3083,6 +3086,15 @@ void FillRoundedPolygonPremul(uint8_t* dest, int destWidth, int destHeight, cons
         innerX[index] = (offset[previous] * normalY[index] - normalY[previous] * offset[index]) / det;
         innerY[index] = (normalX[previous] * offset[index] - offset[previous] * normalX[index]) / det;
     }
+    float segX[4]{};
+    float segY[4]{};
+    float invLenSq[4]{};
+    for (int index = 0; index < count; ++index) {
+        const int next = (index + 1) % count;
+        segX[index] = innerX[next] - innerX[index];
+        segY[index] = innerY[next] - innerY[index];
+        invLenSq[index] = 1.0F / std::max(1e-6F, segX[index] * segX[index] + segY[index] * segY[index]);
+    }
     float minX = xs[0];
     float maxX = xs[0];
     float minY = ys[0];
@@ -3100,38 +3112,91 @@ void FillRoundedPolygonPremul(uint8_t* dest, int destWidth, int destHeight, cons
     if (right <= left || bottom <= top) {
         return;
     }
-    std::vector<uint8_t> row(static_cast<size_t>(right - left) * 4U);
+    const float outsideCut = corner + 0.5F;
+    const float outsideCutSq = outsideCut * outsideCut;
+    // Only when inside <= 0 is distance == inside (outside the inner polygon,
+    // corner rounding makes Euclidean distance strictly larger than inside).
+    const float insideFull = std::min(0.0F, corner - 0.5F);
+    const float fB = static_cast<float>(blue);
+    const float fG = static_cast<float>(green);
+    const float fR = static_cast<float>(red);
+    const uint32_t fullB = static_cast<uint32_t>(std::lround(fB * alpha));
+    const uint32_t fullG = static_cast<uint32_t>(std::lround(fG * alpha));
+    const uint32_t fullR = static_cast<uint32_t>(std::lround(fR * alpha));
+    const uint32_t fullA = static_cast<uint32_t>(std::lround(255.0F * alpha));
+    const uint32_t fullInv = 255U - fullA;
     for (int y = top; y < bottom; ++y) {
         const float py = static_cast<float>(y) + 0.5F;
+        uint8_t* dstRow = dest + (static_cast<size_t>(y) * static_cast<size_t>(destWidth)) * 4U;
         for (int x = left; x < right; ++x) {
             const float px = static_cast<float>(x) + 0.5F;
             float inside = -1e9F;
             for (int index = 0; index < count; ++index) {
                 inside = std::max(inside, normalX[index] * px + normalY[index] * py - offset[index]);
             }
+            if (inside >= outsideCut) {
+                continue;
+            }
+            if (inside <= insideFull) {
+                if (fullA == 0U) {
+                    continue;
+                }
+                uint8_t* dst = dstRow + static_cast<size_t>(x) * 4U;
+                if (fullA == 255U) {
+                    dst[0] = static_cast<uint8_t>(fullB);
+                    dst[1] = static_cast<uint8_t>(fullG);
+                    dst[2] = static_cast<uint8_t>(fullR);
+                    dst[3] = 255U;
+                } else {
+                    dst[0] = static_cast<uint8_t>(fullB + fan_glyph::detail::Div255Round(dst[0] * fullInv));
+                    dst[1] = static_cast<uint8_t>(fullG + fan_glyph::detail::Div255Round(dst[1] * fullInv));
+                    dst[2] = static_cast<uint8_t>(fullR + fan_glyph::detail::Div255Round(dst[2] * fullInv));
+                    dst[3] = static_cast<uint8_t>(fullA + fan_glyph::detail::Div255Round(dst[3] * fullInv));
+                }
+                continue;
+            }
             float distance = inside;
             if (inside > 0.0F) {
-                distance = 1e9F;
+                float distSq = 1e18F;
                 for (int index = 0; index < count; ++index) {
-                    const int next = (index + 1) % count;
-                    const float segX = innerX[next] - innerX[index];
-                    const float segY = innerY[next] - innerY[index];
-                    const float lengthSq = std::max(1e-6F, segX * segX + segY * segY);
                     const float t = std::clamp(
-                        ((px - innerX[index]) * segX + (py - innerY[index]) * segY) / lengthSq, 0.0F, 1.0F);
-                    const float dx = px - (innerX[index] + segX * t);
-                    const float dy = py - (innerY[index] + segY * t);
-                    distance = std::min(distance, std::sqrt(dx * dx + dy * dy));
+                        ((px - innerX[index]) * segX[index] + (py - innerY[index]) * segY[index]) *
+                            invLenSq[index],
+                        0.0F, 1.0F);
+                    const float dx = px - (innerX[index] + segX[index] * t);
+                    const float dy = py - (innerY[index] + segY[index] * t);
+                    distSq = std::min(distSq, dx * dx + dy * dy);
                 }
+                if (distSq >= outsideCutSq) {
+                    continue;
+                }
+                distance = std::sqrt(distSq);
             }
             const float coverage = std::clamp(0.5F - (distance - corner), 0.0F, 1.0F) * alpha;
-            uint8_t* pixel = row.data() + static_cast<size_t>(x - left) * 4U;
-            pixel[0] = static_cast<uint8_t>(std::lround(static_cast<float>(blue) * coverage));
-            pixel[1] = static_cast<uint8_t>(std::lround(static_cast<float>(green) * coverage));
-            pixel[2] = static_cast<uint8_t>(std::lround(static_cast<float>(red) * coverage));
-            pixel[3] = static_cast<uint8_t>(std::lround(255.0F * coverage));
+            if (coverage <= 0.0F) {
+                continue;
+            }
+            const uint32_t sA = static_cast<uint32_t>(std::lround(255.0F * coverage));
+            if (sA == 0U) {
+                continue;
+            }
+            const uint32_t sB = static_cast<uint32_t>(std::lround(fB * coverage));
+            const uint32_t sG = static_cast<uint32_t>(std::lround(fG * coverage));
+            const uint32_t sR = static_cast<uint32_t>(std::lround(fR * coverage));
+            uint8_t* dst = dstRow + static_cast<size_t>(x) * 4U;
+            if (sA == 255U) {
+                dst[0] = static_cast<uint8_t>(sB);
+                dst[1] = static_cast<uint8_t>(sG);
+                dst[2] = static_cast<uint8_t>(sR);
+                dst[3] = 255U;
+            } else {
+                const uint32_t inv = 255U - sA;
+                dst[0] = static_cast<uint8_t>(sB + fan_glyph::detail::Div255Round(dst[0] * inv));
+                dst[1] = static_cast<uint8_t>(sG + fan_glyph::detail::Div255Round(dst[1] * inv));
+                dst[2] = static_cast<uint8_t>(sR + fan_glyph::detail::Div255Round(dst[2] * inv));
+                dst[3] = static_cast<uint8_t>(sA + fan_glyph::detail::Div255Round(dst[3] * inv));
+            }
         }
-        CompositePremul(dest, destWidth, destHeight, left, y, row.data(), right - left, 1);
     }
 }
 
@@ -3753,6 +3818,19 @@ void EnsureQuickSettingsCaptureAsync() noexcept {
     }).detach();
 }
 
+namespace {
+
+StaWorker& QsNetworkWorker() {
+    static StaWorker worker;
+    return worker;
+}
+
+}  // namespace
+
+void ShutdownQuickSettingsWorkers() noexcept {
+    QsNetworkWorker().Stop();
+}
+
 void RequestQuickSettingsCacheAsync(HWND notifyHwnd, UINT notifyMsg, QuickSettingsPage page) {
     if (notifyHwnd == nullptr || notifyMsg == 0) {
         return;
@@ -3767,17 +3845,16 @@ void RequestQuickSettingsCacheAsync(HWND notifyHwnd, UINT notifyMsg, QuickSettin
         }
         g_network.inFlight = true;
     }
-    std::thread([] {
-        const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        QuickSettingsPage page = QuickSettingsPage::Home;
+    QsNetworkWorker().Post([] {
+        QuickSettingsPage targetPage = QuickSettingsPage::Home;
         HWND anchor = nullptr;
         {
             std::lock_guard<std::mutex> lock(g_network.mutex);
-            page = g_network.page;
+            targetPage = g_network.page;
             anchor = g_network.notifyHwnd;
         }
         QuickSettingsCache local{};
-        FillQsNetworkCache(local, page, anchor);
+        FillQsNetworkCache(local, targetPage, anchor);
         HWND hwnd = nullptr;
         UINT msg = 0;
         {
@@ -3791,10 +3868,7 @@ void RequestQuickSettingsCacheAsync(HWND notifyHwnd, UINT notifyMsg, QuickSettin
         if (hwnd != nullptr && msg != 0) {
             PostMessageW(hwnd, msg, 0, 0);
         }
-        if (SUCCEEDED(hr)) {
-            CoUninitialize();
-        }
-    }).detach();
+    });
 }
 
 bool ApplyQuickSettingsCacheResult(QuickSettingsCache& cache) {
@@ -3803,7 +3877,7 @@ bool ApplyQuickSettingsCacheResult(QuickSettingsCache& cache) {
         return false;
     }
     g_network.haveResult = false;
-    const QuickSettingsCache& r = g_network.result;
+    QuickSettingsCache& r = g_network.result;
     bool changed = cache.wifiRadioOn != r.wifiRadioOn || cache.haveWifiInterface != r.haveWifiInterface ||
         cache.outputName != r.outputName ||
         cache.inputName != r.inputName || cache.inputGain != r.inputGain ||
@@ -3821,19 +3895,19 @@ bool ApplyQuickSettingsCacheResult(QuickSettingsCache& cache) {
     cache.wifiRadioOn = r.wifiRadioOn;
     cache.haveWifiInterface = r.haveWifiInterface;
     cache.wifiInterface = r.wifiInterface;
-    cache.wifi = r.wifi;
-    cache.vpn = r.vpn;
-    cache.outputName = r.outputName;
-    cache.inputName = r.inputName;
-    cache.renderDefaultId = r.renderDefaultId;
-    cache.captureDefaultId = r.captureDefaultId;
-    cache.renderDevices = r.renderDevices;
-    cache.captureDevices = r.captureDevices;
+    cache.wifi = std::move(r.wifi);
+    cache.vpn = std::move(r.vpn);
+    cache.outputName = std::move(r.outputName);
+    cache.inputName = std::move(r.inputName);
+    cache.renderDefaultId = std::move(r.renderDefaultId);
+    cache.captureDefaultId = std::move(r.captureDefaultId);
+    cache.renderDevices = std::move(r.renderDevices);
+    cache.captureDevices = std::move(r.captureDevices);
     cache.inputPeak = r.inputPeak;
     cache.inputGain = r.inputGain;
     cache.inputMuted = r.inputMuted;
-    cache.inputNote = r.inputNote;
-    cache.powerName = r.powerName;
+    cache.inputNote = std::move(r.inputNote);
+    cache.powerName = std::move(r.powerName);
     cache.powerMode = r.powerMode;
     cache.hdrOn = r.hdrOn;
     cache.hdrSupported = r.hdrSupported;
@@ -3842,8 +3916,8 @@ bool ApplyQuickSettingsCacheResult(QuickSettingsCache& cache) {
     cache.darkMode = r.darkMode;
     cache.darkKnown = r.darkKnown;
     cache.refreshHz = r.refreshHz;
-    cache.refreshRates = r.refreshRates;
-    cache.refreshDevice = r.refreshDevice;
+    cache.refreshRates = std::move(r.refreshRates);
+    cache.refreshDevice = std::move(r.refreshDevice);
     cache.refreshMonitor = r.refreshMonitor;
     cache.refreshWidth = r.refreshWidth;
     cache.refreshHeight = r.refreshHeight;
@@ -3923,10 +3997,10 @@ bool ApplyEnergyAppsResult(QuickSettingsCache& cache) {
             }
         }
     }
-    cache.energyApps = g_energy.result.energyApps;
+    cache.energyApps = std::move(g_energy.result.energyApps);
     cache.energyLive = g_energy.result.energyLive;
     cache.energyPending = g_energy.result.energyPending;
-    cache.energyNote = g_energy.result.energyNote;
+    cache.energyNote = std::move(g_energy.result.energyNote);
     return changed;
 }
 
@@ -5622,7 +5696,7 @@ void DockApp::PaintOverflowFansFast(int singleDirtyCard, bool rebuildStrip) {
 
     if (!PresentLayeredBits(m_overflowWindow, origin, m_overflowPresentSize.cx,
             m_overflowPresentSize.cy, m_overflowPresentBits.data(), m_overflowPresentBits.size(),
-            m_overflowLayerDib, &presentDirty)) {
+            m_overflowLayerDib, &presentDirty, true)) {
         return;
     }
     if (!IsWindowVisible(m_overflowWindow)) {

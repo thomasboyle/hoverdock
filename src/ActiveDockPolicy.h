@@ -31,6 +31,7 @@ namespace active_dock_policy {
 
 inline constexpr uint64_t kSelfPresentSuppressWindowMs = 45ULL;
 inline constexpr uint64_t kSelfPresentCatchUpDelayMs = 65ULL;
+inline constexpr uint64_t kPopupSelfCatchUpDelayMs = 140ULL;
 inline constexpr uint32_t kCalmHealthyHookWatchMs = 1000U;
 inline constexpr uint32_t kBackdropRestingHysteresisTicks = 15U;
 inline constexpr uint32_t kBackdropDeepIdleHysteresisTicks = 90U;
@@ -145,11 +146,68 @@ enum class BackdropCadence : uint8_t {
     };
 }
 
+[[nodiscard]] constexpr bool RectsOverlap(const RECT& a, const RECT& b) noexcept {
+    return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+}
+
 [[nodiscard]] constexpr bool IsSuppressedSelfDirt(const RECT& dirty, const RECT& selfBounds,
     uint64_t nowMs, uint64_t lastSelfPresentMs) noexcept {
     return lastSelfPresentMs != 0 && nowMs >= lastSelfPresentMs &&
         (nowMs - lastSelfPresentMs) <= kSelfPresentSuppressWindowMs &&
         RectContains(selfBounds, dirty);
+}
+
+struct PopupSelfDirtState {
+    RECT selfBounds{};
+    uint64_t lastSelfPresentMs = 0;
+    uint64_t deferredCheckDueMs = 0;
+};
+
+constexpr void NotePopupSelfPresent(PopupSelfDirtState& state, const RECT& presentedBounds,
+    uint64_t nowMs) noexcept {
+    if (RectIsEmpty(presentedBounds)) {
+        return;
+    }
+    if (state.lastSelfPresentMs != 0 && nowMs >= state.lastSelfPresentMs &&
+        (nowMs - state.lastSelfPresentMs) <= kSelfPresentSuppressWindowMs) {
+        state.selfBounds = UnionRects(state.selfBounds, presentedBounds);
+    } else {
+        state.selfBounds = presentedBounds;
+    }
+    state.lastSelfPresentMs = nowMs;
+}
+
+// Evaluates whether a popup's live-glass region has real external desktop dirt.
+// Self-presents only suppress dirty rects strictly contained inside the exact
+// sub-rect presented (e.g. a small mic-meter or hover rect), so video/motion
+// anywhere else behind the popup triggers immediately. If dirt is suppressed,
+// a single non-sliding catch-up deadline ensures even motion strictly behind
+// the presented sub-rect is never starved by continuous live-meter ticks.
+[[nodiscard]] inline bool EvaluatePopupRegionDirt(const RECT& region,
+    std::span<const RECT> dirtyRects, bool hasImageUpdate, uint64_t nowMs,
+    PopupSelfDirtState& state) noexcept {
+    if (state.deferredCheckDueMs != 0 && nowMs >= state.deferredCheckDueMs) {
+        state.deferredCheckDueMs = 0;
+        return true;
+    }
+    if (!hasImageUpdate) {
+        return false;
+    }
+    bool sawSuppressedSelf = false;
+    for (const RECT& dirty : dirtyRects) {
+        if (!RectsOverlap(dirty, region)) {
+            continue;
+        }
+        if (!IsSuppressedSelfDirt(dirty, state.selfBounds, nowMs, state.lastSelfPresentMs)) {
+            state.deferredCheckDueMs = 0;
+            return true;
+        }
+        sawSuppressedSelf = true;
+    }
+    if (sawSuppressedSelf && state.deferredCheckDueMs == 0) {
+        state.deferredCheckDueMs = nowMs + kPopupSelfCatchUpDelayMs;
+    }
+    return false;
 }
 
 [[nodiscard]] constexpr bool IsSuppressedDockOrHoverDirt(const RECT& dirty, const RECT& dockBounds,
@@ -354,38 +412,126 @@ inline void BoxBlurTruncated2Pass(float* data, int width, int height, int radius
     if (data == nullptr || width <= 0 || height <= 0 || radius <= 0) {
         return;
     }
-    std::vector<float> temp(static_cast<size_t>(width) * static_cast<size_t>(height));
-    std::vector<double> prefix(static_cast<size_t>((std::max)(width, height)) + 1U);
+    const size_t total = static_cast<size_t>(width) * static_cast<size_t>(height);
+    thread_local std::vector<float> temp;
+    thread_local std::vector<double> colSum;
+    if (temp.size() < total) {
+        temp.resize(total);
+    }
+    if (colSum.size() < static_cast<size_t>(width)) {
+        colSum.resize(static_cast<size_t>(width));
+    }
+
+    const double invFull = 1.0 / static_cast<double>(2 * radius + 1);
+    const int xMidStart = (std::min)(radius + 1, width);
+    const int xMidEnd = (std::max)(xMidStart, width - radius);
+    const int yMidStart = (std::min)(radius + 1, height);
+    const int yMidEnd = (std::max)(yMidStart, height - radius);
 
     for (int pass = 0; pass < 2; ++pass) {
+        // Horizontal sliding-window pass (exact truncated boundaries).
         for (int y = 0; y < height; ++y) {
-            const float* srcRow = data + static_cast<size_t>(y) * static_cast<size_t>(width);
-            float* dstRow = temp.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
-            prefix[0] = 0.0;
-            for (int x = 0; x < width; ++x) {
-                prefix[static_cast<size_t>(x) + 1U] = prefix[static_cast<size_t>(x)] + srcRow[x];
+            const float* const srcRow = data + static_cast<size_t>(y) * static_cast<size_t>(width);
+            float* const dstRow = temp.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
+            double sum = 0.0;
+            const int initEnd = (std::min)(width - 1, radius);
+            for (int sx = 0; sx <= initEnd; ++sx) {
+                sum += srcRow[sx];
             }
-            for (int x = 0; x < width; ++x) {
+            dstRow[0] = static_cast<float>(sum / static_cast<double>(initEnd + 1));
+            for (int x = 1; x < xMidStart; ++x) {
+                const int enter = x + radius;
+                if (enter < width) {
+                    sum += srcRow[enter];
+                }
+                const int x1 = (std::min)(width - 1, enter);
+                dstRow[x] = static_cast<float>(sum / static_cast<double>(x1 + 1));
+            }
+            for (int x = xMidStart; x < xMidEnd; ++x) {
+                sum += static_cast<double>(srcRow[x + radius]) -
+                    static_cast<double>(srcRow[x - radius - 1]);
+                dstRow[x] = static_cast<float>(sum * invFull);
+            }
+            for (int x = xMidEnd; x < width; ++x) {
+                const int enter = x + radius;
+                if (enter < width) {
+                    sum += srcRow[enter];
+                }
+                const int leave = x - radius - 1;
+                if (leave >= 0) {
+                    sum -= srcRow[leave];
+                }
                 const int x0 = (std::max)(0, x - radius);
-                const int x1 = (std::min)(width - 1, x + radius);
-                dstRow[x] = static_cast<float>(
-                    (prefix[static_cast<size_t>(x1) + 1U] - prefix[static_cast<size_t>(x0)]) /
-                    static_cast<double>(x1 - x0 + 1));
+                const int x1 = (std::min)(width - 1, enter);
+                dstRow[x] = static_cast<float>(sum / static_cast<double>(x1 - x0 + 1));
             }
         }
-        for (int x = 0; x < width; ++x) {
-            prefix[0] = 0.0;
-            for (int y = 0; y < height; ++y) {
-                prefix[static_cast<size_t>(y) + 1U] = prefix[static_cast<size_t>(y)] +
-                    temp[static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)];
+
+        // Row-major vertical sliding-window pass: contiguous stride-1 memory access.
+        std::fill_n(colSum.data(), static_cast<size_t>(width), 0.0);
+        const int initYEnd = (std::min)(height - 1, radius);
+        for (int sy = 0; sy <= initYEnd; ++sy) {
+            const float* const row = temp.data() + static_cast<size_t>(sy) * static_cast<size_t>(width);
+            for (int x = 0; x < width; ++x) {
+                colSum[static_cast<size_t>(x)] += row[x];
             }
-            for (int y = 0; y < height; ++y) {
-                const int y0 = (std::max)(0, y - radius);
-                const int y1 = (std::min)(height - 1, y + radius);
-                data[static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)] =
-                    static_cast<float>(
-                        (prefix[static_cast<size_t>(y1) + 1U] - prefix[static_cast<size_t>(y0)]) /
-                        static_cast<double>(y1 - y0 + 1));
+        }
+        {
+            const double inv0 = 1.0 / static_cast<double>(initYEnd + 1);
+            for (int x = 0; x < width; ++x) {
+                data[x] = static_cast<float>(colSum[static_cast<size_t>(x)] * inv0);
+            }
+        }
+        for (int y = 1; y < yMidStart; ++y) {
+            const int enter = y + radius;
+            if (enter < height) {
+                const float* const enterRow =
+                    temp.data() + static_cast<size_t>(enter) * static_cast<size_t>(width);
+                for (int x = 0; x < width; ++x) {
+                    colSum[static_cast<size_t>(x)] += enterRow[x];
+                }
+            }
+            const double invCount = 1.0 / static_cast<double>((std::min)(height - 1, enter) + 1);
+            float* const dstRow = data + static_cast<size_t>(y) * static_cast<size_t>(width);
+            for (int x = 0; x < width; ++x) {
+                dstRow[x] = static_cast<float>(colSum[static_cast<size_t>(x)] * invCount);
+            }
+        }
+        for (int y = yMidStart; y < yMidEnd; ++y) {
+            const float* const enterRow =
+                temp.data() + static_cast<size_t>(y + radius) * static_cast<size_t>(width);
+            const float* const leaveRow =
+                temp.data() + static_cast<size_t>(y - radius - 1) * static_cast<size_t>(width);
+            float* const dstRow = data + static_cast<size_t>(y) * static_cast<size_t>(width);
+            for (int x = 0; x < width; ++x) {
+                const double s = colSum[static_cast<size_t>(x)] +
+                    static_cast<double>(enterRow[x]) - static_cast<double>(leaveRow[x]);
+                colSum[static_cast<size_t>(x)] = s;
+                dstRow[x] = static_cast<float>(s * invFull);
+            }
+        }
+        for (int y = yMidEnd; y < height; ++y) {
+            const int enter = y + radius;
+            const int leave = y - radius - 1;
+            if (enter < height) {
+                const float* const enterRow =
+                    temp.data() + static_cast<size_t>(enter) * static_cast<size_t>(width);
+                for (int x = 0; x < width; ++x) {
+                    colSum[static_cast<size_t>(x)] += enterRow[x];
+                }
+            }
+            if (leave >= 0) {
+                const float* const leaveRow =
+                    temp.data() + static_cast<size_t>(leave) * static_cast<size_t>(width);
+                for (int x = 0; x < width; ++x) {
+                    colSum[static_cast<size_t>(x)] -= leaveRow[x];
+                }
+            }
+            const double invCount = 1.0 / static_cast<double>(
+                (std::min)(height - 1, enter) - (std::max)(0, y - radius) + 1);
+            float* const dstRow = data + static_cast<size_t>(y) * static_cast<size_t>(width);
+            for (int x = 0; x < width; ++x) {
+                dstRow[x] = static_cast<float>(colSum[static_cast<size_t>(x)] * invCount);
             }
         }
     }

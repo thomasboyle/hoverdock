@@ -206,6 +206,8 @@ private:
     static constexpr UINT kQsFansResultMessage = WM_APP + 48;
     // Wireless peripheral & AirPods battery worker published a new snapshot.
     static constexpr UINT kQsBatteryResultMessage = WM_APP + 49;
+    // Asynchronous 1 Hz Quick Settings tray refresh completed on worker.
+    static constexpr UINT kTrayAsyncResultMessage = WM_APP + 50;
     static constexpr UINT_PTR kWeatherTimerId = 10;
     static constexpr UINT_PTR kRefreshTimerId = 1;
     static constexpr UINT_PTR kDeferredRefreshTimerId = 2;
@@ -1002,13 +1004,25 @@ private:
         LONG shadow = 0;
         std::vector<uint8_t> pixels;
     };
+    struct HoverPreviewCacheEntry {
+        std::wstring title;
+        LONG outerWidth = 0;
+        LONG outerHeight = 0;
+        LONG thumbLocalX = 0;
+        LONG thumbLocalY = 0;
+        LONG thumbWidth = 0;
+        LONG thumbHeight = 0;
+        std::vector<uint8_t> pixels;
+    };
     static constexpr size_t kMaxHoverLabelCacheEntries = 32;
+    static constexpr size_t kMaxHoverPreviewCacheEntries = 8;
 
     HFONT m_hoverLabelFont = nullptr;
     UINT m_hoverLabelFontDpi = 0;
     int m_hoverLabelFontPx = 0;
     LayerPresentDib m_hoverLabelDib{};
     std::vector<HoverLabelCacheEntry> m_hoverLabelCache;
+    std::vector<HoverPreviewCacheEntry> m_hoverPreviewCache;
     UINT m_hoverLabelCacheDpi = 0;
     int m_hoverLabelCacheFontPx = 0;
     std::vector<float> m_hoverLabelCoverage;
@@ -1441,6 +1455,8 @@ private:
     ULONGLONG m_frostSliderLastRenderMs = 0;
     RECT m_revealSliderTrack{};
     int m_livePopupGlassPending = -1;
+    // Reused readback scratch across live-glass frames (avoids per-frame multi-MB allocs).
+    std::vector<uint8_t> m_liveGlassScratch;
     // Plate still owes a GPU bake after a dirty desktop frame (0 settings, 1 quick
     // settings, 2 context). Cleared when the bake is submitted or the pixels match.
     // Live glass targets: 0 Dock Settings, 1 Quick Settings, 2 context menu, 3 Search.
@@ -1617,6 +1633,9 @@ private:
     uint8_t m_qsTrayStatusInkG = 0;
     uint8_t m_qsTrayStatusInkB = 0;
     std::atomic<bool> m_trayIconsInFlight{false};
+    std::atomic<bool> m_trayStatusInFlight{false};
+    std::mutex m_trayStatusMutex;
+    std::optional<TrayStatus> m_trayStatusPending;
     // Right-chevron for tray rows, in the page ink (built during layout).
     std::vector<uint8_t> m_qsTrayArrowGlyph;
     UINT m_qsTrayArrowExtent = 0;

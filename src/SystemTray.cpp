@@ -993,18 +993,21 @@ TrayNotifyIcon::~TrayNotifyIcon() {
     }
 }
 
-bool SystemTray::Refresh() {
+TrayStatus SystemTray::QueryFullStatus(int ddcPercent) {
     TrayStatus next;
     QueryClock(next);
     QueryBattery(next);
+    QueryVolume(next);
+    QueryNetwork(next);
+    QueryBrightness(next, ddcPercent);
+    return next;
+}
+
+bool SystemTray::ApplyStatus(TrayStatus next) {
     if (GetTickCount64() < m_volumeProjectedUntil) {
         next.volumeLevel = m_status.volumeLevel;
         next.volumeMuted = m_status.volumeMuted;
-    } else {
-        QueryVolume(next);
     }
-    QueryNetwork(next);
-    QueryBrightness(next, m_ddcPercent);
     const bool changed = next.network != m_status.network || next.wifiBars != m_status.wifiBars ||
         next.wifiRadioOn != m_status.wifiRadioOn || next.volumeMuted != m_status.volumeMuted ||
         std::abs(next.volumeLevel - m_status.volumeLevel) > 0.04F ||
@@ -1017,6 +1020,21 @@ bool SystemTray::Refresh() {
         next.dateText != m_status.dateText;
     m_status = std::move(next);
     return changed;
+}
+
+bool SystemTray::Refresh() {
+    TrayStatus next;
+    QueryClock(next);
+    QueryBattery(next);
+    if (GetTickCount64() < m_volumeProjectedUntil) {
+        next.volumeLevel = m_status.volumeLevel;
+        next.volumeMuted = m_status.volumeMuted;
+    } else {
+        QueryVolume(next);
+    }
+    QueryNetwork(next);
+    QueryBrightness(next, m_ddcPercent);
+    return ApplyStatus(std::move(next));
 }
 
 bool SystemTray::RefreshForDock() {

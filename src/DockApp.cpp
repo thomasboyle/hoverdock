@@ -306,7 +306,7 @@ float PopupSquircleDistance(float x, float y, float width, float height, float r
 // into a dark rectangle). Force those pixels to exact transparent black so
 // UpdateLayeredWindow and the window region both let the wallpaper through.
 void PunchPopupSquircleWedges(HWND window, uint8_t* pixels, LONG width, LONG height,
-    bool preservePopupShadow, float radiusOverridePx = 0.0F) noexcept {
+    bool preservePopupShadow, float radiusOverridePx = 0.0F, const RECT* dirty = nullptr) noexcept {
     if (preservePopupShadow || pixels == nullptr || width <= 1 || height <= 1) {
         return;
     }
@@ -327,10 +327,19 @@ void PunchPopupSquircleWedges(HWND window, uint8_t* pixels, LONG width, LONG hei
     const float fw = static_cast<float>(width);
     const float fh = static_cast<float>(height);
     for (const auto& origin : origins) {
-        const int x0 = origin[0];
-        const int y0 = origin[1];
-        const int x1 = std::min(static_cast<int>(width), x0 + reach);
-        const int y1 = std::min(static_cast<int>(height), y0 + reach);
+        int x0 = origin[0];
+        int y0 = origin[1];
+        int x1 = std::min(static_cast<int>(width), x0 + reach);
+        int y1 = std::min(static_cast<int>(height), y0 + reach);
+        if (dirty != nullptr) {
+            x0 = std::max(x0, static_cast<int>(dirty->left));
+            y0 = std::max(y0, static_cast<int>(dirty->top));
+            x1 = std::min(x1, static_cast<int>(dirty->right));
+            y1 = std::min(y1, static_cast<int>(dirty->bottom));
+            if (x0 >= x1 || y0 >= y1) {
+                continue;
+            }
+        }
         for (int y = y0; y < y1; ++y) {
             uint8_t* row = pixels + (static_cast<size_t>(y) * static_cast<size_t>(width)) * 4U;
             for (int x = x0; x < x1; ++x) {
@@ -354,20 +363,34 @@ void ClipLayeredPopupToCoverage(HWND window, const uint8_t* pixels, LONG width, 
         return;
     }
     try {
-        std::vector<RECT> spans;
-        spans.reserve(static_cast<size_t>(height));
+        thread_local std::vector<RECT> spans;
+        spans.clear();
+        if (spans.capacity() < static_cast<size_t>(height)) {
+            spans.reserve(static_cast<size_t>(height));
+        }
+        const auto* words = reinterpret_cast<const uint32_t*>(pixels);
+        const size_t stride = static_cast<size_t>(width);
         for (LONG y = 0; y < height; ++y) {
-            const uint8_t* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(width) * 4U;
+            const uint32_t* row = words + static_cast<size_t>(y) * stride;
             LONG x = 0;
             while (x < width) {
-                while (x < width && row[static_cast<size_t>(x) * 4U + 3U] == 0) {
+                while (x + 4L <= width &&
+                    ((row[x] | row[x + 1] | row[x + 2] | row[x + 3]) & 0xFF000000U) == 0U) {
+                    x += 4L;
+                }
+                while (x < width && (row[x] & 0xFF000000U) == 0U) {
                     ++x;
                 }
                 if (x >= width) {
                     break;
                 }
                 const LONG startX = x;
-                while (x < width && row[static_cast<size_t>(x) * 4U + 3U] != 0) {
+                while (x + 4L <= width && (row[x] & 0xFF000000U) != 0U &&
+                    (row[x + 1] & 0xFF000000U) != 0U && (row[x + 2] & 0xFF000000U) != 0U &&
+                    (row[x + 3] & 0xFF000000U) != 0U) {
+                    x += 4L;
+                }
+                while (x < width && (row[x] & 0xFF000000U) != 0U) {
                     ++x;
                 }
                 spans.push_back(RECT{startX, y, x, y + 1});
@@ -403,7 +426,10 @@ void ClipLayeredPopupToCoverage(HWND window, const uint8_t* pixels, LONG width, 
         }
         const DWORD count = static_cast<DWORD>(spans.size());
         const DWORD bytes = sizeof(RGNDATAHEADER) + count * sizeof(RECT);
-        std::vector<uint8_t> buffer(bytes);
+        thread_local std::vector<uint8_t> buffer;
+        if (buffer.size() < bytes) {
+            buffer.resize(bytes);
+        }
         auto* data = reinterpret_cast<RGNDATA*>(buffer.data());
         data->rdh.dwSize = sizeof(RGNDATAHEADER);
         data->rdh.iType = RDH_RECTANGLES;
@@ -446,19 +472,28 @@ LONG DockShadowMarginPx(float scale) noexcept {
     return std::lround(DOCK_SHADOW_MARGIN_PT * scale);
 }
 
-// Premultiplied src-over of one pixel. (s*255 + d*(255-a) + 127) / 255 is the
-// exact rounding of s + d*(1 - a/255); a .5 tie is impossible because 255 is
-// odd, so this matches the former float + lround form bit for bit.
+// Exact rounded division by 255 for x in [0, 65025]: matches (x + 127) / 255 bit for bit.
+inline unsigned Div255Round(unsigned x) noexcept {
+    const unsigned t = x + 128U;
+    return (t + (t >> 8U)) >> 8U;
+}
+
+// Premultiplied src-over of one pixel. Matches (s*255 + d*(255-a) + 127) / 255
+// bit for bit with zero integer divisions and an opaque fast path.
 inline void CompositePremulPixel(uint8_t* dst, const uint8_t* src) noexcept {
     const unsigned alpha = src[3];
     if (alpha == 0U) {
         return;
     }
+    if (alpha == 255U) {
+        std::memcpy(dst, src, 4U);
+        return;
+    }
     const unsigned inv = 255U - alpha;
-    dst[0] = static_cast<uint8_t>((src[0] * 255U + dst[0] * inv + 127U) / 255U);
-    dst[1] = static_cast<uint8_t>((src[1] * 255U + dst[1] * inv + 127U) / 255U);
-    dst[2] = static_cast<uint8_t>((src[2] * 255U + dst[2] * inv + 127U) / 255U);
-    dst[3] = static_cast<uint8_t>((src[3] * 255U + dst[3] * inv + 127U) / 255U);
+    dst[0] = static_cast<uint8_t>(src[0] + Div255Round(dst[0] * inv));
+    dst[1] = static_cast<uint8_t>(src[1] + Div255Round(dst[1] * inv));
+    dst[2] = static_cast<uint8_t>(src[2] + Div255Round(dst[2] * inv));
+    dst[3] = static_cast<uint8_t>(alpha + Div255Round(dst[3] * inv));
 }
 
 // Per-channel lookup for compositing one constant premultiplied pixel, built on
@@ -472,13 +507,17 @@ struct PremulConstant {
         if (pixel[3] == 0U) {
             return;
         }
+        if (pixel[3] == 255U) {
+            std::memcpy(dst, pixel, 4U);
+            return;
+        }
         if (!built) {
             built = true;
             const unsigned inv = 255U - pixel[3];
             for (unsigned channel = 0; channel < 4U; ++channel) {
                 for (unsigned value = 0; value < 256U; ++value) {
                     table[channel][value] =
-                        static_cast<uint8_t>((pixel[channel] * 255U + value * inv + 127U) / 255U);
+                        static_cast<uint8_t>(pixel[channel] + Div255Round(value * inv));
                 }
             }
         }
@@ -488,20 +527,31 @@ struct PremulConstant {
         dst[3] = table[3][dst[3]];
     }
 
-    // Same exact formula as the table, as plain arithmetic over a contiguous
-    // run so the compiler can vectorise long interior spans.
+    // Same exact formula as the table, as division-free arithmetic over a
+    // contiguous run so the compiler can vectorise long interior spans.
     void CompositeSpan(uint8_t* dst, int count) const noexcept {
         if (pixel[3] == 0U || count <= 0) {
             return;
         }
+        if (pixel[3] == 255U) {
+            uint32_t packed = 0;
+            std::memcpy(&packed, pixel, 4U);
+            auto* dst32 = reinterpret_cast<uint32_t*>(dst);
+            for (int x = 0; x < count; ++x) {
+                dst32[x] = packed;
+            }
+            return;
+        }
         const unsigned inv = 255U - pixel[3];
-        const unsigned base[4] = {pixel[0] * 255U + 127U, pixel[1] * 255U + 127U, pixel[2] * 255U + 127U,
-            pixel[3] * 255U + 127U};
+        const unsigned p0 = pixel[0];
+        const unsigned p1 = pixel[1];
+        const unsigned p2 = pixel[2];
+        const unsigned p3 = pixel[3];
         for (int x = 0; x < count; ++x, dst += 4) {
-            dst[0] = static_cast<uint8_t>((base[0] + dst[0] * inv) / 255U);
-            dst[1] = static_cast<uint8_t>((base[1] + dst[1] * inv) / 255U);
-            dst[2] = static_cast<uint8_t>((base[2] + dst[2] * inv) / 255U);
-            dst[3] = static_cast<uint8_t>((base[3] + dst[3] * inv) / 255U);
+            dst[0] = static_cast<uint8_t>(p0 + Div255Round(dst[0] * inv));
+            dst[1] = static_cast<uint8_t>(p1 + Div255Round(dst[1] * inv));
+            dst[2] = static_cast<uint8_t>(p2 + Div255Round(dst[2] * inv));
+            dst[3] = static_cast<uint8_t>(p3 + Div255Round(dst[3] * inv));
         }
     }
 };
@@ -960,6 +1010,18 @@ struct FlyoutTextRenderer final : IDWriteTextRenderer {
     }
 };
 
+const std::array<uint8_t, 256>& FlyoutLightGammaLut() noexcept {
+    static const auto kLightGammaLut = []() {
+        std::array<uint8_t, 256> lut{};
+        for (size_t i = 0; i < 256U; ++i) {
+            const float c = static_cast<float>(i) / 255.0F;
+            lut[i] = static_cast<uint8_t>(std::lround(std::pow(c, 1.0F / 1.8F) * 255.0F));
+        }
+        return lut;
+    }();
+    return kLightGammaLut;
+}
+
 void LinearCoverageToPremulInk(uint8_t* pixels, int width, int height, int strideBytes,
     uint8_t gray) {
     // DirectWrite renders with gamma=1.0 (linear coverage) and CompositePremul
@@ -969,18 +1031,23 @@ void LinearCoverageToPremulInk(uint8_t* pixels, int width, int height, int strid
     const bool lightInk = (static_cast<unsigned>(g_flyoutInkR) * 54U +
         static_cast<unsigned>(g_flyoutInkG) * 183U +
         static_cast<unsigned>(g_flyoutInkB) * 19U) > (128U << 8U);
-    static const auto kLightGammaLut = []() {
-        std::array<uint8_t, 256> lut{};
-        for (size_t i = 0; i < 256U; ++i) {
-            const float c = static_cast<float>(i) / 255.0F;
-            lut[i] = static_cast<uint8_t>(std::lround(std::pow(c, 1.0F / 1.8F) * 255.0F));
-        }
-        return lut;
-    }();
+    const auto& lightGammaLut = FlyoutLightGammaLut();
+    const unsigned inkB = g_flyoutInkB;
+    const unsigned inkG = g_flyoutInkG;
+    const unsigned inkR = g_flyoutInkR;
     for (int y = 0; y < height; ++y) {
         uint8_t* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(strideBytes);
         for (int x = 0; x < width; ++x) {
             uint8_t* px = row + static_cast<size_t>(x) * 4U;
+            uint32_t word = 0;
+            std::memcpy(&word, px, 4U);
+            if ((word & 0x00FFFFFFU) == 0U) {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+                px[3] = 0;
+                continue;
+            }
             // BitmapRenderTarget is BGRX; gamma=1.0 rendering params emit linear coverage.
             unsigned coverage =
                 (static_cast<unsigned>(px[0]) * 19U +
@@ -988,13 +1055,75 @@ void LinearCoverageToPremulInk(uint8_t* pixels, int width, int height, int strid
                     static_cast<unsigned>(px[2]) * 54U) >>
                 8U;
             if (lightInk) {
-                coverage = kLightGammaLut[coverage];
+                coverage = lightGammaLut[coverage];
             }
-            const unsigned alpha = (coverage * gray + 127U) / 255U;
-            px[0] = static_cast<uint8_t>((g_flyoutInkB * alpha + 127U) / 255U);
-            px[1] = static_cast<uint8_t>((g_flyoutInkG * alpha + 127U) / 255U);
-            px[2] = static_cast<uint8_t>((g_flyoutInkR * alpha + 127U) / 255U);
+            const unsigned alpha = Div255Round(coverage * gray);
+            px[0] = static_cast<uint8_t>(Div255Round(inkB * alpha));
+            px[1] = static_cast<uint8_t>(Div255Round(inkG * alpha));
+            px[2] = static_cast<uint8_t>(Div255Round(inkR * alpha));
             px[3] = static_cast<uint8_t>(alpha);
+        }
+    }
+}
+
+// Fused linear-coverage conversion + premultiplied composite directly into dest:
+// skips transparent background pixels (~85% of a text box) in one check without
+// writing back to the scratch DIB or running a second CompositePremul pass.
+void CompositeLinearCoverageText(uint8_t* dest, int destWidth, int destHeight, int destX, int destY,
+    const uint8_t* srcBits, int width, int height, int srcStrideBytes, uint8_t gray) noexcept {
+    const int x0 = std::max(0, -destX);
+    const int x1 = std::min(width, destWidth - destX);
+    const int y0 = std::max(0, -destY);
+    const int y1 = std::min(height, destHeight - destY);
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+    const bool lightInk = (static_cast<unsigned>(g_flyoutInkR) * 54U +
+        static_cast<unsigned>(g_flyoutInkG) * 183U +
+        static_cast<unsigned>(g_flyoutInkB) * 19U) > (128U << 8U);
+    const auto& lightGammaLut = FlyoutLightGammaLut();
+    const unsigned inkB = g_flyoutInkB;
+    const unsigned inkG = g_flyoutInkG;
+    const unsigned inkR = g_flyoutInkR;
+    for (int y = y0; y < y1; ++y) {
+        const uint8_t* srcRow = srcBits + static_cast<size_t>(y) * static_cast<size_t>(srcStrideBytes);
+        uint8_t* dstRow =
+            dest + (static_cast<size_t>(destY + y) * static_cast<size_t>(destWidth) + destX) * 4U;
+        for (int x = x0; x < x1; ++x) {
+            const uint8_t* px = srcRow + static_cast<size_t>(x) * 4U;
+            uint32_t word = 0;
+            std::memcpy(&word, px, 4U);
+            if ((word & 0x00FFFFFFU) == 0U) {
+                continue;
+            }
+            unsigned coverage =
+                (static_cast<unsigned>(px[0]) * 19U +
+                    static_cast<unsigned>(px[1]) * 183U +
+                    static_cast<unsigned>(px[2]) * 54U) >>
+                8U;
+            if (lightInk) {
+                coverage = lightGammaLut[coverage];
+            }
+            const unsigned alpha = Div255Round(coverage * gray);
+            if (alpha == 0U) {
+                continue;
+            }
+            const unsigned sB = Div255Round(inkB * alpha);
+            const unsigned sG = Div255Round(inkG * alpha);
+            const unsigned sR = Div255Round(inkR * alpha);
+            uint8_t* dst = dstRow + static_cast<size_t>(x) * 4U;
+            if (alpha == 255U) {
+                dst[0] = static_cast<uint8_t>(sB);
+                dst[1] = static_cast<uint8_t>(sG);
+                dst[2] = static_cast<uint8_t>(sR);
+                dst[3] = 255U;
+            } else {
+                const unsigned inv = 255U - alpha;
+                dst[0] = static_cast<uint8_t>(sB + Div255Round(dst[0] * inv));
+                dst[1] = static_cast<uint8_t>(sG + Div255Round(dst[1] * inv));
+                dst[2] = static_cast<uint8_t>(sR + Div255Round(dst[2] * inv));
+                dst[3] = static_cast<uint8_t>(alpha + Div255Round(dst[3] * inv));
+            }
         }
     }
 }
@@ -1017,7 +1146,12 @@ struct FlyoutDWriteCache {
     IDWriteBitmapRenderTarget* target = nullptr;
     int targetWidth = 0;
     int targetHeight = 0;
+    uint8_t* targetBits = nullptr;
+    int targetStrideBytes = 0;
     std::vector<Format> formats;
+    std::vector<float> haloAlpha;
+    std::vector<float> haloTemp;
+    std::vector<uint8_t> haloShadow;
 
     FlyoutDWriteCache() = default;
     FlyoutDWriteCache(const FlyoutDWriteCache&) = delete;
@@ -1125,6 +1259,7 @@ IDWriteBitmapRenderTarget* FlyoutRenderTarget(IDWriteFactory* factory, FlyoutDWr
             return nullptr;
         }
     }
+    bool refreshTargetBits = false;
     if (cache.target == nullptr) {
         HDC screen = GetDC(nullptr);
         if (screen == nullptr) {
@@ -1141,6 +1276,7 @@ IDWriteBitmapRenderTarget* FlyoutRenderTarget(IDWriteFactory* factory, FlyoutDWr
         cache.target->SetPixelsPerDip(1.0F);
         cache.targetWidth = initialW;
         cache.targetHeight = initialH;
+        refreshTargetBits = true;
     } else if (width > cache.targetWidth || height > cache.targetHeight) {
         const int grownW = std::max(width, cache.targetWidth);
         const int grownH = std::max(height, cache.targetHeight);
@@ -1149,6 +1285,20 @@ IDWriteBitmapRenderTarget* FlyoutRenderTarget(IDWriteFactory* factory, FlyoutDWr
         }
         cache.targetWidth = grownW;
         cache.targetHeight = grownH;
+        refreshTargetBits = true;
+    }
+    if (refreshTargetBits || cache.targetBits == nullptr) {
+        cache.targetBits = nullptr;
+        cache.targetStrideBytes = 0;
+        HDC memory = cache.target->GetMemoryDC();
+        HBITMAP dib = memory != nullptr ? static_cast<HBITMAP>(GetCurrentObject(memory, OBJ_BITMAP)) : nullptr;
+        BITMAP bm{};
+        if (dib == nullptr || GetObjectW(dib, sizeof(bm), &bm) == 0 || bm.bmBits == nullptr ||
+            bm.bmBitsPixel != 32) {
+            return nullptr;
+        }
+        cache.targetBits = static_cast<uint8_t*>(bm.bmBits);
+        cache.targetStrideBytes = bm.bmWidthBytes;
     }
     return cache.target;
 }
@@ -1201,25 +1351,17 @@ bool DrawFlyoutTextDirectWrite(uint8_t* dest, int destWidth, int destHeight, REC
     }
 
     IDWriteBitmapRenderTarget* target = FlyoutRenderTarget(factory, cache, width, height);
-    HDC memory = target != nullptr ? target->GetMemoryDC() : nullptr;
-    HBITMAP dib = memory != nullptr ? static_cast<HBITMAP>(GetCurrentObject(memory, OBJ_BITMAP)) : nullptr;
-    BITMAP bm{};
-    if (dib == nullptr || GetObjectW(dib, sizeof(bm), &bm) == 0 || bm.bmBits == nullptr ||
-        bm.bmBitsPixel != 32) {
+    if (target == nullptr || cache.targetBits == nullptr || cache.targetStrideBytes <= 0) {
         layout->Release();
         return false;
     }
-    auto* bits = static_cast<uint8_t*>(bm.bmBits);
-    // Opaque black under this string's width x height corner only.
+    uint8_t* bits = cache.targetBits;
+    const int strideBytes = cache.targetStrideBytes;
+    // Clear this string's width x height corner to black (BGRX; DrawGlyphRun
+    // blends white text over RGB and conversion ignores the X byte).
+    const size_t rowBytes = static_cast<size_t>(width) * 4U;
     for (int y = 0; y < height; ++y) {
-        uint8_t* row = bits + static_cast<size_t>(y) * static_cast<size_t>(bm.bmWidthBytes);
-        for (int x = 0; x < width; ++x) {
-            uint8_t* px = row + static_cast<size_t>(x) * 4U;
-            px[0] = 0;
-            px[1] = 0;
-            px[2] = 0;
-            px[3] = 255;
-        }
+        std::memset(bits + static_cast<size_t>(y) * static_cast<size_t>(strideBytes), 0, rowBytes);
     }
 
     FlyoutTextRenderer renderer;
@@ -1232,49 +1374,60 @@ bool DrawFlyoutTextDirectWrite(uint8_t* dest, int destWidth, int destHeight, REC
         return false;
     }
 
-    LinearCoverageToPremulInk(bits, width, height, bm.bmWidthBytes, gray);
-    if (g_flyoutTextHalo) {
-        // Blurred (r=2, two passes) copy of the glyph alpha as a dark shadow under the ink.
-        std::vector<float> a(static_cast<size_t>(width) * static_cast<size_t>(height));
-        for (int y = 0; y < height; ++y) {
-            const uint8_t* row = bits + static_cast<size_t>(y) * static_cast<size_t>(bm.bmWidthBytes);
-            for (int x = 0; x < width; ++x) {
-                a[static_cast<size_t>(y) * width + x] = row[x * 4 + 3] / 255.0F;
-            }
-        }
-        std::vector<float> tmp(a.size());
-        for (int pass = 0; pass < 2; ++pass) {
-            for (int y = 0; y < height; ++y) {
-                for (int x = 0; x < width; ++x) {
-                    float s = 0.0F;
-                    for (int k = -2; k <= 2; ++k) {
-                        const int xx = std::clamp(x + k, 0, width - 1);
-                        s += a[static_cast<size_t>(y) * width + xx];
-                    }
-                    tmp[static_cast<size_t>(y) * width + x] = s / 5.0F;
-                }
-            }
-            for (int y = 0; y < height; ++y) {
-                for (int x = 0; x < width; ++x) {
-                    float s = 0.0F;
-                    for (int k = -2; k <= 2; ++k) {
-                        const int yy = std::clamp(y + k, 0, height - 1);
-                        s += tmp[static_cast<size_t>(yy) * width + x];
-                    }
-                    a[static_cast<size_t>(y) * width + x] = s / 5.0F;
-                }
-            }
-        }
-        std::vector<uint8_t> shadow(a.size() * 4U, 0);
-        for (size_t i = 0; i < a.size(); ++i) {
-            shadow[i * 4U + 3U] = static_cast<uint8_t>(std::clamp(a[i] * 1.8F, 0.0F, 0.62F) * 255.0F);
-        }
-        CompositePremul(dest, destWidth, destHeight, bounds.left, bounds.top, shadow.data(),
-            width, height);
+    if (!g_flyoutTextHalo) {
+        CompositeLinearCoverageText(dest, destWidth, destHeight, bounds.left, bounds.top,
+            bits, width, height, strideBytes, gray);
+        return true;
     }
+
+    LinearCoverageToPremulInk(bits, width, height, strideBytes, gray);
+    // Blurred (r=2, two passes) copy of the glyph alpha as a dark shadow under the ink.
+    const size_t total = static_cast<size_t>(width) * static_cast<size_t>(height);
+    std::vector<float>& a = cache.haloAlpha;
+    std::vector<float>& tmp = cache.haloTemp;
+    std::vector<uint8_t>& shadow = cache.haloShadow;
+    a.resize(total);
+    tmp.resize(total);
+    for (int y = 0; y < height; ++y) {
+        const uint8_t* row = bits + static_cast<size_t>(y) * static_cast<size_t>(strideBytes);
+        float* aRow = a.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
+        for (int x = 0; x < width; ++x) {
+            aRow[x] = row[static_cast<size_t>(x) * 4U + 3U] * (1.0F / 255.0F);
+        }
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int y = 0; y < height; ++y) {
+            const float* srcRow = a.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
+            float* dstRow = tmp.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
+            for (int x = 0; x < width; ++x) {
+                float s = 0.0F;
+                for (int k = -2; k <= 2; ++k) {
+                    s += srcRow[std::clamp(x + k, 0, width - 1)];
+                }
+                dstRow[x] = s * 0.2F;
+            }
+        }
+        for (int y = 0; y < height; ++y) {
+            float* dstRow = a.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
+            const float* r0 = tmp.data() + static_cast<size_t>(std::clamp(y - 2, 0, height - 1)) * width;
+            const float* r1 = tmp.data() + static_cast<size_t>(std::clamp(y - 1, 0, height - 1)) * width;
+            const float* r2 = tmp.data() + static_cast<size_t>(y) * width;
+            const float* r3 = tmp.data() + static_cast<size_t>(std::clamp(y + 1, 0, height - 1)) * width;
+            const float* r4 = tmp.data() + static_cast<size_t>(std::clamp(y + 2, 0, height - 1)) * width;
+            for (int x = 0; x < width; ++x) {
+                dstRow[x] = (r0[x] + r1[x] + r2[x] + r3[x] + r4[x]) * 0.2F;
+            }
+        }
+    }
+    shadow.assign(total * 4U, 0);
+    for (size_t i = 0; i < total; ++i) {
+        shadow[i * 4U + 3U] = static_cast<uint8_t>(std::clamp(a[i] * 1.8F, 0.0F, 0.62F) * 255.0F);
+    }
+    CompositePremul(dest, destWidth, destHeight, bounds.left, bounds.top, shadow.data(),
+        width, height);
     for (int y = 0; y < height; ++y) {
         CompositePremul(dest, destWidth, destHeight, bounds.left, bounds.top + y,
-            bits + static_cast<size_t>(y) * static_cast<size_t>(bm.bmWidthBytes), width, 1);
+            bits + static_cast<size_t>(y) * static_cast<size_t>(strideBytes), width, 1);
     }
     return true;
 }
@@ -2401,6 +2554,7 @@ DockApp::~DockApp() {
     PerfBoost::DeactivateSession();
     ShutdownFanControl();
     ShutdownPeripheralBattery();
+    ShutdownQuickSettingsWorkers();
     ++m_pinIconGeneration;
     // Refresh jobs use this object: finish them first.
     m_catalogWorker.Stop();
@@ -3877,6 +4031,23 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
             reinterpret_cast<std::vector<PinnedApp>*>(lParam));
         if (imported != nullptr) {
             ApplyTaskbarPinsSync(std::move(*imported));
+        }
+        return 0;
+    }
+
+    case kTrayAsyncResultMessage: {
+        std::optional<TrayStatus> pending;
+        {
+            const std::lock_guard lock(m_trayStatusMutex);
+            pending = std::move(m_trayStatusPending);
+            m_trayStatusPending.reset();
+        }
+        if (pending.has_value() && m_tray.ApplyStatus(std::move(*pending))) {
+            RebuildLayout(false);
+            if (IsOverflowOpen()) {
+                QueueOverflowPaint();
+            }
+            QueueRenderFrame(false);
         }
         return 0;
     }
@@ -5499,6 +5670,7 @@ void DockApp::UpdateHoverLabel(bool forceGlassRefresh) {
     HFONT font = HoverLabelFont();
     if (dpi != m_hoverLabelCacheDpi || m_hoverLabelFontPx != m_hoverLabelCacheFontPx) {
         m_hoverLabelCache.clear();
+        m_hoverPreviewCache.clear();
         m_hoverLabelCacheDpi = dpi;
         m_hoverLabelCacheFontPx = m_hoverLabelFontPx;
     }
@@ -5692,6 +5864,7 @@ bool DockApp::RasterizeHoverLabel(const std::wstring& text, LONG measuredTextWid
 
 void DockApp::ClearHoverLabelCache(bool releaseScratch) noexcept {
     m_hoverLabelCache.clear();
+    m_hoverPreviewCache.clear();
     m_hoverLabelCacheDpi = 0;
     m_hoverLabelCacheFontPx = 0;
     if (releaseScratch) {
@@ -5910,10 +6083,45 @@ bool DockApp::TryShowHoverPreview(const DisplayApp& displayApp, float scale, LON
 
     const size_t cardBytes =
         static_cast<size_t>(layout.outerWidth) * static_cast<size_t>(layout.outerHeight) * 4U;
-    m_hoverPreviewCardBits.resize(cardBytes);
-    if (!RasterizeHoverPreviewCard(title, layout, scale, m_hoverPreviewCardBits.data())) {
-        DwmUnregisterThumbnail(newThumb);
-        return false;
+    const UINT dpi = GetDpiForWindow(m_window);
+    if (dpi != m_hoverLabelCacheDpi || m_hoverLabelFontPx != m_hoverLabelCacheFontPx) {
+        m_hoverLabelCache.clear();
+        m_hoverPreviewCache.clear();
+        m_hoverLabelCacheDpi = dpi;
+        m_hoverLabelCacheFontPx = m_hoverLabelFontPx;
+    }
+    const HoverPreviewCacheEntry* cachedCard = nullptr;
+    for (const HoverPreviewCacheEntry& entry : m_hoverPreviewCache) {
+        if (entry.outerWidth == layout.outerWidth && entry.outerHeight == layout.outerHeight &&
+            entry.thumbLocalX == layout.thumbLocalX && entry.thumbLocalY == layout.thumbLocalY &&
+            entry.thumbWidth == layout.thumbWidth && entry.thumbHeight == layout.thumbHeight &&
+            entry.title == title && entry.pixels.size() == cardBytes) {
+            cachedCard = &entry;
+            break;
+        }
+    }
+    const uint8_t* src = nullptr;
+    if (cachedCard != nullptr) {
+        src = cachedCard->pixels.data();
+    } else {
+        HoverPreviewCacheEntry entry;
+        entry.title = title;
+        entry.outerWidth = layout.outerWidth;
+        entry.outerHeight = layout.outerHeight;
+        entry.thumbLocalX = layout.thumbLocalX;
+        entry.thumbLocalY = layout.thumbLocalY;
+        entry.thumbWidth = layout.thumbWidth;
+        entry.thumbHeight = layout.thumbHeight;
+        entry.pixels.resize(cardBytes);
+        if (!RasterizeHoverPreviewCard(title, layout, scale, entry.pixels.data())) {
+            DwmUnregisterThumbnail(newThumb);
+            return false;
+        }
+        if (m_hoverPreviewCache.size() >= kMaxHoverPreviewCacheEntries) {
+            m_hoverPreviewCache.erase(m_hoverPreviewCache.begin());
+        }
+        m_hoverPreviewCache.push_back(std::move(entry));
+        src = m_hoverPreviewCache.back().pixels.data();
     }
 
     if (!EnsureLayerPresentDibAtLeast(m_hoverLabelDib, layout.outerWidth, layout.outerHeight) ||
@@ -5924,7 +6132,6 @@ bool DockApp::TryShowHoverPreview(const DisplayApp& displayApp, float scale, LON
 
     const size_t rowBytes = static_cast<size_t>(layout.outerWidth) * 4U;
     const size_t dstStride = static_cast<size_t>(m_hoverLabelDib.width) * 4U;
-    const uint8_t* src = m_hoverPreviewCardBits.data();
     auto* dst = static_cast<uint8_t*>(m_hoverLabelDib.bits);
     if (dstStride == rowBytes) {
         std::memcpy(dst, src, cardBytes);
@@ -6317,15 +6524,38 @@ void DockApp::EnsureTrayIcons() {
 void DockApp::RefreshTray(bool forceLayout) {
     // Steady visible-idle fast path: the dock face only shows clock/battery, so
     // the 1 Hz tick skips WLAN/COM-audio/power-scheme IPC unless Quick Settings
-    // is open (its tiles need volume/network/brightness). Interval unchanged.
+    // is open (its tiles need volume/network/brightness). When Quick Settings is
+    // open on the periodic 1 Hz tick (!forceLayout), offload the COM/WLAN/audio
+    // IPC to the persistent STA worker so WH_MOUSE_LL on the UI thread never stalls.
     const bool popupOpen = IsOverflowOpen();
     // Live tray list while the Tray page is open (registry + process scan
     // on a worker). inFlight guard collapses overlapping requests.
     if (popupOpen && m_qsPage == QuickSettingsPage::SystemTray) {
         RequestTrayIconsAsync();
     }
-    const bool changed =
-        (popupOpen || forceLayout ? m_tray.Refresh() : m_tray.RefreshForDock()) || forceLayout;
+    bool changed = false;
+    if (forceLayout) {
+        changed = m_tray.Refresh() || forceLayout;
+    } else if (popupOpen) {
+        changed = m_tray.RefreshForDock();
+        if (!m_trayStatusInFlight.exchange(true, std::memory_order_acq_rel)) {
+            const int ddcPercent = m_tray.CachedDdcPercent();
+            const HWND targetWindow = m_window;
+            m_catalogWorker.Post([this, ddcPercent, targetWindow]() {
+                TrayStatus snapshot = SystemTray::QueryFullStatus(ddcPercent);
+                {
+                    const std::lock_guard lock(m_trayStatusMutex);
+                    m_trayStatusPending = std::move(snapshot);
+                }
+                m_trayStatusInFlight.store(false, std::memory_order_release);
+                if (targetWindow != nullptr) {
+                    PostMessageW(targetWindow, kTrayAsyncResultMessage, 0, 0);
+                }
+            });
+        }
+    } else {
+        changed = m_tray.RefreshForDock();
+    }
     // Trash polls on the same 1 Hz tick (SHQueryRecycleBin is one cheap syscall).
     RefreshTrash(false);
     if (!changed) {
@@ -7983,15 +8213,16 @@ bool DockApp::PresentLayeredBits(HWND window, const POINT& origin, LONG width, L
     if (!EnsureLayerPresentDib(slot, width, height) || slot.bits == nullptr || slot.dc == nullptr) {
         return false;
     }
-    // Last gate before ULW: the panel shadow (and any stale bake) leaves
-    // non-zero alpha in the square wedges. Zero them on the source so a later
-    // dirty present cannot copy the dark rectangle back in.
-    PunchPopupSquircleWedges(window, const_cast<uint8_t*>(pixels), width, height,
-        preservePopupShadow);
     // A dirty rect is only valid when the DIB already matches the screen except
     // for that rect. Live glass clears contentValid; clipping the composite to
     // the hover highlight would leave the rest of the plate frozen.
     const bool partial = dirty != nullptr && slot.contentValid;
+    // Last gate before ULW: the panel shadow (and any stale bake) leaves
+    // non-zero alpha in the square wedges. Zero them on the source so a later
+    // dirty present cannot copy the dark rectangle back in. On partial presents
+    // only check corners intersecting the dirty rect.
+    PunchPopupSquircleWedges(window, const_cast<uint8_t*>(pixels), width, height,
+        preservePopupShadow, 0.0F, partial ? dirty : nullptr);
     if (partial) {
         const LONG left = (std::max)(0L, dirty->left);
         const LONG top = (std::max)(0L, dirty->top);
@@ -8042,14 +8273,21 @@ bool DockApp::PresentLayeredBits(HWND window, const POINT& origin, LONG width, L
         info.prcDirty = dirty;
         const BOOL ok = UpdateLayeredWindowIndirect(window, &info);
         if (ok != FALSE && popupIndex >= 0 && m_rendererInitialized) {
-            m_renderer.NotePopupSelfPresent(popupIndex);
+            const RECT dirtyScreen{
+                origin.x + (std::max)(0L, dirty->left),
+                origin.y + (std::max)(0L, dirty->top),
+                origin.x + (std::min)(width, dirty->right),
+                origin.y + (std::min)(height, dirty->bottom),
+            };
+            m_renderer.NotePopupSelfPresent(popupIndex, dirtyScreen);
         }
         return ok != FALSE;
     }
     const BOOL ok = UpdateLayeredWindow(window, nullptr, &destination, &present, slot.dc, &source, 0,
         &blend, ULW_ALPHA);
     if (ok != FALSE && popupIndex >= 0 && m_rendererInitialized) {
-        m_renderer.NotePopupSelfPresent(popupIndex);
+        const RECT fullScreen{origin.x, origin.y, origin.x + width, origin.y + height};
+        m_renderer.NotePopupSelfPresent(popupIndex, fullScreen);
     }
     return ok != FALSE;
 }
@@ -9193,12 +9431,15 @@ bool DockApp::TickLivePopupGlass()
             m_renderer.CancelLiveGlassPanelBake();
             m_livePopupGlassPending = -1;
         }
+        if (!m_liveGlassScratch.empty()) {
+            std::vector<uint8_t>().swap(m_liveGlassScratch);
+        }
         return false;
     }
 
     bool didWork = false;
 
-    std::vector<uint8_t> glass;
+    std::vector<uint8_t>& glass = m_liveGlassScratch;
     int done = -1;
     while (m_renderer.TakeLiveGlassPanelResult(glass, &done)) {
         if (done == 0 && settingsOpen && !m_settingsBaseBits.empty()) {
@@ -9317,8 +9558,7 @@ bool DockApp::TickLivePopupGlass()
             continue;
         }
         const RECT screenRect{origin.x, origin.y, origin.x + width, origin.y + height};
-        const int dirtPopupIndex = (target == 1 && m_config.MacosControlCentreGlass()) ? -1 : target;
-        if (m_renderer.DesktopRegionChanged(screenRect, dirtPopupIndex)) {
+        if (m_renderer.DesktopRegionChanged(screenRect, target)) {
             m_popupGlassDirty[target] = true;
         }
         if (!m_popupGlassDirty[target]) {
@@ -11309,7 +11549,7 @@ void DockApp::PaintQsChevronFadeFast() {
     }
     PaintQsTileChevrons(m_overflowPresentBits.data(), static_cast<int>(width), static_cast<int>(height), tiles);
     static_cast<void>(PresentLayeredBits(m_overflowWindow, origin, width, height, m_overflowPresentBits.data(),
-        m_overflowPresentBits.size(), m_overflowLayerDib, &dirty));
+        m_overflowPresentBits.size(), m_overflowLayerDib, &dirty, true));
 }
 
 void DockApp::StepQsChevronFade() {
@@ -11546,7 +11786,7 @@ void DockApp::PaintOverflowHoverFast() {
 
     if (!PresentLayeredBits(m_overflowWindow, origin, m_overflowPresentSize.cx,
             m_overflowPresentSize.cy, m_overflowPresentBits.data(), m_overflowPresentBits.size(),
-            m_overflowLayerDib, haveDirty ? &dirty : nullptr)) {
+            m_overflowLayerDib, haveDirty ? &dirty : nullptr, true)) {
         return;
     }
     if (!IsWindowVisible(m_overflowWindow)) {
@@ -11702,7 +11942,7 @@ void DockApp::PaintOverflowLiveFast() {
 
     if (!PresentLayeredBits(m_overflowWindow, origin, m_overflowPresentSize.cx,
             m_overflowPresentSize.cy, m_overflowPresentBits.data(), m_overflowPresentBits.size(),
-            m_overflowLayerDib, &dirty)) {
+            m_overflowLayerDib, &dirty, true)) {
         return;
     }
     if (!IsWindowVisible(m_overflowWindow)) {
@@ -11787,165 +12027,170 @@ void DockApp::PaintOverflowPopup() {
         return;
     }
 
-    HDC screen = GetDC(nullptr);
-    if (screen == nullptr) {
+    if (m_overflowSize.cx <= 0 || m_overflowSize.cy <= 0) {
         return;
     }
-    HDC memory = CreateCompatibleDC(screen);
-    if (memory == nullptr) {
-        ReleaseDC(nullptr, screen);
+    if (!EnsureLayerPresentDib(m_overflowLayerDib, m_overflowSize.cx, m_overflowSize.cy) ||
+        m_overflowLayerDib.dc == nullptr) {
         return;
     }
-
-    BITMAPV5HEADER header{};
-    header.bV5Size = sizeof(header);
-    header.bV5Width = m_overflowSize.cx;
-    header.bV5Height = -m_overflowSize.cy;
-    header.bV5Planes = 1;
-    header.bV5BitCount = 32;
-    header.bV5Compression = BI_BITFIELDS;
-    header.bV5RedMask = 0x00ff0000U;
-    header.bV5GreenMask = 0x0000ff00U;
-    header.bV5BlueMask = 0x000000ffU;
-    header.bV5AlphaMask = 0xff000000U;
-    void* bits = nullptr;
-    HBITMAP bitmap = CreateDIBSection(screen, reinterpret_cast<const BITMAPINFO*>(&header),
-        DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (bitmap == nullptr || bits == nullptr) {
-        DeleteDC(memory);
-        ReleaseDC(nullptr, screen);
-        return;
-    }
-    HGDIOBJ previousBitmap = SelectObject(memory, bitmap);
-    auto* pixels = static_cast<uint8_t*>(bits);
     const size_t pixelCount =
         static_cast<size_t>(m_overflowSize.cx) * static_cast<size_t>(m_overflowSize.cy);
-    ReleaseDC(nullptr, screen);
-    bool glassCacheHit = false;
+    const size_t bytes = pixelCount * 4U;
+    m_overflowPresentBits.resize(bytes);
+    uint8_t* pixels = m_overflowPresentBits.data();
+    HDC memory = m_overflowLayerDib.dc;
+
     if (m_overflowGlassCcHash != ccHash) {
         m_overflowGlass.clear();
     }
     if (OverflowGlassValid(origin)) {
         ProfileScope scopeGlassHit("OverflowGlass-cache-hit");
-        std::memcpy(pixels, m_overflowGlass.data(), m_overflowGlass.size());
-        glassCacheHit = true;
+        std::memcpy(pixels, m_overflowGlass.data(), bytes);
     } else {
         ProfileScope scopeGlassMiss("OverflowGlass-bake");
-        std::memset(pixels, 0, pixelCount * 4U);
+        std::memset(pixels, 0, bytes);
         const bool gpuGlass = TryBakePopupGlass(origin, m_overflowSize.cx, m_overflowSize.cy, pixels,
-            pixelCount * 4U, true, true, m_searchWindow);
+            bytes, true, true, m_searchWindow);
         if (!gpuGlass) {
-        screen = GetDC(nullptr);
-        if (screen == nullptr) {
-            SelectObject(memory, previousBitmap);
-            DeleteObject(bitmap);
-            DeleteDC(memory);
-            return;
-        }
-        BitBlt(memory, 0, 0, SaturatedInt(m_overflowSize.cx), SaturatedInt(m_overflowSize.cy), screen,
-            SaturatedInt(origin.x), SaturatedInt(origin.y), SRCCOPY);
-        ReleaseDC(nullptr, screen);
-        // CPU fallback when GlassPS bake is unavailable.
-        const float frostAmt = (std::max)(std::clamp(m_config.FrostAmount(), 0.0F, 1.0F),
-            DOCK_TEXT_PANEL_FROST_FLOOR);
-        const int frostRadius = PopupFrostRadiusPx(frostAmt, scale);
-        BoxBlurRgb(pixels, SaturatedInt(m_overflowSize.cx), SaturatedInt(m_overflowSize.cy),
-            frostRadius);
-        BoxBlurRgb(pixels, SaturatedInt(m_overflowSize.cx), SaturatedInt(m_overflowSize.cy),
-            frostRadius);
-        BoxBlurRgb(pixels, SaturatedInt(m_overflowSize.cx), SaturatedInt(m_overflowSize.cy),
-            frostRadius);
-
-        // Antialiased shape mask: rasterize the rounded body + caret triangle at
-        // 2x with GDI, then box-downsample to per-pixel coverage. A 1x GDI mask
-        // has hard stair-stepped edges; supersampling smooths them.
-        constexpr LONG kMaskSupersample = 2;
-        const LONG maskW = m_overflowSize.cx * kMaskSupersample;
-        const LONG maskH = m_overflowSize.cy * kMaskSupersample;
-        HDC maskDc = CreateCompatibleDC(memory);
-        void* maskBits = nullptr;
-        HBITMAP maskBitmap = nullptr;
-        if (maskDc != nullptr) {
-            BITMAPV5HEADER maskHeader = header;
-            maskHeader.bV5Width = maskW;
-            maskHeader.bV5Height = -maskH;
-            maskBitmap = CreateDIBSection(maskDc, reinterpret_cast<const BITMAPINFO*>(&maskHeader),
-                DIB_RGB_COLORS, &maskBits, nullptr, 0);
-        }
-        if (maskDc != nullptr && maskBitmap != nullptr && maskBits != nullptr) {
-            HGDIOBJ previousMask = SelectObject(maskDc, maskBitmap);
-            RECT all{0, 0, maskW, maskH};
-            FillRect(maskDc, &all, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-            HBRUSH whiteBrush = CreateSolidBrush(RGB(255, 255, 255));
-            HPEN whitePen = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
-            HGDIOBJ previousBrush = SelectObject(maskDc, whiteBrush);
-            HGDIOBJ previousPen = SelectObject(maskDc, whitePen);
-            const LONG bodyBottom = m_overflowSize.cy - shadowMargin - caretHeight;
-            const LONG bodyLeft = shadowMargin;
-            const LONG bodyRight = m_overflowSize.cx - shadowMargin;
-            RoundRect(maskDc, SaturatedInt(bodyLeft * kMaskSupersample),
-                SaturatedInt(shadowMargin * kMaskSupersample),
-                SaturatedInt(bodyRight * kMaskSupersample),
-                SaturatedInt(bodyBottom * kMaskSupersample),
-                SaturatedInt(radius * 2L * kMaskSupersample),
-                SaturatedInt(radius * 2L * kMaskSupersample));
-            POINT triangle[3] = {
-                {(m_overflowCaretX - caretWidth / 2L) * kMaskSupersample,
-                    bodyBottom * kMaskSupersample - kMaskSupersample},
-                {(m_overflowCaretX + caretWidth / 2L) * kMaskSupersample,
-                    bodyBottom * kMaskSupersample - kMaskSupersample},
-                {m_overflowCaretX * kMaskSupersample,
-                    (m_overflowSize.cy - shadowMargin) * kMaskSupersample - kMaskSupersample},
-            };
-            Polygon(maskDc, triangle, 3);
-            SelectObject(maskDc, previousPen);
-            SelectObject(maskDc, previousBrush);
-            DeleteObject(whitePen);
-            DeleteObject(whiteBrush);
-            auto* mask = static_cast<uint8_t*>(maskBits);
-            const LONG glassW = m_overflowSize.cx;
-            const LONG glassH = m_overflowSize.cy;
-            // 1. Per-pixel shape coverage from the supersampled mask.
-            std::vector<float> coverage(pixelCount);
-            const float kMaskSamples =
-                static_cast<float>(kMaskSupersample * kMaskSupersample);
-            for (LONG y = 0; y < glassH; ++y) {
-                for (LONG x = 0; x < glassW; ++x) {
-                    unsigned covered = 0;
-                    for (LONG sampleY = 0; sampleY < kMaskSupersample; ++sampleY) {
-                        const size_t maskRow = (static_cast<size_t>(y) * kMaskSupersample +
-                            static_cast<size_t>(sampleY)) *
-                            static_cast<size_t>(maskW);
-                        for (LONG sampleX = 0; sampleX < kMaskSupersample; ++sampleX) {
-                            covered += mask[(maskRow + static_cast<size_t>(x) * kMaskSupersample +
-                                static_cast<size_t>(sampleX)) *
-                                4U];
-                        }
-                    }
-                    coverage[static_cast<size_t>(y) * glassW + x] =
-                        static_cast<float>(covered) / (255.0F * kMaskSamples);
-                }
+            HDC screen = GetDC(nullptr);
+            if (screen == nullptr) {
+                return;
             }
-            // 2. Rim-light field: blurred coverage minus coverage forms an inner
-            // edge band, mirroring the shader's exp(-distance/2.6dpi) rim.
-            std::vector<float> blurredCoverage = coverage;
-            BoxBlurFloatPlane(blurredCoverage, SaturatedInt(glassW), SaturatedInt(glassH),
-                std::max(1, static_cast<int>(std::lround(2.6F * scale))));
-            // 3. Dock glass recipe per pixel: tint mix, polish lerp, rim light,
-            // gradient-noise dither, shape mask, premultiplied alpha. Constants
-            // shared with GlassPS via DockTheme.hlsli.
-            // Same liquid-glass face as the dock (calibrated tone map + rim).
-            ApplyLiquidGlassFace(pixels, SaturatedInt(glassW), SaturatedInt(glassH), coverage,
-                blurredCoverage, m_config.FrostAmount(), true, m_config.LightPanels());
-            ApplyPopupOuterShadow(pixels, SaturatedInt(glassW), SaturatedInt(glassH),
-                static_cast<int>(shadowMargin), static_cast<float>(radius), scale);
-            SelectObject(maskDc, previousMask);
-            DeleteObject(maskBitmap);
-            DeleteDC(maskDc);
-        }
+            HDC cpuDc = CreateCompatibleDC(screen);
+            if (cpuDc == nullptr) {
+                ReleaseDC(nullptr, screen);
+                return;
+            }
+            BITMAPV5HEADER header{};
+            header.bV5Size = sizeof(header);
+            header.bV5Width = m_overflowSize.cx;
+            header.bV5Height = -m_overflowSize.cy;
+            header.bV5Planes = 1;
+            header.bV5BitCount = 32;
+            header.bV5Compression = BI_BITFIELDS;
+            header.bV5RedMask = 0x00ff0000U;
+            header.bV5GreenMask = 0x0000ff00U;
+            header.bV5BlueMask = 0x000000ffU;
+            header.bV5AlphaMask = 0xff000000U;
+            void* cpuBits = nullptr;
+            HBITMAP cpuBitmap = CreateDIBSection(screen, reinterpret_cast<const BITMAPINFO*>(&header),
+                DIB_RGB_COLORS, &cpuBits, nullptr, 0);
+            if (cpuBitmap == nullptr || cpuBits == nullptr) {
+                DeleteDC(cpuDc);
+                ReleaseDC(nullptr, screen);
+                return;
+            }
+            HGDIOBJ previousBitmap = SelectObject(cpuDc, cpuBitmap);
+            BitBlt(cpuDc, 0, 0, SaturatedInt(m_overflowSize.cx), SaturatedInt(m_overflowSize.cy), screen,
+                SaturatedInt(origin.x), SaturatedInt(origin.y), SRCCOPY);
+            ReleaseDC(nullptr, screen);
+            auto* cpuPixels = static_cast<uint8_t*>(cpuBits);
+            // CPU fallback when GlassPS bake is unavailable.
+            const float frostAmt = (std::max)(std::clamp(m_config.FrostAmount(), 0.0F, 1.0F),
+                DOCK_TEXT_PANEL_FROST_FLOOR);
+            const int frostRadius = PopupFrostRadiusPx(frostAmt, scale);
+            BoxBlurRgb(cpuPixels, SaturatedInt(m_overflowSize.cx), SaturatedInt(m_overflowSize.cy),
+                frostRadius);
+            BoxBlurRgb(cpuPixels, SaturatedInt(m_overflowSize.cx), SaturatedInt(m_overflowSize.cy),
+                frostRadius);
+            BoxBlurRgb(cpuPixels, SaturatedInt(m_overflowSize.cx), SaturatedInt(m_overflowSize.cy),
+                frostRadius);
+
+            // Antialiased shape mask: rasterize the rounded body + caret triangle at
+            // 2x with GDI, then box-downsample to per-pixel coverage. A 1x GDI mask
+            // has hard stair-stepped edges; supersampling smooths them.
+            constexpr LONG kMaskSupersample = 2;
+            const LONG maskW = m_overflowSize.cx * kMaskSupersample;
+            const LONG maskH = m_overflowSize.cy * kMaskSupersample;
+            HDC maskDc = CreateCompatibleDC(cpuDc);
+            void* maskBits = nullptr;
+            HBITMAP maskBitmap = nullptr;
+            if (maskDc != nullptr) {
+                BITMAPV5HEADER maskHeader = header;
+                maskHeader.bV5Width = maskW;
+                maskHeader.bV5Height = -maskH;
+                maskBitmap = CreateDIBSection(maskDc, reinterpret_cast<const BITMAPINFO*>(&maskHeader),
+                    DIB_RGB_COLORS, &maskBits, nullptr, 0);
+            }
+            if (maskDc != nullptr && maskBitmap != nullptr && maskBits != nullptr) {
+                HGDIOBJ previousMask = SelectObject(maskDc, maskBitmap);
+                RECT all{0, 0, maskW, maskH};
+                FillRect(maskDc, &all, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+                HBRUSH whiteBrush = CreateSolidBrush(RGB(255, 255, 255));
+                HPEN whitePen = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
+                HGDIOBJ previousBrush = SelectObject(maskDc, whiteBrush);
+                HGDIOBJ previousPen = SelectObject(maskDc, whitePen);
+                const LONG bodyBottom = m_overflowSize.cy - shadowMargin - caretHeight;
+                const LONG bodyLeft = shadowMargin;
+                const LONG bodyRight = m_overflowSize.cx - shadowMargin;
+                RoundRect(maskDc, SaturatedInt(bodyLeft * kMaskSupersample),
+                    SaturatedInt(shadowMargin * kMaskSupersample),
+                    SaturatedInt(bodyRight * kMaskSupersample),
+                    SaturatedInt(bodyBottom * kMaskSupersample),
+                    SaturatedInt(radius * 2L * kMaskSupersample),
+                    SaturatedInt(radius * 2L * kMaskSupersample));
+                POINT triangle[3] = {
+                    {(m_overflowCaretX - caretWidth / 2L) * kMaskSupersample,
+                        bodyBottom * kMaskSupersample - kMaskSupersample},
+                    {(m_overflowCaretX + caretWidth / 2L) * kMaskSupersample,
+                        bodyBottom * kMaskSupersample - kMaskSupersample},
+                    {m_overflowCaretX * kMaskSupersample,
+                        (m_overflowSize.cy - shadowMargin) * kMaskSupersample - kMaskSupersample},
+                };
+                Polygon(maskDc, triangle, 3);
+                SelectObject(maskDc, previousPen);
+                SelectObject(maskDc, previousBrush);
+                DeleteObject(whitePen);
+                DeleteObject(whiteBrush);
+                auto* mask = static_cast<uint8_t*>(maskBits);
+                const LONG glassW = m_overflowSize.cx;
+                const LONG glassH = m_overflowSize.cy;
+                // 1. Per-pixel shape coverage from the supersampled mask.
+                std::vector<float> coverage(pixelCount);
+                const float kMaskSamples =
+                    static_cast<float>(kMaskSupersample * kMaskSupersample);
+                for (LONG y = 0; y < glassH; ++y) {
+                    for (LONG x = 0; x < glassW; ++x) {
+                        unsigned covered = 0;
+                        for (LONG sampleY = 0; sampleY < kMaskSupersample; ++sampleY) {
+                            const size_t maskRow = (static_cast<size_t>(y) * kMaskSupersample +
+                                static_cast<size_t>(sampleY)) *
+                                static_cast<size_t>(maskW);
+                            for (LONG sampleX = 0; sampleX < kMaskSupersample; ++sampleX) {
+                                covered += mask[(maskRow + static_cast<size_t>(x) * kMaskSupersample +
+                                    static_cast<size_t>(sampleX)) *
+                                    4U];
+                            }
+                        }
+                        coverage[static_cast<size_t>(y) * glassW + x] =
+                            static_cast<float>(covered) / (255.0F * kMaskSamples);
+                    }
+                }
+                // 2. Rim-light field: blurred coverage minus coverage forms an inner
+                // edge band, mirroring the shader's exp(-distance/2.6dpi) rim.
+                std::vector<float> blurredCoverage = coverage;
+                BoxBlurFloatPlane(blurredCoverage, SaturatedInt(glassW), SaturatedInt(glassH),
+                    std::max(1, static_cast<int>(std::lround(2.6F * scale))));
+                // 3. Dock glass recipe per pixel: tint mix, polish lerp, rim light,
+                // gradient-noise dither, shape mask, premultiplied alpha. Constants
+                // shared with GlassPS via DockTheme.hlsli.
+                // Same liquid-glass face as the dock (calibrated tone map + rim).
+                ApplyLiquidGlassFace(cpuPixels, SaturatedInt(glassW), SaturatedInt(glassH), coverage,
+                    blurredCoverage, m_config.FrostAmount(), true, m_config.LightPanels());
+                ApplyPopupOuterShadow(cpuPixels, SaturatedInt(glassW), SaturatedInt(glassH),
+                    static_cast<int>(shadowMargin), static_cast<float>(radius), scale);
+                SelectObject(maskDc, previousMask);
+                DeleteObject(maskBitmap);
+                DeleteDC(maskDc);
+            }
+            std::memcpy(pixels, cpuPixels, bytes);
+            SelectObject(cpuDc, previousBitmap);
+            DeleteObject(cpuBitmap);
+            DeleteDC(cpuDc);
         } // !gpuGlass
 
-        m_overflowGlass.assign(pixels, pixels + pixelCount * 4U);
+        m_overflowGlass.assign(pixels, pixels + bytes);
         m_overflowGlassSize = m_overflowSize;
         m_overflowGlassOrigin = origin;
         m_overflowGlassCaretX = m_overflowCaretX;
@@ -11975,7 +12220,6 @@ void DockApp::PaintOverflowPopup() {
     m_qsPaintUnderlayPass = false;
     m_qsTempsDirty = false;
 
-    const size_t bytes = pixelCount * 4U;
     m_overflowUnderlayBits.resize(bytes);
     std::memcpy(m_overflowUnderlayBits.data(), pixels, bytes);
     PaintQsLiveOverlays(pixels, width, height, scale);
@@ -12001,12 +12245,7 @@ void DockApp::PaintOverflowPopup() {
     }
     PaintQsTileChevrons(pixels, width, height);
     PaintQsTrayArrows(pixels, width, height);
-    m_overflowPresentBits.resize(bytes);
-    std::memcpy(m_overflowPresentBits.data(), pixels, bytes);
     m_overflowPresentSize = m_overflowSize;
-    SelectObject(memory, previousBitmap);
-    DeleteObject(bitmap);
-    DeleteDC(memory);
     PresentOverflowLayer();
     if (m_overflowWindow != nullptr) {
         // Window now exists: kick (or re-arm) the network/COM cache worker.

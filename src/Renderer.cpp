@@ -2550,9 +2550,10 @@ void Renderer::NoteHoverLabelSelfPresent(const RECT& bounds) noexcept {
     m_lastHoverLabelSelfPresentMs = nowMs;
 }
 
-void Renderer::NotePopupSelfPresent(int popupIndex) noexcept {
+void Renderer::NotePopupSelfPresent(int popupIndex, const RECT& screenBounds) noexcept {
     if (popupIndex >= 0 && popupIndex < 4) {
-        m_lastPopupSelfPresentMs[popupIndex] = GetTickCount64();
+        active_dock_policy::NotePopupSelfPresent(
+            m_popupSelfDirt[popupIndex], screenBounds, GetTickCount64());
     }
 }
 
@@ -2586,20 +2587,24 @@ bool Renderer::HadDesktopActivity() const noexcept {
     return m_backdropDirtPending;
 }
 
-bool Renderer::DesktopRegionChanged(const RECT& region, int popupIndex) const noexcept {
+bool Renderer::DesktopRegionChanged(const RECT& region, int popupIndex) noexcept {
     if (!g_desktopDirt.valid || g_desktopDirt.failed || g_desktopDirt.overflow) {
+        if (popupIndex >= 0 && popupIndex < 4) {
+            m_popupSelfDirt[popupIndex].deferredCheckDueMs = 0;
+        }
         return true;
     }
-    if (!g_desktopDirt.fresh || !g_desktopDirt.imageUpdate) {
+    const bool hasImageUpdate = g_desktopDirt.fresh && g_desktopDirt.imageUpdate;
+    if (popupIndex >= 0 && popupIndex < 4) {
+        return active_dock_policy::EvaluatePopupRegionDirt(region,
+            std::span<const RECT>{g_desktopDirt.rects, g_desktopDirt.count},
+            hasImageUpdate, GetTickCount64(), m_popupSelfDirt[popupIndex]);
+    }
+    if (!hasImageUpdate) {
         return false;
     }
-    const uint64_t nowMs = GetTickCount64();
-    const uint64_t lastSelf =
-        (popupIndex >= 0 && popupIndex < 4) ? m_lastPopupSelfPresentMs[popupIndex] : 0ULL;
     for (UINT index = 0; index < g_desktopDirt.count; ++index) {
-        if (RectsIntersect(g_desktopDirt.rects[index], region) &&
-            !active_dock_policy::IsSuppressedSelfDirt(
-                g_desktopDirt.rects[index], region, nowMs, lastSelf)) {
+        if (RectsIntersect(g_desktopDirt.rects[index], region)) {
             return true;
         }
     }

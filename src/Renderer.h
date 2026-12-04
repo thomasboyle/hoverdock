@@ -17,6 +17,7 @@
 
 #include <wrl/client.h>
 
+#include "ActiveDockPolicy.h"
 #include "SystemTray.h"
 #include "DockTheme.hlsli"
 
@@ -123,14 +124,14 @@ public:
     void SetHoverLabelWindow(HWND window) noexcept;
     void SetHoverPreviewWindow(HWND window) noexcept;
     void NoteHoverLabelSelfPresent(const RECT& bounds) noexcept;
-    void NotePopupSelfPresent(int popupIndex) noexcept;
+    void NotePopupSelfPresent(int popupIndex, const RECT& screenBounds) noexcept;
     void TrimIdlePanelResources() noexcept;
     void ReleaseHiddenResources() noexcept;
     // One DXGI duplication acquire for this tick. Dock strip and open menu plates
     // share it so a 120 Hz backdrop tick does not consume the frame twice.
     void PollDesktopChanges(HMONITOR hostMonitor = nullptr) noexcept;
     void FinishDesktopChangePoll() noexcept;
-    [[nodiscard]] bool DesktopRegionChanged(const RECT& region, int popupIndex = -1) const noexcept;
+    [[nodiscard]] bool DesktopRegionChanged(const RECT& region, int popupIndex = -1) noexcept;
     [[nodiscard]] bool HadDesktopActivity() const noexcept;
     // One-shot: the next CaptureBackdrop BitBlts even if the strip looks idle.
     // Used for focus changes. Does not allocate.
@@ -344,7 +345,7 @@ private:
     uint64_t m_lastHoverLabelSelfPresentMs = 0;
     uint64_t m_lastDockSelfPresentMs = 0;
     uint64_t m_deferredSelfCheckDueMs = 0;
-    uint64_t m_lastPopupSelfPresentMs[4] = {};
+    active_dock_policy::PopupSelfDirtState m_popupSelfDirt[4] = {};
     // Stride-8 samples of the last uploaded/accepted backdrop (noise-tolerant
     // change detection after a full BitBlt).
     std::vector<uint32_t> m_backdropCommittedSamples;
