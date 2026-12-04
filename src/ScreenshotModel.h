@@ -328,10 +328,13 @@ struct PreviewLayout {
 
     const int maxThumbW = P(248.0F);
     const int maxThumbH = P(156.0F);
-    const int minCardW = P(140.0F);
-    const int minCardH = P(92.0F);
-    const int pad = P(8.0F);
-    const int shadow = std::max(8, P(16.0F));
+    const int minCardW = P(148.0F);
+    const int minCardH = P(98.0F);
+    const int pad = P(10.0F);
+    // Exact match to Dock27MarginPx(dpi) in Shaders.hlsl (DOCK_SHADOW_MARGIN_PT = 18pt)
+    // so the main dock's D3D12 Liquid Glass shader aligns pixel-for-pixel with cardRect.
+    const float shaderDpi = std::max(s, 1.0F);
+    const int shadow = static_cast<int>(std::floor(18.0F * shaderDpi + 0.5F));
     const int edgeMarginX = P(24.0F);
     const int edgeMarginY = P(26.0F);
 
@@ -358,7 +361,7 @@ struct PreviewLayout {
     layout.thumbRect = RectI{thumbX, thumbY, thumbX + thumbW, thumbY + thumbH};
 
     const int closeExtent = P(22.0F);
-    const int closeInset = P(6.0F);
+    const int closeInset = P(8.0F);
     layout.closeRect = RectI{
         layout.cardRect.right - closeInset - closeExtent,
         layout.cardRect.top + closeInset,
@@ -366,8 +369,8 @@ struct PreviewLayout {
         layout.cardRect.top + closeInset + closeExtent,
     };
 
-    layout.cardRadius = 15.0F * s;
-    layout.thumbRadius = 9.0F * s;
+    layout.cardRadius = 20.0F * shaderDpi;  // matches DOCK_CORNER_RADIUS_PT
+    layout.thumbRadius = 11.0F * s;
 
     const int desiredCardLeft = monitorWorkArea.right - edgeMarginX - cardW;
     const int desiredCardTop = monitorWorkArea.bottom - edgeMarginY - cardH;
@@ -382,13 +385,20 @@ struct PreviewLayout {
     return layout;
 }
 
-// Layout of the lean annotation editor window and image-to-canvas coordinate mapping.
+// Layout of the lean Liquid Glass annotation editor window and image-to-canvas
+// coordinate mapping. Matches the dock's DOCK_SHADOW_MARGIN_PT (18pt) ring and
+// DOCK_CORNER_RADIUS_PT (20pt) squircle so the main dock's D3D12 Liquid Glass
+// shader aligns pixel-for-pixel with `panelRect`.
 struct EditorCanvasLayout {
     bool valid = false;
-    RectI windowRect{};   // screen coordinates of editor window
-    RectI toolbarRect{};  // client coordinates
-    RectI canvasRect{};   // client coordinates (dark matte area)
+    int shadowMargin = 0;
+    RectI windowRect{};   // screen coordinates of layered window (includes shadow ring)
+    RectI panelRect{};    // client coordinates of the Liquid Glass panel
+    RectI toolbarRect{};  // client coordinates inside panelRect
+    RectI canvasRect{};   // client coordinates inside panelRect
     RectI imageRect{};    // client coordinates where the screenshot is drawn
+    float panelRadius = 0.0F;
+    float imageRadius = 0.0F;
     float imageScale = 1.0F;
 };
 
@@ -399,19 +409,21 @@ struct EditorCanvasLayout {
         return layout;
     }
     const float s = std::max(0.75F, scale);
+    const float shaderDpi = std::max(s, 1.0F);
     auto P = [&](float pt) noexcept -> int { return static_cast<int>(std::lround(pt * s)); };
 
+    const int shadow = static_cast<int>(std::floor(18.0F * shaderDpi + 0.5F));
     const int toolbarH = P(54.0F);
-    const int canvasPad = P(18.0F);
-    const int minWinW = P(700.0F);
-    const int minWinH = P(360.0F);
-    const int maxWinW = std::max(minWinW,
-        static_cast<int>(std::lround(static_cast<float>(monitorWorkArea.Width()) * 0.86F)));
-    const int maxWinH = std::max(minWinH,
-        static_cast<int>(std::lround(static_cast<float>(monitorWorkArea.Height()) * 0.86F)));
+    const int canvasPad = P(16.0F);
+    const int minPanelW = P(700.0F);
+    const int minPanelH = P(360.0F);
+    const int maxPanelW = std::max(minPanelW,
+        static_cast<int>(std::lround(static_cast<float>(monitorWorkArea.Width()) * 0.84F)));
+    const int maxPanelH = std::max(minPanelH,
+        static_cast<int>(std::lround(static_cast<float>(monitorWorkArea.Height()) * 0.84F)));
 
-    const int maxImgW = std::max(64, maxWinW - canvasPad * 2);
-    const int maxImgH = std::max(64, maxWinH - toolbarH - canvasPad * 2);
+    const int maxImgW = std::max(64, maxPanelW - canvasPad * 2);
+    const int maxImgH = std::max(64, maxPanelH - toolbarH - canvasPad * 2);
 
     float imgScale = std::min(1.0F,
         std::min(static_cast<float>(maxImgW) / static_cast<float>(imageSize.width),
@@ -427,19 +439,30 @@ struct EditorCanvasLayout {
     const int drawW = std::max(1, static_cast<int>(std::lround(static_cast<float>(imageSize.width) * imgScale)));
     const int drawH = std::max(1, static_cast<int>(std::lround(static_cast<float>(imageSize.height) * imgScale)));
 
-    const int winW = std::clamp(drawW + canvasPad * 2, minWinW, maxWinW);
-    const int winH = std::clamp(toolbarH + drawH + canvasPad * 2, minWinH, maxWinH);
+    const int panelW = std::clamp(drawW + canvasPad * 2, minPanelW, maxPanelW);
+    const int panelH = std::clamp(toolbarH + drawH + canvasPad * 2, minPanelH, maxPanelH);
+    const int outerW = panelW + shadow * 2;
+    const int outerH = panelH + shadow * 2;
 
-    const int winLeft = monitorWorkArea.left + (monitorWorkArea.Width() - winW) / 2;
-    const int winTop = monitorWorkArea.top + (monitorWorkArea.Height() - winH) / 2;
+    const int panelScreenLeft = monitorWorkArea.left + (monitorWorkArea.Width() - panelW) / 2;
+    const int panelScreenTop = monitorWorkArea.top + (monitorWorkArea.Height() - panelH) / 2;
 
-    layout.windowRect = RectI{winLeft, winTop, winLeft + winW, winTop + winH};
-    layout.toolbarRect = RectI{0, 0, winW, toolbarH};
-    layout.canvasRect = RectI{0, toolbarH, winW, winH};
+    layout.shadowMargin = shadow;
+    layout.windowRect = RectI{
+        panelScreenLeft - shadow,
+        panelScreenTop - shadow,
+        panelScreenLeft - shadow + outerW,
+        panelScreenTop - shadow + outerH,
+    };
+    layout.panelRect = RectI{shadow, shadow, shadow + panelW, shadow + panelH};
+    layout.toolbarRect = RectI{shadow, shadow, shadow + panelW, shadow + toolbarH};
+    layout.canvasRect = RectI{shadow, shadow + toolbarH, shadow + panelW, shadow + panelH};
 
-    const int imgLeft = (winW - drawW) / 2;
-    const int imgTop = toolbarH + (winH - toolbarH - drawH) / 2;
+    const int imgLeft = layout.panelRect.left + (panelW - drawW) / 2;
+    const int imgTop = layout.toolbarRect.bottom + (panelH - toolbarH - drawH) / 2;
     layout.imageRect = RectI{imgLeft, imgTop, imgLeft + drawW, imgTop + drawH};
+    layout.panelRadius = 20.0F * shaderDpi;  // matches DOCK_CORNER_RADIUS_PT
+    layout.imageRadius = 10.0F * s;
     layout.imageScale = static_cast<float>(drawW) / static_cast<float>(imageSize.width);
     layout.valid = true;
     return layout;
@@ -1967,6 +1990,229 @@ inline void StrokeCircleBgra(uint8_t* pixels, int width, int height,
             }
         }
     }
+}
+
+// Blits an opaque BGRA image into `dstRect` of a premultiplied-BGRA layered
+// window with crisp anti-aliased rounded corners (SDF evaluated only in the 4 corners).
+inline void BlitRoundedBgraPremul(uint8_t* dst, int dstW, int dstH,
+    RectI dstRect, float radius, const uint8_t* src, int srcW, int srcH) noexcept {
+    if (dst == nullptr || src == nullptr || dstW <= 0 || dstH <= 0 ||
+        srcW <= 0 || srcH <= 0 || dstRect.Width() != srcW || dstRect.Height() != srcH) {
+        return;
+    }
+    const int corner = static_cast<int>(std::ceil(std::max(0.0F, radius)));
+    const int midStart = std::min(srcW, corner);
+    const int midEnd = std::max(midStart, srcW - corner);
+    for (int ty = 0; ty < srcH; ++ty) {
+        const int y = dstRect.top + ty;
+        if (y < 0 || y >= dstH) {
+            continue;
+        }
+        const uint8_t* srcRow = src + static_cast<size_t>(ty) * static_cast<size_t>(srcW) * 4U;
+        uint8_t* dstRow = dst + static_cast<size_t>(y) * static_cast<size_t>(dstW) * 4U;
+        const bool inVertCorner = corner > 0 && (ty < corner || ty >= srcH - corner);
+        if (!inVertCorner) {
+            const int x0 = std::max(0, dstRect.left);
+            const int x1 = std::min(dstW, dstRect.right);
+            if (x1 > x0) {
+                std::memcpy(dstRow + static_cast<size_t>(x0) * 4U,
+                    srcRow + static_cast<size_t>(x0 - dstRect.left) * 4U,
+                    static_cast<size_t>(x1 - x0) * 4U);
+            }
+            continue;
+        }
+        const float py = static_cast<float>(y) + 0.5F;
+        auto blendCornerRange = [&](int tx0, int tx1) noexcept {
+            for (int tx = tx0; tx < tx1; ++tx) {
+                const int x = dstRect.left + tx;
+                if (x < 0 || x >= dstW) {
+                    continue;
+                }
+                const float sdf = RoundedRectSdf(static_cast<float>(x) + 0.5F, py, dstRect, radius);
+                const float cov = std::clamp(0.5F - sdf, 0.0F, 1.0F);
+                if (cov > 0.001F) {
+                    const uint8_t* sp = srcRow + static_cast<size_t>(tx) * 4U;
+                    BlendPremulPixel(dstRow + static_cast<size_t>(x) * 4U, sp[2], sp[1], sp[0], cov);
+                }
+            }
+        };
+        blendCornerRange(0, midStart);
+        if (midEnd > midStart) {
+            const int x0 = std::max(0, dstRect.left + midStart);
+            const int x1 = std::min(dstW, dstRect.left + midEnd);
+            if (x1 > x0) {
+                std::memcpy(dstRow + static_cast<size_t>(x0) * 4U,
+                    srcRow + static_cast<size_t>(x0 - dstRect.left) * 4U,
+                    static_cast<size_t>(x1 - x0) * 4U);
+            }
+        }
+        blendCornerRange(midEnd, srcW);
+    }
+}
+
+// Fast CPU Liquid Glass fallback plate (used only if D3D12 hasn't finished
+// initializing yet) matching the dock's shadow margin, squircle, and specular rim.
+inline void RenderLiquidGlassFallback(uint8_t* dst, int w, int h,
+    RectI panelRect, float panelRadius, int shadowMargin, float scale) noexcept {
+    if (dst == nullptr || w <= 0 || h <= 0) {
+        return;
+    }
+    std::memset(dst, 0, static_cast<size_t>(w) * static_cast<size_t>(h) * 4U);
+    const float spread = static_cast<float>(std::max(1, shadowMargin));
+    const float shadowOffsetY = 6.0F * scale;
+    const int cornerBand = static_cast<int>(std::ceil(panelRadius)) + 1;
+    const int innerX0 = panelRect.left + cornerBand;
+    const int innerX1 = panelRect.right - cornerBand;
+    const int innerY0 = panelRect.top + cornerBand;
+    const int innerY1 = panelRect.bottom - cornerBand;
+    for (int y = 0; y < h; ++y) {
+        const float py = static_cast<float>(y) + 0.5F - shadowOffsetY;
+        const bool midRow = y >= innerY0 && y < innerY1;
+        uint8_t* row = dst + static_cast<size_t>(y) * static_cast<size_t>(w) * 4U;
+        for (int x = 0; x < w; ++x) {
+            if (midRow && x >= innerX0 && x < innerX1) {
+                x = innerX1 - 1;
+                continue;
+            }
+            const float d = RoundedRectSdf(static_cast<float>(x) + 0.5F, py, panelRect, panelRadius);
+            if (d > 0.0F && d < spread) {
+                const float norm = 1.0F - d / spread;
+                BlendPremulPixel(row + static_cast<size_t>(x) * 4U, 0, 0, 0,
+                    0.26F * norm * norm * norm);
+            }
+        }
+    }
+    FillRoundedRectBgra(dst, w, h, panelRect, panelRadius, {34, 36, 42, 224}, true);
+    StrokeRoundedRectBgra(dst, w, h, panelRect, panelRadius, std::max(1.0F, scale),
+        {255, 255, 255, 92}, true);
+}
+
+// Paints a small frosted Liquid Glass pill over an already-populated opaque
+// desktop buffer (e.g., the floating macOS capture mode bar on the overlay),
+// sampling and blurring `frozenDesktop` behind `pillRect` with vibrancy & rim.
+inline void PaintFrostedGlassPillOnDesktop(uint8_t* dst, const uint8_t* frozenDesktop,
+    int w, int h, RectI pillRect, float radius, float scale) noexcept {
+    if (dst == nullptr || frozenDesktop == nullptr || w <= 0 || h <= 0 || pillRect.Empty()) {
+        return;
+    }
+    const RectI c = ClampRectToBounds(pillRect, RectI{0, 0, w, h});
+    if (c.Empty()) {
+        return;
+    }
+    const int blurR = std::clamp(static_cast<int>(std::lround(7.0F * scale)), 4, 14);
+    const int padX0 = std::max(0, c.left - blurR);
+    const int padY0 = std::max(0, c.top - blurR);
+    const int padX1 = std::min(w, c.right + blurR);
+    const int padY1 = std::min(h, c.bottom + blurR);
+    const int pw = padX1 - padX0;
+    const int ph = padY1 - padY0;
+    if (pw <= 0 || ph <= 0) {
+        return;
+    }
+
+    thread_local std::vector<uint8_t> tmpA;
+    thread_local std::vector<uint8_t> tmpB;
+    const size_t nBytes = static_cast<size_t>(pw) * static_cast<size_t>(ph) * 4U;
+    if (tmpA.size() < nBytes) {
+        tmpA.resize(nBytes);
+        tmpB.resize(nBytes);
+    }
+    for (int y = 0; y < ph; ++y) {
+        std::memcpy(tmpA.data() + static_cast<size_t>(y) * static_cast<size_t>(pw) * 4U,
+            frozenDesktop + (static_cast<size_t>(padY0 + y) * static_cast<size_t>(w) +
+                static_cast<size_t>(padX0)) * 4U,
+            static_cast<size_t>(pw) * 4U);
+    }
+    // Two-pass separable box blur (approximates Gaussian frost cleanly on a small pill).
+    for (int pass = 0; pass < 2; ++pass) {
+        // Horizontal: tmpA -> tmpB
+        for (int y = 0; y < ph; ++y) {
+            const uint8_t* sRow = tmpA.data() + static_cast<size_t>(y) * static_cast<size_t>(pw) * 4U;
+            uint8_t* dRow = tmpB.data() + static_cast<size_t>(y) * static_cast<size_t>(pw) * 4U;
+            uint32_t sb = 0, sg = 0, sr = 0;
+            const int win = blurR * 2 + 1;
+            for (int k = -blurR; k <= blurR; ++k) {
+                const int sx = std::clamp(k, 0, pw - 1);
+                const uint8_t* p = sRow + static_cast<size_t>(sx) * 4U;
+                sb += p[0]; sg += p[1]; sr += p[2];
+            }
+            for (int x = 0; x < pw; ++x) {
+                uint8_t* dp = dRow + static_cast<size_t>(x) * 4U;
+                dp[0] = static_cast<uint8_t>(sb / static_cast<uint32_t>(win));
+                dp[1] = static_cast<uint8_t>(sg / static_cast<uint32_t>(win));
+                dp[2] = static_cast<uint8_t>(sr / static_cast<uint32_t>(win));
+                dp[3] = 255;
+                const int xOut = std::clamp(x - blurR, 0, pw - 1);
+                const int xIn = std::clamp(x + blurR + 1, 0, pw - 1);
+                const uint8_t* pOut = sRow + static_cast<size_t>(xOut) * 4U;
+                const uint8_t* pIn = sRow + static_cast<size_t>(xIn) * 4U;
+                sb = sb + pIn[0] - pOut[0];
+                sg = sg + pIn[1] - pOut[1];
+                sr = sr + pIn[2] - pOut[2];
+            }
+        }
+        // Vertical: tmpB -> tmpA
+        const int win = blurR * 2 + 1;
+        for (int x = 0; x < pw; ++x) {
+            uint32_t sb = 0, sg = 0, sr = 0;
+            for (int k = -blurR; k <= blurR; ++k) {
+                const int sy = std::clamp(k, 0, ph - 1);
+                const uint8_t* p = tmpB.data() + (static_cast<size_t>(sy) * static_cast<size_t>(pw) +
+                    static_cast<size_t>(x)) * 4U;
+                sb += p[0]; sg += p[1]; sr += p[2];
+            }
+            for (int y = 0; y < ph; ++y) {
+                uint8_t* dp = tmpA.data() + (static_cast<size_t>(y) * static_cast<size_t>(pw) +
+                    static_cast<size_t>(x)) * 4U;
+                dp[0] = static_cast<uint8_t>(sb / static_cast<uint32_t>(win));
+                dp[1] = static_cast<uint8_t>(sg / static_cast<uint32_t>(win));
+                dp[2] = static_cast<uint8_t>(sr / static_cast<uint32_t>(win));
+                dp[3] = 255;
+                const int yOut = std::clamp(y - blurR, 0, ph - 1);
+                const int yIn = std::clamp(y + blurR + 1, 0, ph - 1);
+                const uint8_t* pOut = tmpB.data() + (static_cast<size_t>(yOut) * static_cast<size_t>(pw) +
+                    static_cast<size_t>(x)) * 4U;
+                const uint8_t* pIn = tmpB.data() + (static_cast<size_t>(yIn) * static_cast<size_t>(pw) +
+                    static_cast<size_t>(x)) * 4U;
+                sb = sb + pIn[0] - pOut[0];
+                sg = sg + pIn[1] - pOut[1];
+                sr = sr + pIn[2] - pOut[2];
+            }
+        }
+    }
+
+    // Apply macOS 26 dark Liquid Glass vibrancy + tone map + diagonal specular rim.
+    for (int y = c.top; y < c.bottom; ++y) {
+        const float py = static_cast<float>(y) + 0.5F;
+        const uint8_t* bRow = tmpA.data() + static_cast<size_t>(y - padY0) * static_cast<size_t>(pw) * 4U;
+        uint8_t* dRow = dst + static_cast<size_t>(y) * static_cast<size_t>(w) * 4U;
+        for (int x = c.left; x < c.right; ++x) {
+            const float px = static_cast<float>(x) + 0.5F;
+            const float sdf = RoundedRectSdf(px, py, pillRect, radius);
+            const float cov = std::clamp(0.5F - sdf, 0.0F, 1.0F);
+            if (cov <= 0.001F) {
+                continue;
+            }
+            const uint8_t* bp = bRow + static_cast<size_t>(x - padX0) * 4U;
+            const float bf = static_cast<float>(bp[0]) / 255.0F;
+            const float gf = static_cast<float>(bp[1]) / 255.0F;
+            const float rf = static_cast<float>(bp[2]) / 255.0F;
+            const float luma = 0.2126F * rf + 0.7152F * gf + 0.0722F * bf;
+            // Vibrancy (4/3) + macOS dark glass tone map (0.05..0.68) + subtle 6% white veil.
+            const float vr = std::clamp(luma + (rf - luma) * 1.333F, 0.0F, 1.0F);
+            const float vg = std::clamp(luma + (gf - luma) * 1.333F, 0.0F, 1.0F);
+            const float vb = std::clamp(luma + (bf - luma) * 1.333F, 0.0F, 1.0F);
+            const float mr = std::clamp((0.05F + 0.58F * vr) * 0.94F + 0.06F, 0.0F, 1.0F);
+            const float mg = std::clamp((0.05F + 0.58F * vg) * 0.94F + 0.06F, 0.0F, 1.0F);
+            const float mb = std::clamp((0.05F + 0.58F * vb) * 0.94F + 0.06F, 0.0F, 1.0F);
+            BlendBgraPixel(dRow + static_cast<size_t>(x) * 4U,
+                static_cast<uint8_t>(std::lround(mr * 255.0F)),
+                static_cast<uint8_t>(std::lround(mg * 255.0F)),
+                static_cast<uint8_t>(std::lround(mb * 255.0F)), cov);
+        }
+    }
+    StrokeRoundedRectBgra(dst, w, h, pillRect, radius, std::max(1.0F, scale),
+        {255, 255, 255, 115}, false);
 }
 
 }  // namespace screenshot

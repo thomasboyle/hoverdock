@@ -179,6 +179,12 @@ public:
     // Corner radius (device px) for the next panel bake only; 0 keeps
     // DOCK_CORNER_RADIUS_PT. Consumed at bake start like the CC shapes.
     void SetPanelCornerRadius(float radiusPx) noexcept { m_panelCornerRadiusPx = radiusPx; }
+    // Opt the next BakeGlassPanel call into the exact macOS 26 Tahoe Liquid Glass
+    // shader used by the main dock (consumed at bake start).
+    void SetPanelMacosLiquidGlass(bool enabled) noexcept { m_panelMacosLiquidGlass = enabled; }
+    // Adaptive ink choice (true = dark #212224 ink on bright glass, false = light
+    // #F5F5F7 ink on dark glass) computed from the last BakeGlassPanel backdrop.
+    [[nodiscard]] bool LastPanelUsesDarkInk() const noexcept { return m_lastPanelDarkInk; }
     // Estimated face luminance per shape from the last CC bake (drives ink choice).
     [[nodiscard]] const std::vector<float>& CcFaceLuma() const noexcept { return m_ccFaceLuma; }
     void CancelLiveGlassPanelBake() noexcept;
@@ -451,6 +457,8 @@ private:
     bool m_panelBakePending = false;
     std::vector<CcShapeDesc> m_ccShapes;
     float m_panelCornerRadiusPx = 0.0F;
+    bool m_panelMacosLiquidGlass = false;
+    bool m_lastPanelDarkInk = false;
     std::vector<float> m_ccFaceLuma;
     bool UploadCcShapes(UINT width, UINT height, float dpiScale, bool liquidGlass,
         D3D12_RECT& outHalfHScissor, D3D12_RECT& outHalfVScissor) noexcept;

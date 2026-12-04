@@ -110,6 +110,10 @@ void Dock27Shape(float2 pixel, float2 outputSize, float dpi,
     halfSize = max(outputSize * 0.5 - float2(marginPx + insetX, marginPx), float2(1.0, 1.0));
     iconS = 2.0 * halfSize.y / kDock27HeightS;
     cornerRadius = max(min(kDock27CornerS * iconS, min(halfSize.x, halfSize.y)), 1.0);
+    if (FxEnabled(scene1.x, (float)DOCK_FX_PANEL) > 0.5 && scene3.y > 0.0)
+    {
+        cornerRadius = max(min(scene3.y, min(halfSize.x, halfSize.y)), 1.0);
+    }
     distance = SdSquircleRectN(pixel - outputSize * 0.5, halfSize, cornerRadius, kDock27CornerN, nrm);
 }
 
@@ -190,10 +194,11 @@ bool SpotlightPanel()
     return FxEnabled(scene1.x, (float)DOCK_FX_PANEL) > 0.5 && FxEnabled(scene1.x, (float)DOCK_FX_SPOTLIGHT) > 0.5;
 }
 
-// Dock bar: macOS 26 (Tahoe) Liquid Glass dock replica (scene3.z > 0.5).
+// Dock bar (and panels opting in via SetPanelMacosLiquidGlass): macOS 26 (Tahoe)
+// Liquid Glass dock material (scene3.z > 0.5).
 bool MacosLiquidGlassDock()
 {
-    return FxEnabled(scene1.x, (float)DOCK_FX_PANEL) < 0.5 && scene3.z > 0.5;
+    return scene3.z > 0.5;
 }
 
 // Bevel (lens band) width. Context panels refract as one full-face slab. The

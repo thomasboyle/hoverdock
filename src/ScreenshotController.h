@@ -14,15 +14,23 @@
 #include <Windows.h>
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
 class ScreenshotController {
 public:
+    // Callback supplied by DockApp to bake the main dock's D3D12 Liquid Glass
+    // shader directly into a premultiplied-BGRA buffer for `screenRect`.
+    using GlassBakeFn = std::function<bool(const RECT& screenRect, float cornerRadiusPx,
+        float dpiScale, HWND excludeWindow, std::vector<uint8_t>& outBgra, bool& outDarkInk)>;
+
     ScreenshotController() = default;
     ~ScreenshotController();
     ScreenshotController(const ScreenshotController&) = delete;
     ScreenshotController& operator=(const ScreenshotController&) = delete;
+
+    void SetGlassBaker(GlassBakeFn baker) { m_glassBaker = std::move(baker); }
 
     // Toggles the selection overlay (starts a new capture if idle; cancels if
     // the selection overlay is already open).
@@ -134,6 +142,7 @@ private:
     // ---- Lean markup editor ----
     void OpenEditor();
     void CloseEditor() noexcept;
+    void BakeEditorGlass();
     void RebuildEditorCommittedCache();
     void RebuildEditorToolbarHits();
     [[nodiscard]] EditorHit HitTestEditorToolbar(int x, int y) const noexcept;
@@ -144,6 +153,7 @@ private:
 
     HWND m_ownerWindow = nullptr;
     HINSTANCE m_instance = nullptr;
+    GlassBakeFn m_glassBaker;
     CachedFont m_uiFont;
 
     // Virtual desktop capture state (active only while overlay is open).
@@ -187,6 +197,8 @@ private:
     DibSurface m_previewSurface;
     screenshot::PreviewLayout m_previewLayout{};
     float m_previewScale = 1.0F;
+    std::vector<uint8_t> m_previewGlassBg;
+    bool m_previewDarkInk = false;
     std::vector<uint8_t> m_previewThumbPixels;
     bool m_previewHovered = false;
     bool m_previewCloseHovered = false;
@@ -201,6 +213,8 @@ private:
     DibSurface m_editorSurface;
     screenshot::EditorCanvasLayout m_editorLayout{};
     float m_editorScale = 1.0F;
+    std::vector<uint8_t> m_editorGlassBg;
+    bool m_editorDarkInk = false;
     screenshot::AnnotationDocument m_doc;
     std::vector<uint8_t> m_editorCommittedScaled;
     std::vector<uint8_t> m_editorLiveScaled;

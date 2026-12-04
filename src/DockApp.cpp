@@ -17132,6 +17132,26 @@ void DockApp::NoteCursorMonitorForSearchHotkey(POINT cursor) noexcept {
 }
 
 void DockApp::StartScreenshotHotkey() {
+    m_screenshot.SetGlassBaker(
+        [this](const RECT& screenRect, float cornerRadiusPx, float dpiScale,
+            HWND excludeWindow, std::vector<uint8_t>& outBgra, bool& outDarkInk) -> bool {
+            const LONG width = screenRect.right - screenRect.left;
+            const LONG height = screenRect.bottom - screenRect.top;
+            if (!m_rendererInitialized || width <= 0 || height <= 0) {
+                return false;
+            }
+            m_renderer.SetCcShapes({});
+            m_renderer.SetPanelCornerRadius(cornerRadiusPx);
+            m_renderer.SetPanelMacosLiquidGlass(m_config.MacosLiquidGlass());
+            if (!m_renderer.BakeGlassPanel(screenRect, static_cast<UINT>(width),
+                    static_cast<UINT>(height), PackPopupGlassFxFlags(true, true, false),
+                    1.0F, dpiScale, excludeWindow, m_settingsWindow, m_overflowWindow,
+                    false, outBgra)) {
+                return false;
+            }
+            outDarkInk = m_renderer.LastPanelUsesDarkInk();
+            return true;
+        });
     if (!m_config.ScreenshotHotkey()) {
         return;
     }

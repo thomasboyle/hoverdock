@@ -13,13 +13,6 @@
 #include <cstring>
 #include <string>
 
-#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
-#define DWMWA_WINDOW_CORNER_PREFERENCE 33
-#endif
-#ifndef DWMWA_BORDER_COLOR
-#define DWMWA_BORDER_COLOR 34
-#endif
-
 namespace {
 
 using namespace screenshot;
@@ -37,11 +30,8 @@ constexpr double kCopiedToastDurationSec = 1.4;
 
 constexpr ColorRgba kAccentBlue{10, 132, 255, 255};
 constexpr ColorRgba kSuccessGreen{52, 199, 89, 255};
-constexpr ColorRgba kGlassBg{26, 28, 34, 232};
-constexpr ColorRgba kEditorToolbarBg{28, 30, 36, 255};
-constexpr ColorRgba kEditorCanvasBg{18, 19, 23, 255};
 constexpr ColorRgba kInkWhite{245, 245, 247, 255};
-constexpr ColorRgba kInkMuted{155, 160, 170, 255};
+constexpr ColorRgba kInkDark{33, 34, 36, 255};
 
 template <typename T>
 class LocalComPtr {
@@ -235,7 +225,8 @@ void DrawIconClose(uint8_t* px, int w, int h, float cx, float cy, float radius, 
         thickness, col, premultiplied);
 }
 
-void DrawIconPencil(uint8_t* px, int w, int h, float cx, float cy, float s, ColorRgba col) noexcept {
+void DrawIconPencil(uint8_t* px, int w, int h, float cx, float cy, float s, ColorRgba col,
+    bool premultiplied = false) noexcept {
     const float t = std::max(0.85F, 0.9F * s);
     // Diagonal pen body from bottom-left tip to top-right eraser.
     const PointF tip{cx - 6.5F * s, cy + 6.5F * s};
@@ -243,16 +234,17 @@ void DrawIconPencil(uint8_t* px, int w, int h, float cx, float cy, float s, Colo
     const PointF shoulderB{cx - 2.2F * s, cy + 5.2F * s};
     const PointF topA{cx + 2.8F * s, cy - 5.8F * s};
     const PointF topB{cx + 5.8F * s, cy - 2.8F * s};
-    DrawCapsuleBgra(px, w, h, tip, shoulderA, t, col);
-    DrawCapsuleBgra(px, w, h, tip, shoulderB, t, col);
-    DrawCapsuleBgra(px, w, h, shoulderA, topA, t, col);
-    DrawCapsuleBgra(px, w, h, shoulderB, topB, t, col);
-    DrawCapsuleBgra(px, w, h, topA, topB, t, col);
+    DrawCapsuleBgra(px, w, h, tip, shoulderA, t, col, premultiplied);
+    DrawCapsuleBgra(px, w, h, tip, shoulderB, t, col, premultiplied);
+    DrawCapsuleBgra(px, w, h, shoulderA, topA, t, col, premultiplied);
+    DrawCapsuleBgra(px, w, h, shoulderB, topB, t, col, premultiplied);
+    DrawCapsuleBgra(px, w, h, topA, topB, t, col, premultiplied);
     // Nib collar line.
-    DrawCapsuleBgra(px, w, h, shoulderA, shoulderB, t * 0.8F, col);
+    DrawCapsuleBgra(px, w, h, shoulderA, shoulderB, t * 0.8F, col, premultiplied);
 }
 
-void DrawIconRedact(uint8_t* px, int w, int h, float cx, float cy, float s, ColorRgba col) noexcept {
+void DrawIconRedact(uint8_t* px, int w, int h, float cx, float cy, float s, ColorRgba col,
+    bool premultiplied = false) noexcept {
     // 3x3 mosaic / censor block icon (immediately recognizable as Redact).
     const int cell = std::max(3, ScaledInt(4.2F, s));
     const int gap = std::max(1, ScaledInt(1.3F, s));
@@ -264,7 +256,7 @@ void DrawIconRedact(uint8_t* px, int w, int h, float cx, float cy, float s, Colo
             const bool strong = ((gx + gy) % 2) == 0;
             ColorRgba c = col;
             if (!strong) {
-                c.a = static_cast<uint8_t>(static_cast<unsigned>(col.a) * 95U / 255U);
+                c.a = static_cast<uint8_t>(static_cast<unsigned>(col.a) * 110U / 255U);
             }
             const RectI r{
                 x0 + gx * (cell + gap),
@@ -272,60 +264,67 @@ void DrawIconRedact(uint8_t* px, int w, int h, float cx, float cy, float s, Colo
                 x0 + gx * (cell + gap) + cell,
                 y0 + gy * (cell + gap) + cell,
             };
-            FillRoundedRectBgra(px, w, h, r, 1.0F * s, c);
+            FillRoundedRectBgra(px, w, h, r, 1.0F * s, c, premultiplied);
         }
     }
 }
 
 void DrawIconUndoRedo(uint8_t* px, int w, int h, float cx, float cy, float s, ColorRgba col,
-    bool redo) noexcept {
+    bool redo, bool premultiplied = false) noexcept {
     const float dir = redo ? 1.0F : -1.0F;
     const float t = std::max(0.85F, 0.9F * s);
     // Arrow head at top-left (undo) or top-right (redo).
     const PointF head{cx + dir * 5.8F * s, cy - 2.6F * s};
-    DrawCapsuleBgra(px, w, h, head, {head.x - dir * 3.4F * s, head.y - 3.0F * s}, t, col);
-    DrawCapsuleBgra(px, w, h, head, {head.x - dir * 3.4F * s, head.y + 3.0F * s}, t, col);
+    DrawCapsuleBgra(px, w, h, head, {head.x - dir * 3.4F * s, head.y - 3.0F * s}, t, col, premultiplied);
+    DrawCapsuleBgra(px, w, h, head, {head.x - dir * 3.4F * s, head.y + 3.0F * s}, t, col, premultiplied);
     // Curved shaft across and down.
     const PointF mid{cx - dir * 2.2F * s, cy - 2.6F * s};
     const PointF arc{cx - dir * 5.6F * s, cy + 0.8F * s};
     const PointF tail{cx - dir * 2.0F * s, cy + 4.8F * s};
     const PointF end{cx + dir * 3.6F * s, cy + 4.8F * s};
-    DrawCapsuleBgra(px, w, h, head, mid, t, col);
-    DrawCapsuleBgra(px, w, h, mid, arc, t, col);
-    DrawCapsuleBgra(px, w, h, arc, tail, t, col);
-    DrawCapsuleBgra(px, w, h, tail, end, t, col);
+    DrawCapsuleBgra(px, w, h, head, mid, t, col, premultiplied);
+    DrawCapsuleBgra(px, w, h, mid, arc, t, col, premultiplied);
+    DrawCapsuleBgra(px, w, h, arc, tail, t, col, premultiplied);
+    DrawCapsuleBgra(px, w, h, tail, end, t, col, premultiplied);
 }
 
-void DrawIconCopy(uint8_t* px, int w, int h, float cx, float cy, float s, ColorRgba col) noexcept {
+void DrawIconCopy(uint8_t* px, int w, int h, float cx, float cy, float s, ColorRgba col,
+    bool premultiplied = false) noexcept {
     const float stroke = std::max(1.2F, 1.35F * s);
+    const float halfT = stroke * 0.5F;
     const int box = ScaledInt(9.0F, s);
-    const int off = ScaledInt(2.6F, s);
+    const int off = ScaledInt(2.8F, s);
     const RectI front{
         static_cast<int>(cx) - box / 2 + off / 2,
         static_cast<int>(cy) - box / 2 + off / 2,
         static_cast<int>(cx) + box / 2 + off / 2,
         static_cast<int>(cy) + box / 2 + off / 2,
     };
-    const RectI back{front.left - off, front.top - off, front.right - off, front.bottom - off};
+    // Open top-left back sheet (transparent interior so Liquid Glass shows cleanly through).
     ColorRgba backCol = col;
-    backCol.a = static_cast<uint8_t>(static_cast<unsigned>(col.a) * 165U / 255U);
-    StrokeRoundedRectBgra(px, w, h, back, 2.0F * s, stroke, backCol);
-    FillRoundedRectBgra(px, w, h, front, 2.0F * s, kEditorToolbarBg);
-    StrokeRoundedRectBgra(px, w, h, front, 2.0F * s, stroke, col);
+    backCol.a = static_cast<uint8_t>(static_cast<unsigned>(col.a) * 185U / 255U);
+    const float bx0 = static_cast<float>(front.left - off) + 0.5F;
+    const float by0 = static_cast<float>(front.top - off) + 0.5F;
+    const float bx1 = static_cast<float>(front.right - off) - 1.0F;
+    const float by1 = static_cast<float>(front.bottom - off) - 1.0F;
+    DrawCapsuleBgra(px, w, h, {bx0, by0}, {bx1, by0}, halfT, backCol, premultiplied);
+    DrawCapsuleBgra(px, w, h, {bx0, by0}, {bx0, by1}, halfT, backCol, premultiplied);
+    StrokeRoundedRectBgra(px, w, h, front, 2.0F * s, stroke, col, premultiplied);
 }
 
-void DrawIconSave(uint8_t* px, int w, int h, float cx, float cy, float s, ColorRgba col) noexcept {
+void DrawIconSave(uint8_t* px, int w, int h, float cx, float cy, float s, ColorRgba col,
+    bool premultiplied = false) noexcept {
     const float t = std::max(0.85F, 0.9F * s);
     // Down arrow into tray.
-    DrawCapsuleBgra(px, w, h, {cx, cy - 6.0F * s}, {cx, cy + 2.2F * s}, t, col);
-    DrawCapsuleBgra(px, w, h, {cx - 3.4F * s, cy - 1.0F * s}, {cx, cy + 2.4F * s}, t, col);
-    DrawCapsuleBgra(px, w, h, {cx + 3.4F * s, cy - 1.0F * s}, {cx, cy + 2.4F * s}, t, col);
+    DrawCapsuleBgra(px, w, h, {cx, cy - 6.0F * s}, {cx, cy + 2.2F * s}, t, col, premultiplied);
+    DrawCapsuleBgra(px, w, h, {cx - 3.4F * s, cy - 1.0F * s}, {cx, cy + 2.4F * s}, t, col, premultiplied);
+    DrawCapsuleBgra(px, w, h, {cx + 3.4F * s, cy - 1.0F * s}, {cx, cy + 2.4F * s}, t, col, premultiplied);
     // Tray bottom + side lips.
     const float trayY = cy + 5.8F * s;
     const float trayW = 6.2F * s;
-    DrawCapsuleBgra(px, w, h, {cx - trayW, trayY - 2.6F * s}, {cx - trayW, trayY}, t, col);
-    DrawCapsuleBgra(px, w, h, {cx - trayW, trayY}, {cx + trayW, trayY}, t, col);
-    DrawCapsuleBgra(px, w, h, {cx + trayW, trayY}, {cx + trayW, trayY - 2.6F * s}, t, col);
+    DrawCapsuleBgra(px, w, h, {cx - trayW, trayY - 2.6F * s}, {cx - trayW, trayY}, t, col, premultiplied);
+    DrawCapsuleBgra(px, w, h, {cx - trayW, trayY}, {cx + trayW, trayY}, t, col, premultiplied);
+    DrawCapsuleBgra(px, w, h, {cx + trayW, trayY}, {cx + trayW, trayY - 2.6F * s}, t, col, premultiplied);
 }
 
 void DrawIconCheck(uint8_t* px, int w, int h, float cx, float cy, float s, ColorRgba col,
@@ -456,16 +455,6 @@ std::wstring DefaultScreenshotsDirectory() {
     dir += L"Screenshots";
     CreateDirectoryW(dir.c_str(), nullptr);
     return dir;
-}
-
-void ApplyRoundedWin11Corners(HWND hwnd) noexcept {
-    if (hwnd == nullptr) {
-        return;
-    }
-    const DWORD pref = 2U;  // DWMWCP_ROUND
-    static_cast<void>(DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref, sizeof(pref)));
-    const COLORREF border = RGB(62, 66, 78);
-    static_cast<void>(DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border, sizeof(border)));
 }
 
 }  // namespace
@@ -1175,9 +1164,8 @@ void ScreenshotController::PaintOverlay() {
             restoreScrimRect(toolbarBounds);
         }
         FillRoundedRectBgra(dst, m_virtualW, m_virtualH, shadowRect, barRadius + 2.0F * s, {0, 0, 0, 95});
-        FillRoundedRectBgra(dst, m_virtualW, m_virtualH, m_toolbarRect, barRadius, kGlassBg);
-        StrokeRoundedRectBgra(dst, m_virtualW, m_virtualH, m_toolbarRect, barRadius, 1.0F,
-            {255, 255, 255, 58});
+        PaintFrostedGlassPillOnDesktop(dst, m_overlayFrozen.data(), m_virtualW, m_virtualH,
+            m_toolbarRect, barRadius, s);
 
         const OverlayButton ids[4] = {
             OverlayButton::Area, OverlayButton::Window, OverlayButton::FullScreen, OverlayButton::Close};
@@ -1525,6 +1513,21 @@ void ScreenshotController::OpenPreview(HMONITOR targetMonitor) {
     m_previewThumbPixels.resize(static_cast<size_t>(tw) * static_cast<size_t>(th) * 4U);
     ScaleBgra(m_capturedPixels.data(), m_capturedW, m_capturedH, m_previewThumbPixels.data(), tw, th);
 
+    // Bake the main dock's real D3D12 Liquid Glass directly behind the preview
+    // before showing the window so the backdrop capture is completely clean.
+    m_previewGlassBg.clear();
+    m_previewDarkInk = false;
+    if (m_glassBaker) {
+        const RECT screenRect{
+            m_previewLayout.outerLeft,
+            m_previewLayout.outerTop,
+            m_previewLayout.outerLeft + m_previewLayout.outerWidth,
+            m_previewLayout.outerTop + m_previewLayout.outerHeight,
+        };
+        static_cast<void>(m_glassBaker(screenRect, m_previewLayout.cardRadius, m_previewScale,
+            nullptr, m_previewGlassBg, m_previewDarkInk));
+    }
+
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = &ScreenshotController::PreviewWndProc;
@@ -1568,6 +1571,8 @@ void ScreenshotController::ClosePreview() noexcept {
         m_previewWindow = nullptr;
     }
     ReleaseDibSurface(m_previewSurface);
+    m_previewGlassBg.clear();
+    m_previewDarkInk = false;
     m_previewThumbPixels.clear();
     m_previewHovered = false;
     m_previewCloseHovered = false;
@@ -1591,97 +1596,39 @@ void ScreenshotController::RenderPreviewSurface() {
     const int w = m_previewLayout.outerWidth;
     const int h = m_previewLayout.outerHeight;
     uint8_t* dst = m_previewSurface.bits;
-    std::memset(dst, 0, static_cast<size_t>(w) * static_cast<size_t>(h) * 4U);
+    const size_t totalBytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4U;
 
     const float s = m_previewScale;
     const RectI& card = m_previewLayout.cardRect;
     const RectI& thumb = m_previewLayout.thumbRect;
 
-    // 1. Soft drop shadow around the rounded glass card (only outer shadow ring;
-    //    skip interior where the opaque glass card overwrites it).
-    const float shadowSpread = static_cast<float>(m_previewLayout.shadowMargin);
-    const float shadowOffsetY = 4.0F * s;
-    const int cornerBand = static_cast<int>(std::ceil(m_previewLayout.cardRadius)) + 1;
-    const int innerX0 = card.left + cornerBand;
-    const int innerX1 = card.right - cornerBand;
-    const int innerY0 = card.top + cornerBand;
-    const int innerY1 = card.bottom - cornerBand;
-    for (int y = 0; y < h; ++y) {
-        const float py = static_cast<float>(y) + 0.5F - shadowOffsetY;
-        const bool midRow = y >= innerY0 && y < innerY1;
-        uint8_t* row = dst + static_cast<size_t>(y) * static_cast<size_t>(w) * 4U;
-        for (int x = 0; x < w; ++x) {
-            if (midRow && x >= innerX0 && x < innerX1) {
-                x = innerX1 - 1;
-                continue;
-            }
-            const float px = static_cast<float>(x) + 0.5F;
-            const float d = RoundedRectSdf(px, py, card, m_previewLayout.cardRadius);
-            if (d > 0.0F && d < shadowSpread) {
-                const float norm = 1.0F - d / shadowSpread;
-                const float alpha = 0.36F * norm * norm * norm;
-                BlendPremulPixel(row + static_cast<size_t>(x) * 4U, 0, 0, 0, alpha);
-            }
-        }
+    // 1. Start from the main dock's real D3D12 Liquid Glass plate (including
+    //    real desktop refraction, blur, vibrancy, diagonal specular rim, and
+    //    drop shadow), falling back cleanly only if D3D12 is not yet ready.
+    if (m_previewGlassBg.size() == totalBytes) {
+        std::memcpy(dst, m_previewGlassBg.data(), totalBytes);
+    } else {
+        RenderLiquidGlassFallback(dst, w, h, card, m_previewLayout.cardRadius,
+            m_previewLayout.shadowMargin, s);
     }
 
-    // 2. Dark Liquid Glass squircle card + subtle specular rim.
-    FillRoundedRectBgra(dst, w, h, card, m_previewLayout.cardRadius, {26, 28, 34, 240}, true);
-
-    // 3. Rounded aspect-fitted screenshot thumbnail (SDF only in 4 corners).
+    // 2. Rounded aspect-fitted screenshot thumbnail framed by the Liquid Glass bezel.
     const int tw = thumb.Width();
     const int th = thumb.Height();
     if (m_previewThumbPixels.size() >= static_cast<size_t>(tw) * static_cast<size_t>(th) * 4U) {
-        const int tCorner = static_cast<int>(std::ceil(m_previewLayout.thumbRadius));
-        for (int ty = 0; ty < th; ++ty) {
-            const int y = thumb.top + ty;
-            const bool inVertCorner = ty < tCorner || ty >= th - tCorner;
-            const float py = static_cast<float>(y) + 0.5F;
-            const uint8_t* srcRow = m_previewThumbPixels.data() +
-                static_cast<size_t>(ty) * static_cast<size_t>(tw) * 4U;
-            uint8_t* dstRow = dst + static_cast<size_t>(y) * static_cast<size_t>(w) * 4U;
-            if (!inVertCorner) {
-                std::memcpy(dstRow + static_cast<size_t>(thumb.left) * 4U, srcRow,
-                    static_cast<size_t>(tw) * 4U);
-                continue;
-            }
-            const int midStart = std::min(tw, tCorner);
-            const int midEnd = std::max(midStart, tw - tCorner);
-            for (int tx = 0; tx < midStart; ++tx) {
-                const int x = thumb.left + tx;
-                const float sdf = RoundedRectSdf(static_cast<float>(x) + 0.5F, py, thumb,
-                    m_previewLayout.thumbRadius);
-                const float cov = std::clamp(0.5F - sdf, 0.0F, 1.0F);
-                if (cov > 0.001F) {
-                    const uint8_t* sp = srcRow + static_cast<size_t>(tx) * 4U;
-                    BlendPremulPixel(dstRow + static_cast<size_t>(x) * 4U, sp[2], sp[1], sp[0], cov);
-                }
-            }
-            if (midEnd > midStart) {
-                std::memcpy(dstRow + static_cast<size_t>(thumb.left + midStart) * 4U,
-                    srcRow + static_cast<size_t>(midStart) * 4U,
-                    static_cast<size_t>(midEnd - midStart) * 4U);
-            }
-            for (int tx = midEnd; tx < tw; ++tx) {
-                const int x = thumb.left + tx;
-                const float sdf = RoundedRectSdf(static_cast<float>(x) + 0.5F, py, thumb,
-                    m_previewLayout.thumbRadius);
-                const float cov = std::clamp(0.5F - sdf, 0.0F, 1.0F);
-                if (cov > 0.001F) {
-                    const uint8_t* sp = srcRow + static_cast<size_t>(tx) * 4U;
-                    BlendPremulPixel(dstRow + static_cast<size_t>(x) * 4U, sp[2], sp[1], sp[0], cov);
-                }
-            }
-        }
+        BlitRoundedBgraPremul(dst, w, h, thumb, m_previewLayout.thumbRadius,
+            m_previewThumbPixels.data(), tw, th);
     }
     StrokeRoundedRectBgra(dst, w, h, thumb, m_previewLayout.thumbRadius, 1.0F,
-        {255, 255, 255, 36}, true);
+        m_previewDarkInk ? ColorRgba{0, 0, 0, 38} : ColorRgba{255, 255, 255, 48}, true);
 
-    // 4. Crisp outer glass rim (brightens slightly on hover to invite clicking).
-    StrokeRoundedRectBgra(dst, w, h, card, m_previewLayout.cardRadius, 1.2F,
-        m_previewHovered ? ColorRgba{255, 255, 255, 118} : ColorRgba{255, 255, 255, 68}, true);
+    // 3. Subtle extra rim gleam on hover to invite clicking into Markup.
+    if (m_previewHovered) {
+        StrokeRoundedRectBgra(dst, w, h, card, m_previewLayout.cardRadius, std::max(1.2F, 1.25F * s),
+            {255, 255, 255, 110}, true);
+    }
 
-    // 5. Subtle "Copied" badge pill in bottom-left of the thumbnail.
+    // 4. Subtle "Copied" / "Markup" glass badge pill in bottom-left of the thumbnail.
     const int badgeW = ScaledInt(m_previewHovered ? 72.0F : 68.0F, s);
     const int badgeH = ScaledInt(22.0F, s);
     const int badgeInset = ScaledInt(7.0F, s);
@@ -1692,8 +1639,8 @@ void ScreenshotController::RenderPreviewSurface() {
         thumb.bottom - badgeInset,
     };
     if (badgeRect.right <= thumb.right - badgeInset && badgeRect.top >= thumb.top + badgeInset) {
-        FillRoundedRectBgra(dst, w, h, badgeRect, 11.0F * s, {18, 20, 26, 218}, true);
-        StrokeRoundedRectBgra(dst, w, h, badgeRect, 11.0F * s, 1.0F, {255, 255, 255, 48}, true);
+        FillRoundedRectBgra(dst, w, h, badgeRect, 11.0F * s, {20, 22, 28, 206}, true);
+        StrokeRoundedRectBgra(dst, w, h, badgeRect, 11.0F * s, 1.0F, {255, 255, 255, 72}, true);
         const float dotCx = static_cast<float>(badgeRect.left) + 11.0F * s;
         const float dotCy = 0.5F * static_cast<float>(badgeRect.top + badgeRect.bottom);
         FillCircleBgra(dst, w, h, dotCx, dotCy, 3.4F * s,
@@ -1706,15 +1653,15 @@ void ScreenshotController::RenderPreviewSurface() {
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, true);
     }
 
-    // 6. Hover close button in top-right corner of the card.
+    // 5. Hover close button in top-right corner of the card.
     if (m_previewHovered) {
         const RectI& cr = m_previewLayout.closeRect;
         const float cx = 0.5F * static_cast<float>(cr.left + cr.right);
         const float cy = 0.5F * static_cast<float>(cr.top + cr.bottom);
         const float r = 0.5F * static_cast<float>(cr.Width());
         FillCircleBgra(dst, w, h, cx, cy, r,
-            m_previewCloseHovered ? ColorRgba{225, 62, 54, 240} : ColorRgba{22, 24, 30, 224}, true);
-        StrokeCircleBgra(dst, w, h, cx, cy, r - 0.5F, 1.0F, {255, 255, 255, 76}, true);
+            m_previewCloseHovered ? ColorRgba{225, 62, 54, 240} : ColorRgba{24, 26, 32, 212}, true);
+        StrokeCircleBgra(dst, w, h, cx, cy, r - 0.5F, 1.0F, {255, 255, 255, 92}, true);
         DrawIconClose(dst, w, h, cx, cy, 4.0F * s, std::max(0.8F, 0.85F * s), kInkWhite, true);
     }
 }
@@ -1906,8 +1853,12 @@ void ScreenshotController::OpenEditor() {
         return;
     }
 
+    // Bake the main dock's real D3D12 Liquid Glass directly behind the markup
+    // sheet before showing the window so the backdrop capture is clean.
+    BakeEditorGlass();
+
     m_editorWindow = CreateWindowExW(
-        WS_EX_APPWINDOW,
+        WS_EX_LAYERED | WS_EX_APPWINDOW,
         kEditorClassName,
         L"Hoverdock Markup",
         WS_POPUP | WS_CLIPCHILDREN | WS_SYSMENU,
@@ -1920,8 +1871,7 @@ void ScreenshotController::OpenEditor() {
         return;
     }
 
-    ApplyRoundedWin11Corners(m_editorWindow);
-    PaintEditor();
+    PaintEditor(false);
     ShowWindow(m_editorWindow, SW_SHOWNORMAL);
     SetForegroundWindow(m_editorWindow);
     SetFocus(m_editorWindow);
@@ -1937,10 +1887,28 @@ void ScreenshotController::CloseEditor() noexcept {
         m_editorWindow = nullptr;
     }
     ReleaseDibSurface(m_editorSurface);
+    m_editorGlassBg.clear();
+    m_editorDarkInk = false;
     m_editorCommittedScaled.clear();
     m_editorLiveScaled.clear();
     m_editorHits.clear();
     m_editorDrawing = false;
+}
+
+void ScreenshotController::BakeEditorGlass() {
+    m_editorGlassBg.clear();
+    m_editorDarkInk = false;
+    if (!m_editorLayout.valid || !m_glassBaker) {
+        return;
+    }
+    const RECT screenRect{
+        m_editorLayout.windowRect.left,
+        m_editorLayout.windowRect.top,
+        m_editorLayout.windowRect.right,
+        m_editorLayout.windowRect.bottom,
+    };
+    static_cast<void>(m_glassBaker(screenRect, m_editorLayout.panelRadius, m_editorScale,
+        m_editorWindow, m_editorGlassBg, m_editorDarkInk));
 }
 
 void ScreenshotController::RebuildEditorCommittedCache() {
@@ -1961,15 +1929,15 @@ void ScreenshotController::RebuildEditorToolbarHits() {
         return;
     }
     const float s = m_editorScale;
-    const int barW = m_editorLayout.toolbarRect.Width();
-    const int barH = m_editorLayout.toolbarRect.Height();
-    const int padX = ScaledInt(12.0F, s);
+    const RectI& bar = m_editorLayout.toolbarRect;
+    const int barH = bar.Height();
+    const int padX = ScaledInt(14.0F, s);
     const int btnH = ScaledInt(32.0F, s);
-    const int top = (barH - btnH) / 2;
+    const int top = bar.top + (barH - btnH) / 2;
     const int toolW = ScaledInt(34.0F, s);
     const int gap = ScaledInt(5.0F, s);
 
-    int x = padX;
+    int x = bar.left + padX;
     // Left group: Pencil & Redact.
     m_editorHits.push_back({EditorHitKind::Pencil, {x, top, x + toolW, top + btnH}, 0});
     x += toolW + gap;
@@ -2001,8 +1969,8 @@ void ScreenshotController::RebuildEditorToolbarHits() {
         x += swatchBox + swatchGap;
     }
 
-    // Right group (laid out right-to-left): Close, Done, Save, Copy, Redo, Undo.
-    int rx = barW - padX;
+    // Right group (laid out right-to-left inside panelRect): Close, Done, Save, Copy, Redo, Undo.
+    int rx = bar.right - padX;
     const int closeW = ScaledInt(30.0F, s);
     m_editorHits.push_back({EditorHitKind::Close, {rx - closeW, top, rx, top + btnH}, 0});
     rx -= closeW + ScaledInt(6.0F, s);
@@ -2040,7 +2008,7 @@ void ScreenshotController::CopyEditorImageToClipboard(bool showToast) {
             finalPixels, m_capturedW, m_capturedH) && showToast && m_editorWindow != nullptr) {
         m_editorCopiedToastUntil = NowSeconds() + kCopiedToastDurationSec;
         SetTimer(m_editorWindow, kEditorToastTimerId, 150, nullptr);
-        PaintEditor();
+        PaintEditor(false);
     }
 }
 
@@ -2059,29 +2027,62 @@ void ScreenshotController::PaintEditor(bool canvasOnly) {
         canvasOnly = false;
     }
     uint8_t* dst = m_editorSurface.bits;
+    const size_t totalBytes = static_cast<size_t>(winW) * static_cast<size_t>(winH) * 4U;
     const float s = m_editorScale;
-    const int barH = m_editorLayout.toolbarRect.Height();
+    const RectI& panelRect = m_editorLayout.panelRect;
+    const RectI& imgRect = m_editorLayout.imageRect;
 
-    // 1. Fill matte dark canvas + smoked glass top toolbar (skip toolbar on canvasOnly).
+    // Adaptive chrome ink matching the main dock (dark #212224 ink on light glass,
+    // light #F5F5F7 ink on dark glass).
+    const ColorRgba inkPrimary = m_editorDarkInk ? kInkDark : kInkWhite;
+    const ColorRgba inkMuted = m_editorDarkInk
+        ? ColorRgba{68, 72, 82, 232}
+        : ColorRgba{208, 213, 224, 232};
+    const ColorRgba inkDisabled = m_editorDarkInk
+        ? ColorRgba{33, 34, 36, 84}
+        : ColorRgba{245, 245, 247, 84};
+    const ColorRgba chipHover = m_editorDarkInk
+        ? ColorRgba{0, 0, 0, 22}
+        : ColorRgba{255, 255, 255, 34};
+    const ColorRgba chipActive = m_editorDarkInk
+        ? ColorRgba{0, 0, 0, 38}
+        : ColorRgba{255, 255, 255, 52};
+    const ColorRgba hairline = m_editorDarkInk
+        ? ColorRgba{0, 0, 0, 28}
+        : ColorRgba{255, 255, 255, 38};
+
+    const bool hasBakedGlass = m_editorGlassBg.size() == totalBytes;
+    if (!hasBakedGlass) {
+        canvasOnly = false;
+    }
+    const RectI imgRestoreRect = ExpandRectI(imgRect, 4);
+
+    // 1. Paint Liquid Glass backdrop (full plate on full repaint; only the image
+    //    region on canvasOnly live drawing/hover so the toolbar stays untouched).
     if (!canvasOnly) {
-        const uint32_t toolbarPx = static_cast<uint32_t>(kEditorToolbarBg.b) |
-            (static_cast<uint32_t>(kEditorToolbarBg.g) << 8U) |
-            (static_cast<uint32_t>(kEditorToolbarBg.r) << 16U) | 0xFF000000U;
-        const uint32_t canvasPx = static_cast<uint32_t>(kEditorCanvasBg.b) |
-            (static_cast<uint32_t>(kEditorCanvasBg.g) << 8U) |
-            (static_cast<uint32_t>(kEditorCanvasBg.r) << 16U) | 0xFF000000U;
-        for (int y = 0; y < winH; ++y) {
-            const uint32_t packed = y < barH ? toolbarPx : canvasPx;
-            uint8_t* row = dst + static_cast<size_t>(y) * static_cast<size_t>(winW) * 4U;
-            for (int x = 0; x < winW; ++x) {
-                std::memcpy(row + static_cast<size_t>(x) * 4U, &packed, sizeof(packed));
-            }
+        if (hasBakedGlass) {
+            std::memcpy(dst, m_editorGlassBg.data(), totalBytes);
+        } else {
+            RenderLiquidGlassFallback(dst, winW, winH, panelRect, m_editorLayout.panelRadius,
+                m_editorLayout.shadowMargin, s);
         }
-        FillRoundedRectBgra(dst, winW, winH, {0, barH - 1, winW, barH}, 0.0F, {255, 255, 255, 24});
+        // Subtle hairline separating the lean top toolbar from the canvas.
+        const int sepY = m_editorLayout.toolbarRect.bottom - 1;
+        FillRoundedRectBgra(dst, winW, winH,
+            {panelRect.left + ScaledInt(12.0F, s), sepY,
+                panelRect.right - ScaledInt(12.0F, s), sepY + 1},
+            0.0F, hairline, true);
+    } else if (hasBakedGlass) {
+        const RectI c = ClampRectToBounds(imgRestoreRect, {0, 0, winW, winH});
+        const size_t rowBytes = static_cast<size_t>(c.Width()) * 4U;
+        for (int y = c.top; y < c.bottom; ++y) {
+            const size_t off = (static_cast<size_t>(y) * static_cast<size_t>(winW) +
+                static_cast<size_t>(c.left)) * 4U;
+            std::memcpy(dst + off, m_editorGlassBg.data() + off, rowBytes);
+        }
     }
 
-    // 2. Render screenshot image into canvas with subtle frame + live active stroke/redact.
-    const RectI& imgRect = m_editorLayout.imageRect;
+    // 2. Render screenshot image with rounded corners framed by the Liquid Glass.
     const int dw = imgRect.Width();
     const int dh = imgRect.Height();
     const uint8_t* imgSrc = m_editorCommittedScaled.data();
@@ -2112,31 +2113,18 @@ void ScreenshotController::PaintEditor(bool canvasOnly) {
             scaledBox.blockSize = std::max(4, static_cast<int>(std::lround(
                 static_cast<float>(activeRedact->blockSize) * sx)));
             RasterizeRedactBox(m_editorLiveScaled.data(), dw, dh, scaledBox);
-            // Crisp live alignment guide while dragging redact box.
             StrokeRoundedRectBgra(m_editorLiveScaled.data(), dw, dh, scaledBox.rect, 0.0F, 1.0F,
                 {255, 255, 255, 210});
         }
         imgSrc = m_editorLiveScaled.data();
     }
 
-    // Subtle elevation halo behind image.
-    const RectI imgHalo{imgRect.left - 1, imgRect.top - 1, imgRect.right + 1, imgRect.bottom + 1};
-    StrokeRoundedRectBgra(dst, winW, winH, imgHalo, 0.0F, 1.0F, {255, 255, 255, 34});
-
     if (imgSrc != nullptr && m_editorCommittedScaled.size() >=
             static_cast<size_t>(dw) * static_cast<size_t>(dh) * 4U) {
-        const size_t rowBytes = static_cast<size_t>(dw) * 4U;
-        for (int y = 0; y < dh; ++y) {
-            const int dy = imgRect.top + y;
-            if (dy < 0 || dy >= winH) {
-                continue;
-            }
-            std::memcpy(
-                dst + (static_cast<size_t>(dy) * static_cast<size_t>(winW) +
-                    static_cast<size_t>(imgRect.left)) * 4U,
-                imgSrc + static_cast<size_t>(y) * rowBytes,
-                rowBytes);
-        }
+        BlitRoundedBgraPremul(dst, winW, winH, imgRect, m_editorLayout.imageRadius,
+            imgSrc, dw, dh);
+        StrokeRoundedRectBgra(dst, winW, winH, imgRect, m_editorLayout.imageRadius, 1.0F,
+            m_editorDarkInk ? ColorRgba{0, 0, 0, 42} : ColorRgba{255, 255, 255, 52}, true);
     }
 
     // Brush preview ring when hovering over canvas with Pencil.
@@ -2147,172 +2135,186 @@ void ScreenshotController::PaintEditor(bool canvasOnly) {
         const float brushR = std::max(2.5F, imgRadius * m_editorLayout.imageScale);
         const float cx = static_cast<float>(m_editorCursorClient.x) + 0.5F;
         const float cy = static_cast<float>(m_editorCursorClient.y) + 0.5F;
-        StrokeCircleBgra(dst, winW, winH, cx, cy, brushR + 0.8F, 1.4F, {0, 0, 0, 160});
-        StrokeCircleBgra(dst, winW, winH, cx, cy, brushR, 1.2F, m_doc.ActiveColor());
+        StrokeCircleBgra(dst, winW, winH, cx, cy, brushR + 0.8F, 1.4F, {0, 0, 0, 160}, true);
+        StrokeCircleBgra(dst, winW, winH, cx, cy, brushR, 1.2F, m_doc.ActiveColor(), true);
     }
 
-    // 3. Draw lean toolbar controls (skipped during canvasOnly live drawing/hover).
+    // 3. Draw lean toolbar controls over the Liquid Glass (skipped on canvasOnly).
     HFONT uiFont = m_uiFont.Get(ScaledInt(12.0F, s), FW_SEMIBOLD);
     const size_t activeColorIdx = m_doc.ActiveColorIndex();
     const bool showCopiedToast = NowSeconds() < m_editorCopiedToastUntil;
 
     if (!canvasOnly) {
-    for (const auto& hit : m_editorHits) {
-        const RectI& r = hit.rect;
-        const float cx = 0.5F * static_cast<float>(r.left + r.right);
-        const float cy = 0.5F * static_cast<float>(r.top + r.bottom);
-        const bool hovered = m_editorHoveredKind == hit.kind && m_editorHoveredIndex == hit.index;
-        const float pillR = 8.0F * s;
+        for (const auto& hit : m_editorHits) {
+            const RectI& r = hit.rect;
+            const float cx = 0.5F * static_cast<float>(r.left + r.right);
+            const float cy = 0.5F * static_cast<float>(r.top + r.bottom);
+            const bool hovered = m_editorHoveredKind == hit.kind && m_editorHoveredIndex == hit.index;
+            const float pillR = 10.0F * s;
 
-        switch (hit.kind) {
-        case EditorHitKind::Pencil: {
-            const bool active = m_doc.Tool() == AnnotationTool::Pencil;
-            if (active) {
-                FillRoundedRectBgra(dst, winW, winH, r, pillR, {10, 132, 255, 58});
-                StrokeRoundedRectBgra(dst, winW, winH, r, pillR, 1.0F, {10, 132, 255, 195});
-            } else if (hovered) {
-                FillRoundedRectBgra(dst, winW, winH, r, pillR, {255, 255, 255, 22});
-            }
-            DrawIconPencil(dst, winW, winH, cx, cy, s, active ? kInkWhite : kInkMuted);
-            break;
-        }
-        case EditorHitKind::Redact: {
-            const bool active = m_doc.Tool() == AnnotationTool::Redact;
-            if (active) {
-                FillRoundedRectBgra(dst, winW, winH, r, pillR, {10, 132, 255, 58});
-                StrokeRoundedRectBgra(dst, winW, winH, r, pillR, 1.0F, {10, 132, 255, 195});
-            } else if (hovered) {
-                FillRoundedRectBgra(dst, winW, winH, r, pillR, {255, 255, 255, 22});
-            }
-            DrawIconRedact(dst, winW, winH, cx, cy, s, active ? kInkWhite : kInkMuted);
-            break;
-        }
-        case EditorHitKind::StrokeThin:
-        case EditorHitKind::StrokeMedium:
-        case EditorHitKind::StrokeThick: {
-            const StrokeWidthPreset preset = hit.kind == EditorHitKind::StrokeThin
-                ? StrokeWidthPreset::Thin
-                : (hit.kind == EditorHitKind::StrokeThick
-                    ? StrokeWidthPreset::Thick : StrokeWidthPreset::Medium);
-            const bool active = m_doc.StrokePreset() == preset;
-            if (active) {
-                FillRoundedRectBgra(dst, winW, winH, r, pillR, {255, 255, 255, 34});
-            } else if (hovered) {
-                FillRoundedRectBgra(dst, winW, winH, r, pillR, {255, 255, 255, 18});
-            }
-            const float dotR = (preset == StrokeWidthPreset::Thin ? 2.2F
-                : (preset == StrokeWidthPreset::Thick ? 5.2F : 3.6F)) * s;
-            FillCircleBgra(dst, winW, winH, cx, cy, dotR, active ? kInkWhite : kInkMuted);
-            break;
-        }
-        case EditorHitKind::RedactSolid:
-        case EditorHitKind::RedactMosaic: {
-            const RedactStyle st = hit.kind == EditorHitKind::RedactSolid
-                ? RedactStyle::Solid : RedactStyle::Mosaic;
-            const bool active = m_doc.CurrentRedactStyle() == st;
-            if (active) {
-                FillRoundedRectBgra(dst, winW, winH, r, pillR, {255, 255, 255, 34});
-                StrokeRoundedRectBgra(dst, winW, winH, r, pillR, 1.0F, {255, 255, 255, 52});
-            } else if (hovered) {
-                FillRoundedRectBgra(dst, winW, winH, r, pillR, {255, 255, 255, 18});
-            }
-            DrawDibText(m_editorSurface.dc, dst, winW, winH, r,
-                st == RedactStyle::Solid ? L"Solid" : L"Mosaic", uiFont,
-                active ? kInkWhite : kInkMuted,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, false);
-            break;
-        }
-        case EditorHitKind::Swatch: {
-            const ColorRgba sw = kUiPalette[hit.index];
-            const bool isMosaic = m_doc.Tool() == AnnotationTool::Redact &&
-                m_doc.CurrentRedactStyle() == RedactStyle::Mosaic;
-            const bool selected = !isMosaic && hit.index == activeColorIdx;
-            const float dotR = (hovered ? 8.2F : 7.4F) * s;
-            if (selected) {
-                StrokeCircleBgra(dst, winW, winH, cx, cy, dotR + 2.4F * s, 1.6F * s, kInkWhite);
-            }
-            FillCircleBgra(dst, winW, winH, cx, cy, dotR, sw);
-            // Subtle contrast outline so Ink Black stands out clearly on the dark toolbar.
-            StrokeCircleBgra(dst, winW, winH, cx, cy, dotR, 1.0F, {255, 255, 255, 72});
-            break;
-        }
-        case EditorHitKind::Undo:
-        case EditorHitKind::Redo: {
-            const bool isRedo = hit.kind == EditorHitKind::Redo;
-            const bool enabled = isRedo ? m_doc.CanRedo() : m_doc.CanUndo();
-            if (enabled && hovered) {
-                FillRoundedRectBgra(dst, winW, winH, r, pillR, {255, 255, 255, 24});
-            }
-            const ColorRgba col = enabled ? kInkWhite : ColorRgba{92, 96, 108, 255};
-            DrawIconUndoRedo(dst, winW, winH, cx, cy, s, col, isRedo);
-            break;
-        }
-        case EditorHitKind::Copy: {
-            if (showCopiedToast) {
-                FillRoundedRectBgra(dst, winW, winH, r, pillR, {52, 199, 89, 54});
-                StrokeRoundedRectBgra(dst, winW, winH, r, pillR, 1.0F, kSuccessGreen);
-                DrawIconCheck(dst, winW, winH, cx, cy, s, kSuccessGreen);
-            } else {
-                if (hovered) {
-                    FillRoundedRectBgra(dst, winW, winH, r, pillR, {255, 255, 255, 24});
+            switch (hit.kind) {
+            case EditorHitKind::Pencil: {
+                const bool active = m_doc.Tool() == AnnotationTool::Pencil;
+                if (active) {
+                    FillRoundedRectBgra(dst, winW, winH, r, pillR, kAccentBlue, true);
+                } else if (hovered) {
+                    FillRoundedRectBgra(dst, winW, winH, r, pillR, chipHover, true);
                 }
-                DrawIconCopy(dst, winW, winH, cx, cy, s, hovered ? kInkWhite : ColorRgba{220, 224, 232, 255});
+                DrawIconPencil(dst, winW, winH, cx, cy, s, active ? kInkWhite : inkPrimary, true);
+                break;
             }
-            break;
-        }
-        case EditorHitKind::Save: {
-            if (hovered) {
-                FillRoundedRectBgra(dst, winW, winH, r, pillR, {255, 255, 255, 24});
+            case EditorHitKind::Redact: {
+                const bool active = m_doc.Tool() == AnnotationTool::Redact;
+                if (active) {
+                    FillRoundedRectBgra(dst, winW, winH, r, pillR, kAccentBlue, true);
+                } else if (hovered) {
+                    FillRoundedRectBgra(dst, winW, winH, r, pillR, chipHover, true);
+                }
+                DrawIconRedact(dst, winW, winH, cx, cy, s, active ? kInkWhite : inkPrimary, true);
+                break;
             }
-            DrawIconSave(dst, winW, winH, cx, cy, s, hovered ? kInkWhite : ColorRgba{220, 224, 232, 255});
-            break;
-        }
-        case EditorHitKind::Done: {
-            const ColorRgba bg = hovered ? ColorRgba{30, 146, 255, 255} : kAccentBlue;
-            FillRoundedRectBgra(dst, winW, winH, r, 10.0F * s, bg);
-            DrawDibText(m_editorSurface.dc, dst, winW, winH, r, L"Done", uiFont, kInkWhite,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, false);
-            break;
-        }
-        case EditorHitKind::Close: {
-            if (hovered) {
-                FillRoundedRectBgra(dst, winW, winH, r, pillR, {225, 62, 54, 185});
+            case EditorHitKind::StrokeThin:
+            case EditorHitKind::StrokeMedium:
+            case EditorHitKind::StrokeThick: {
+                const StrokeWidthPreset preset = hit.kind == EditorHitKind::StrokeThin
+                    ? StrokeWidthPreset::Thin
+                    : (hit.kind == EditorHitKind::StrokeThick
+                        ? StrokeWidthPreset::Thick : StrokeWidthPreset::Medium);
+                const bool active = m_doc.StrokePreset() == preset;
+                if (active) {
+                    FillRoundedRectBgra(dst, winW, winH, r, pillR, chipActive, true);
+                } else if (hovered) {
+                    FillRoundedRectBgra(dst, winW, winH, r, pillR, chipHover, true);
+                }
+                const float dotR = (preset == StrokeWidthPreset::Thin ? 2.2F
+                    : (preset == StrokeWidthPreset::Thick ? 5.2F : 3.6F)) * s;
+                FillCircleBgra(dst, winW, winH, cx, cy, dotR, active ? inkPrimary : inkMuted, true);
+                break;
             }
-            DrawIconClose(dst, winW, winH, cx, cy, 4.5F * s, std::max(0.85F, 0.9F * s),
-                hovered ? kInkWhite : kInkMuted);
-            break;
-        }
-        case EditorHitKind::None:
-            break;
+            case EditorHitKind::RedactSolid:
+            case EditorHitKind::RedactMosaic: {
+                const RedactStyle st = hit.kind == EditorHitKind::RedactSolid
+                    ? RedactStyle::Solid : RedactStyle::Mosaic;
+                const bool active = m_doc.CurrentRedactStyle() == st;
+                if (active) {
+                    FillRoundedRectBgra(dst, winW, winH, r, pillR, chipActive, true);
+                    StrokeRoundedRectBgra(dst, winW, winH, r, pillR, 1.0F, hairline, true);
+                } else if (hovered) {
+                    FillRoundedRectBgra(dst, winW, winH, r, pillR, chipHover, true);
+                }
+                DrawDibText(m_editorSurface.dc, dst, winW, winH, r,
+                    st == RedactStyle::Solid ? L"Solid" : L"Mosaic", uiFont,
+                    active ? inkPrimary : inkMuted,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, true);
+                break;
+            }
+            case EditorHitKind::Swatch: {
+                const ColorRgba sw = kUiPalette[hit.index];
+                const bool isMosaic = m_doc.Tool() == AnnotationTool::Redact &&
+                    m_doc.CurrentRedactStyle() == RedactStyle::Mosaic;
+                const bool selected = !isMosaic && hit.index == activeColorIdx;
+                const float dotR = (hovered ? 8.2F : 7.4F) * s;
+                if (selected) {
+                    StrokeCircleBgra(dst, winW, winH, cx, cy, dotR + 2.4F * s, 1.6F * s,
+                        inkPrimary, true);
+                }
+                FillCircleBgra(dst, winW, winH, cx, cy, dotR, sw, true);
+                StrokeCircleBgra(dst, winW, winH, cx, cy, dotR, 1.0F,
+                    m_editorDarkInk ? ColorRgba{0, 0, 0, 56} : ColorRgba{255, 255, 255, 86}, true);
+                break;
+            }
+            case EditorHitKind::Undo:
+            case EditorHitKind::Redo: {
+                const bool isRedo = hit.kind == EditorHitKind::Redo;
+                const bool enabled = isRedo ? m_doc.CanRedo() : m_doc.CanUndo();
+                if (enabled && hovered) {
+                    FillRoundedRectBgra(dst, winW, winH, r, pillR, chipHover, true);
+                }
+                DrawIconUndoRedo(dst, winW, winH, cx, cy, s,
+                    enabled ? inkPrimary : inkDisabled, isRedo, true);
+                break;
+            }
+            case EditorHitKind::Copy: {
+                if (showCopiedToast) {
+                    FillRoundedRectBgra(dst, winW, winH, r, pillR, {52, 199, 89, 58}, true);
+                    StrokeRoundedRectBgra(dst, winW, winH, r, pillR, 1.0F, kSuccessGreen, true);
+                    DrawIconCheck(dst, winW, winH, cx, cy, s, kSuccessGreen, true);
+                } else {
+                    if (hovered) {
+                        FillRoundedRectBgra(dst, winW, winH, r, pillR, chipHover, true);
+                    }
+                    DrawIconCopy(dst, winW, winH, cx, cy, s, inkPrimary, true);
+                }
+                break;
+            }
+            case EditorHitKind::Save: {
+                if (hovered) {
+                    FillRoundedRectBgra(dst, winW, winH, r, pillR, chipHover, true);
+                }
+                DrawIconSave(dst, winW, winH, cx, cy, s, inkPrimary, true);
+                break;
+            }
+            case EditorHitKind::Done: {
+                const ColorRgba bg = hovered ? ColorRgba{30, 146, 255, 255} : kAccentBlue;
+                FillRoundedRectBgra(dst, winW, winH, r, 10.0F * s, bg, true);
+                DrawDibText(m_editorSurface.dc, dst, winW, winH, r, L"Done", uiFont, kInkWhite,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, true);
+                break;
+            }
+            case EditorHitKind::Close: {
+                if (hovered) {
+                    FillRoundedRectBgra(dst, winW, winH, r, pillR, {225, 62, 54, 210}, true);
+                }
+                DrawIconClose(dst, winW, winH, cx, cy, 4.5F * s, std::max(0.85F, 0.9F * s),
+                    hovered ? kInkWhite : inkMuted, true);
+                break;
+            }
+            case EditorHitKind::None:
+                break;
+            }
         }
     }
-    }  // if (!canvasOnly)
 
-    // Subtle "Copied to clipboard" pill floating at bottom-center of canvas briefly after Ctrl+C / Copy.
+    // Subtle "Copied image" glass pill floating at bottom-center of canvas briefly after Ctrl+C / Copy.
     if (showCopiedToast) {
         const int toastW = ScaledInt(132.0F, s);
         const int toastH = ScaledInt(28.0F, s);
-        const int tx = (winW - toastW) / 2;
-        const int ty = winH - ScaledInt(16.0F, s) - toastH;
+        const int tx = panelRect.left + (panelRect.Width() - toastW) / 2;
+        const int ty = panelRect.bottom - ScaledInt(18.0F, s) - toastH;
         const RectI toastRect{tx, ty, tx + toastW, ty + toastH};
-        FillRoundedRectBgra(dst, winW, winH, toastRect, 14.0F * s, {20, 22, 28, 235});
-        StrokeRoundedRectBgra(dst, winW, winH, toastRect, 14.0F * s, 1.0F, {52, 199, 89, 175});
+        FillRoundedRectBgra(dst, winW, winH, toastRect, 14.0F * s, {20, 22, 28, 226}, true);
+        StrokeRoundedRectBgra(dst, winW, winH, toastRect, 14.0F * s, 1.0F, {52, 199, 89, 185}, true);
         DrawIconCheck(dst, winW, winH, static_cast<float>(tx) + 16.0F * s,
-            0.5F * static_cast<float>(toastRect.top + toastRect.bottom), s * 0.9F, kSuccessGreen);
+            0.5F * static_cast<float>(toastRect.top + toastRect.bottom), s * 0.9F,
+            kSuccessGreen, true);
         const RectI labelRect{tx + ScaledInt(24.0F, s), ty, toastRect.right - ScaledInt(8.0F, s),
             toastRect.bottom};
         DrawDibText(m_editorSurface.dc, dst, winW, winH, labelRect, L"Copied image", uiFont,
-            kInkWhite, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, false);
+            kInkWhite, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, true);
     }
 
-    if (!canvasOnly) {
-        StrokeRoundedRectBgra(dst, winW, winH, {0, 0, winW, winH}, 0.0F, 1.0F, {255, 255, 255, 36});
-        InvalidateRect(m_editorWindow, nullptr, FALSE);
+    // Present layered premultiplied Liquid Glass surface (partial dirty rect on canvasOnly).
+    POINT ptSrc{0, 0};
+    POINT ptDst{m_editorLayout.windowRect.left, m_editorLayout.windowRect.top};
+    SIZE size{winW, winH};
+    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    if (canvasOnly) {
+        const RectI c = ClampRectToBounds(imgRestoreRect, {0, 0, winW, winH});
+        const RECT dirtyRc{c.left, c.top, c.right, c.bottom};
+        UPDATELAYEREDWINDOWINFO info{};
+        info.cbSize = sizeof(info);
+        info.pptDst = &ptDst;
+        info.psize = &size;
+        info.hdcSrc = m_editorSurface.dc;
+        info.pptSrc = &ptSrc;
+        info.pblend = &blend;
+        info.dwFlags = ULW_ALPHA;
+        info.prcDirty = &dirtyRc;
+        UpdateLayeredWindowIndirect(m_editorWindow, &info);
     } else {
-        const RECT canvasRc{imgRect.left - 2, imgRect.top - 2, imgRect.right + 2, imgRect.bottom + 2};
-        InvalidateRect(m_editorWindow, &canvasRc, FALSE);
+        UpdateLayeredWindow(m_editorWindow, nullptr, &ptDst, &size, m_editorSurface.dc, &ptSrc, 0,
+            &blend, ULW_ALPHA);
     }
-    UpdateWindow(m_editorWindow);
 }
 
 LRESULT CALLBACK ScreenshotController::EditorWndProc(
@@ -2335,6 +2337,34 @@ LRESULT ScreenshotController::HandleEditorMessage(
     case WM_ERASEBKGND:
         return 1;
 
+    case WM_NCHITTEST: {
+        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        ScreenToClient(hwnd, &pt);
+        return m_editorLayout.panelRect.Contains(pt.x, pt.y) ? HTCLIENT : HTTRANSPARENT;
+    }
+
+    case WM_MOVE: {
+        RECT wr{};
+        if (GetWindowRect(hwnd, &wr) != FALSE) {
+            const int w = m_editorLayout.windowRect.Width();
+            const int h = m_editorLayout.windowRect.Height();
+            m_editorLayout.windowRect = {wr.left, wr.top, wr.left + w, wr.top + h};
+        }
+        return 0;
+    }
+
+    case WM_EXITSIZEMOVE: {
+        RECT wr{};
+        if (GetWindowRect(hwnd, &wr) != FALSE) {
+            const int w = m_editorLayout.windowRect.Width();
+            const int h = m_editorLayout.windowRect.Height();
+            m_editorLayout.windowRect = {wr.left, wr.top, wr.left + w, wr.top + h};
+            BakeEditorGlass();
+            PaintEditor(false);
+        }
+        return 0;
+    }
+
     case WM_SETCURSOR: {
         if (LOWORD(lParam) == HTCLIENT) {
             if (m_editorHoveredKind != EditorHitKind::None) {
@@ -2352,14 +2382,7 @@ LRESULT ScreenshotController::HandleEditorMessage(
 
     case WM_PAINT: {
         PAINTSTRUCT ps{};
-        HDC dc = BeginPaint(hwnd, &ps);
-        if (dc != nullptr && m_editorSurface.dc != nullptr) {
-            const int x = ps.rcPaint.left;
-            const int y = ps.rcPaint.top;
-            const int w = ps.rcPaint.right - ps.rcPaint.left;
-            const int h = ps.rcPaint.bottom - ps.rcPaint.top;
-            BitBlt(dc, x, y, w, h, m_editorSurface.dc, x, y, SRCCOPY);
-        }
+        BeginPaint(hwnd, &ps);
         EndPaint(hwnd, &ps);
         return 0;
     }

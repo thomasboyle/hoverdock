@@ -4488,6 +4488,7 @@ bool Renderer::BakeGlassPanel(const RECT& screenRect, UINT width, UINT height, U
     float glintY, float glintStrength)
 {
     const float panelCornerRadius = std::exchange(m_panelCornerRadiusPx, 0.0F);
+    const bool panelMacosLiquid = std::exchange(m_panelMacosLiquidGlass, false);
     outBgra.clear();
     if (m_device == nullptr || m_queue == nullptr || !EnsurePanelPipelineResources() ||
         m_panelCommandList == nullptr ||
@@ -4561,12 +4562,44 @@ bool Renderer::BakeGlassPanel(const RECT& screenRect, UINT width, UINT height, U
         m_panelMappedConstants->scene2[3] = (std::max)(0.0F, (std::min)(faceMilkBoost, 1.0F));
         std::fill(std::begin(m_panelMappedConstants->scene3), std::end(m_panelMappedConstants->scene3), 0.0F);
         m_panelMappedConstants->scene3[1] = (std::max)(panelCornerRadius, 0.0F);
+        // Sample mean Rec.709 backdrop luma for adaptive chrome ink (same 0.50 cut as the dock).
+        {
+            const UINT margin = static_cast<UINT>(
+                std::lround(DOCK_SHADOW_MARGIN_PT * (std::max)(dpiScale, 1.0F)));
+            const UINT x0 = (std::min)(margin, width > 0 ? width - 1U : 0U);
+            const UINT y0 = (std::min)(margin, height > 0 ? height - 1U : 0U);
+            const UINT x1 = width > margin ? width - margin : width;
+            const UINT y1 = height > margin ? height - margin : height;
+            const UINT stepX = (std::max)(1U, (x1 - x0) / 16U);
+            const UINT stepY = (std::max)(1U, (y1 - y0) / 16U);
+            double lumaSum = 0.0;
+            UINT samples = 0;
+            for (UINT y = y0; y < y1; y += stepY) {
+                const uint8_t* row = m_panelCapturePixels + static_cast<size_t>(y) * rowBytes;
+                for (UINT x = x0; x < x1; x += stepX) {
+                    const uint8_t* p = row + static_cast<size_t>(x) * 4U;
+                    lumaSum += (0.2126 * static_cast<double>(p[2]) +
+                        0.7152 * static_cast<double>(p[1]) +
+                        0.0722 * static_cast<double>(p[0])) / 255.0;
+                    ++samples;
+                }
+            }
+            const float meanLuma =
+                samples > 0 ? static_cast<float>(lumaSum / static_cast<double>(samples)) : 0.25F;
+            m_lastPanelDarkInk = meanLuma >= 0.50F;
+        }
         bool ccActive = false;
         D3D12_RECT ccHalfHScissor{};
         D3D12_RECT ccHalfVScissor{};
-        if ((fxFlags & DOCK_FX_CC) != 0) {
+        if (!panelMacosLiquid && (fxFlags & DOCK_FX_CC) != 0) {
             ccActive = UploadCcShapes(width, height, dpiScale, (fxFlags & DOCK_FX_CC_LIQUID) != 0,
                 ccHalfHScissor, ccHalfVScissor);
+        }
+        if (panelMacosLiquid) {
+            // Exact macOS 26 Tahoe Liquid Glass dock shader parameters.
+            m_panelMappedConstants->scene3[0] = m_lastPanelDarkInk ? 1.0F : 0.0F;
+            m_panelMappedConstants->scene3[2] = 1.0F;
+            m_panelMappedConstants->scene3[3] = 1.0F;
         }
 
         D3D12_TEXTURE_COPY_LOCATION srcLoc{};
@@ -4609,7 +4642,21 @@ bool Renderer::BakeGlassPanel(const RECT& screenRect, UINT width, UINT height, U
         if (!ccActive && (fxFlags & DOCK_FX_DOCK_FACE) != 0 && lightPlate) {
             panelFrostAmt = (std::max)(panelFrostAmt, DOCK_TEXT_PANEL_FROST_FLOOR);
         }
-        if (ccActive) {
+        if (panelMacosLiquid) {
+            const UINT halfW = (width + 1U) / 2U;
+            const UINT halfH = (height + 1U) / 2U;
+            D3D12_VIEWPORT halfViewport{0.0F, 0.0F, static_cast<float>(halfW),
+                static_cast<float>(halfH), 0.0F, 1.0F};
+            D3D12_RECT halfScissor{0, 0, static_cast<LONG>(halfW), static_cast<LONG>(halfH)};
+            m_panelCommandList->RSSetViewports(1, &halfViewport);
+            m_panelCommandList->RSSetScissorRects(1, &halfScissor);
+            RecordFrostBlur(m_panelCommandList.Get(), 0.875F, rtvStart, m_rtvDescriptorSize,
+                panelSrvTable0, m_srvDescriptorSize, m_panelBlurTemp.Get(), m_panelBlurTempIsSrv,
+                m_panelBlurTemp2.Get(), m_panelBlurTemp2IsSrv, m_blurPipeline.Get(),
+                m_blurVPipeline.Get(), m_blurH2Pipeline.Get(), true);
+            m_panelCommandList->RSSetViewports(1, &viewport);
+            m_panelCommandList->RSSetScissorRects(1, &scissor);
+        } else if (ccActive) {
             const UINT halfW = (width + 1U) / 2U;
             const UINT halfH = (height + 1U) / 2U;
             D3D12_VIEWPORT halfViewport{0.0F, 0.0F, static_cast<float>(halfW),
@@ -4632,7 +4679,7 @@ bool Renderer::BakeGlassPanel(const RECT& screenRect, UINT width, UINT height, U
         }
 
         D3D12_GPU_DESCRIPTOR_HANDLE glassSrvTable = panelSrvTable0;
-        if (ccActive) {
+        if (ccActive || panelMacosLiquid) {
             glassSrvTable.ptr += 4ULL * m_srvDescriptorSize;
         }
         m_panelCommandList->SetGraphicsRootDescriptorTable(2, glassSrvTable);

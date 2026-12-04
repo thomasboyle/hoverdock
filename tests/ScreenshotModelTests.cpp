@@ -70,20 +70,29 @@ void TestPreviewAndEditorLayout() {
     EXPECT(std::fabs(thumbAspect - (16.0F / 9.0F)) < 0.08F);
     EXPECT(preview.closeRect.right <= preview.cardRect.right);
 
-    // Editor fits oversized 4K screenshot comfortably inside 1080p work area.
+    // Editor fits oversized 4K screenshot comfortably inside 1080p work area
+    // with the dock's 18pt Liquid Glass shadow margin and 20pt corner radius.
     const RectI primaryWork{0, 0, 1920, 1040};
     const EditorCanvasLayout bigEd = ComputeEditorLayout({3840, 2160}, primaryWork, 1.0F);
     EXPECT(bigEd.valid);
-    EXPECT(bigEd.windowRect.Width() <= static_cast<int>(1920 * 0.87));
-    EXPECT(bigEd.windowRect.Height() <= static_cast<int>(1040 * 0.87));
+    EXPECT(bigEd.shadowMargin == 18);
+    EXPECT(std::fabs(bigEd.panelRadius - 20.0F) < 0.01F);
+    EXPECT(bigEd.panelRect.Width() <= static_cast<int>(1920 * 0.85));
+    EXPECT(bigEd.panelRect.Height() <= static_cast<int>(1040 * 0.85));
+    EXPECT(bigEd.windowRect.Width() == bigEd.panelRect.Width() + bigEd.shadowMargin * 2);
+    EXPECT(bigEd.windowRect.Height() == bigEd.panelRect.Height() + bigEd.shadowMargin * 2);
     EXPECT(bigEd.imageScale < 1.0F);
     EXPECT(bigEd.imageRect.top >= bigEd.toolbarRect.bottom);
+    EXPECT(bigEd.imageRect.left >= bigEd.panelRect.left);
+    EXPECT(bigEd.imageRect.right <= bigEd.panelRect.right);
 
     // Narrow snip keeps enough toolbar width (>= 700pt) for Pencil/Redact/Palette/Actions.
     const EditorCanvasLayout smallEd = ComputeEditorLayout({120, 80}, primaryWork, 1.0F);
     EXPECT(smallEd.valid);
-    EXPECT(smallEd.windowRect.Width() >= 700);
+    EXPECT(smallEd.panelRect.Width() >= 700);
     EXPECT(smallEd.imageScale > 1.0F);  // gently boosted for comfortable editing
+    EXPECT(preview.shadowMargin == 18);
+    EXPECT(std::fabs(preview.cardRadius - 20.0F) < 0.01F);
 
     // Canvas <-> image coordinate mapping maps corners accurately.
     const PointF topLeft = CanvasToImagePoint(
