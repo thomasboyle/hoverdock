@@ -35,7 +35,7 @@ IDWriteFactory* FlyoutDWriteFactory();
 bool EnsureWindowCapturable(HWND window);
 void ClearPopupLayeredCorners(HWND window);
 void PunchPopupSquircleWedges(HWND window, uint8_t* pixels, LONG width, LONG height,
-    bool preservePopupShadow, float radiusOverridePx = 0.0F) noexcept;
+    bool preservePopupShadow, float radiusOverridePx = 0.0F, const RECT* dirty = nullptr) noexcept;
 LONG DockShadowMarginPx(float scale) noexcept;
 DWORD_PTR SafeShellFileInfo(const wchar_t* target, DWORD fileAttributes, SHFILEINFOW* information,
     UINT flags) noexcept;
