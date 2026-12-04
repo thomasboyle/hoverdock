@@ -21,6 +21,11 @@ inline constexpr int kRevealSliderMaxMs = 1000;
 inline constexpr int kRevealSliderNotchCount = 5;
 inline constexpr int kRevealSliderStepMs = 200;
 
+inline constexpr bool kDefaultMacosLiquidGlass = true;
+inline constexpr bool kDefaultMacosControlCentreGlass = true;
+inline constexpr bool kDefaultWindowPreviews = true;
+inline constexpr bool kDefaultGlassEffectFx = !kDefaultMacosLiquidGlass;
+
 inline int ClampRevealDurationMs(int ms) noexcept {
     return std::clamp(ms, kMinRevealDurationMs, kMaxRevealDurationMs);
 }
@@ -328,6 +333,61 @@ inline bool ApplyMacosLiquidGlassToggle(bool& macosLiquidGlass, bool enabled,
     dropShadow = effectState;
     depthShade = effectState;
     return true;
+}
+
+inline bool ParseIniBoolean(std::wstring_view value) {
+    const std::wstring lower = ToLowerIni(TrimIniText(value));
+    return lower == L"1" || lower == L"true" || lower == L"yes";
+}
+
+struct GlassToggleSettings {
+    bool macosLiquidGlass = kDefaultMacosLiquidGlass;
+    bool macosControlCentreGlass = kDefaultMacosControlCentreGlass;
+    bool windowPreviews = kDefaultWindowPreviews;
+    bool rimLight = kDefaultGlassEffectFx;
+    bool lensing = kDefaultGlassEffectFx;
+    bool dispersion = kDefaultGlassEffectFx;
+    bool specular = kDefaultGlassEffectFx;
+    bool dropShadow = kDefaultGlassEffectFx;
+    bool depthShade = kDefaultGlassEffectFx;
+};
+
+// Resolves glass and window-preview toggles from a parsed [Dock] INI section.
+// Unspecified keys use new-install defaults; pre-MacosLiquidGlass configs that
+// carry all 6 legacy FX keys without MacosLiquidGlass keep it off so upgrading
+// does not stack legacy Hoverdock FX on top of macOS Liquid Glass.
+inline GlassToggleSettings ParseGlassToggleSettings(
+    const std::map<std::wstring, std::wstring>& dockValues) {
+    GlassToggleSettings settings;
+    const auto macosLiquidIt = dockValues.find(L"macosliquidglass");
+    const bool hasLegacyGlassSuite =
+        dockValues.contains(L"rimlight") &&
+        dockValues.contains(L"lensing") &&
+        dockValues.contains(L"dispersion") &&
+        dockValues.contains(L"specular") &&
+        dockValues.contains(L"dropshadow") &&
+        dockValues.contains(L"depthshade");
+    if (macosLiquidIt != dockValues.end()) {
+        settings.macosLiquidGlass = ParseIniBoolean(macosLiquidIt->second);
+    } else if (hasLegacyGlassSuite) {
+        settings.macosLiquidGlass = false;
+    }
+
+    const bool defaultFx = !settings.macosLiquidGlass;
+    auto readBool = [&](const wchar_t* key, bool fallback) {
+        const auto it = dockValues.find(key);
+        return it != dockValues.end() ? ParseIniBoolean(it->second) : fallback;
+    };
+    settings.rimLight = readBool(L"rimlight", defaultFx);
+    settings.lensing = readBool(L"lensing", defaultFx);
+    settings.dispersion = readBool(L"dispersion", defaultFx);
+    settings.specular = readBool(L"specular", defaultFx);
+    settings.dropShadow = readBool(L"dropshadow", defaultFx);
+    settings.depthShade = readBool(L"depthshade", defaultFx);
+    settings.macosControlCentreGlass =
+        readBool(L"macoscontrolcentreglass", kDefaultMacosControlCentreGlass);
+    settings.windowPreviews = readBool(L"windowpreviews", kDefaultWindowPreviews);
+    return settings;
 }
 
 }  // namespace dockconfig

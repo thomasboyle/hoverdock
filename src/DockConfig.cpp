@@ -1194,19 +1194,19 @@ bool DockConfig::Load() {
     m_searchHotkey = true;
     m_launchAtStartup = false;
     m_checkForUpdates = true;
-    m_rimLight = true;
-    m_lensing = true;
-    m_dispersion = true;
+    m_rimLight = dockconfig::kDefaultGlassEffectFx;
+    m_lensing = dockconfig::kDefaultGlassEffectFx;
+    m_dispersion = dockconfig::kDefaultGlassEffectFx;
     m_frostAmount = 0.0F;
-    m_specular = true;
-    m_dropShadow = true;
-    m_depthShade = true;
-    m_macosLiquidGlass = false;
-    m_macosControlCentreGlass = false;
+    m_specular = dockconfig::kDefaultGlassEffectFx;
+    m_dropShadow = dockconfig::kDefaultGlassEffectFx;
+    m_depthShade = dockconfig::kDefaultGlassEffectFx;
+    m_macosLiquidGlass = dockconfig::kDefaultMacosLiquidGlass;
+    m_macosControlCentreGlass = dockconfig::kDefaultMacosControlCentreGlass;
     m_revealDurationMs = dockconfig::kDefaultRevealDurationMs;
     m_lightPanels = false;
     m_handsFree = true;
-    m_windowPreviews = true;
+    m_windowPreviews = dockconfig::kDefaultWindowPreviews;
     m_qsLayout.clear();
     m_fanSettings.clear();
     m_boostAutoGame = false;
@@ -1252,18 +1252,17 @@ bool DockConfig::Load() {
         if (checkForUpdates != dockSection->second.end()) {
             m_checkForUpdates = ParseBoolean(checkForUpdates->second);
         }
-        const auto rimLight = dockSection->second.find(L"rimlight");
-        if (rimLight != dockSection->second.end()) {
-            m_rimLight = ParseBoolean(rimLight->second);
-        }
-        const auto lensing = dockSection->second.find(L"lensing");
-        if (lensing != dockSection->second.end()) {
-            m_lensing = ParseBoolean(lensing->second);
-        }
-        const auto dispersion = dockSection->second.find(L"dispersion");
-        if (dispersion != dockSection->second.end()) {
-            m_dispersion = ParseBoolean(dispersion->second);
-        }
+        const dockconfig::GlassToggleSettings glassToggles =
+            dockconfig::ParseGlassToggleSettings(dockSection->second);
+        m_rimLight = glassToggles.rimLight;
+        m_lensing = glassToggles.lensing;
+        m_dispersion = glassToggles.dispersion;
+        m_specular = glassToggles.specular;
+        m_dropShadow = glassToggles.dropShadow;
+        m_depthShade = glassToggles.depthShade;
+        m_macosLiquidGlass = glassToggles.macosLiquidGlass;
+        m_macosControlCentreGlass = glassToggles.macosControlCentreGlass;
+        m_windowPreviews = glassToggles.windowPreviews;
         const auto frost = dockSection->second.find(L"frost");
         if (frost != dockSection->second.end()) {
             // Legacy bool (0/1/true/false) or continuous 0..1 slider amount.
@@ -1276,26 +1275,6 @@ bool DockConfig::Load() {
             } else {
                 m_frostAmount = 0.0F;
             }
-        }
-        const auto specular = dockSection->second.find(L"specular");
-        if (specular != dockSection->second.end()) {
-            m_specular = ParseBoolean(specular->second);
-        }
-        const auto dropShadow = dockSection->second.find(L"dropshadow");
-        if (dropShadow != dockSection->second.end()) {
-            m_dropShadow = ParseBoolean(dropShadow->second);
-        }
-        const auto depthShade = dockSection->second.find(L"depthshade");
-        if (depthShade != dockSection->second.end()) {
-            m_depthShade = ParseBoolean(depthShade->second);
-        }
-        const auto macosLiquidGlass = dockSection->second.find(L"macosliquidglass");
-        if (macosLiquidGlass != dockSection->second.end()) {
-            m_macosLiquidGlass = ParseBoolean(macosLiquidGlass->second);
-        }
-        const auto macosControlCentreGlass = dockSection->second.find(L"macoscontrolcentreglass");
-        if (macosControlCentreGlass != dockSection->second.end()) {
-            m_macosControlCentreGlass = ParseBoolean(macosControlCentreGlass->second);
         }
         const auto revealDurationMs = dockSection->second.find(L"revealdurationms");
         if (revealDurationMs != dockSection->second.end()) {
@@ -1313,10 +1292,6 @@ bool DockConfig::Load() {
         const auto handsFree = dockSection->second.find(L"handsfree");
         if (handsFree != dockSection->second.end()) {
             m_handsFree = ParseBoolean(handsFree->second);
-        }
-        const auto windowPreviews = dockSection->second.find(L"windowpreviews");
-        if (windowPreviews != dockSection->second.end()) {
-            m_windowPreviews = ParseBoolean(windowPreviews->second);
         }
         const auto qsLayout = dockSection->second.find(L"quicksettingslayout");
         if (qsLayout != dockSection->second.end()) {
@@ -1747,18 +1722,18 @@ void DockConfig::SetDefaults() {
     m_dockScale = 1.0F;
     m_launchAtStartup = false;
     m_checkForUpdates = true;
-    m_rimLight = true;
-    m_lensing = true;
-    m_dispersion = true;
-    m_specular = true;
-    m_dropShadow = true;
-    m_depthShade = true;
-    m_macosLiquidGlass = false;
-    m_macosControlCentreGlass = false;
+    m_rimLight = dockconfig::kDefaultGlassEffectFx;
+    m_lensing = dockconfig::kDefaultGlassEffectFx;
+    m_dispersion = dockconfig::kDefaultGlassEffectFx;
+    m_specular = dockconfig::kDefaultGlassEffectFx;
+    m_dropShadow = dockconfig::kDefaultGlassEffectFx;
+    m_depthShade = dockconfig::kDefaultGlassEffectFx;
+    m_macosLiquidGlass = dockconfig::kDefaultMacosLiquidGlass;
+    m_macosControlCentreGlass = dockconfig::kDefaultMacosControlCentreGlass;
     m_revealDurationMs = dockconfig::kDefaultRevealDurationMs;
     m_lightPanels = false;
     m_handsFree = true;
-    m_windowPreviews = true;
+    m_windowPreviews = dockconfig::kDefaultWindowPreviews;
     m_qsLayout.clear();
     m_fanSettings.clear();
     m_boostAutoGame = false;

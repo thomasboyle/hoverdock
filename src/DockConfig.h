@@ -58,10 +58,10 @@ public:
     void SetDropShadow(bool enabled) noexcept;
     [[nodiscard]] bool DepthShade() const noexcept;
     void SetDepthShade(bool enabled) noexcept;
-    // Switch between the current dock glass and the macOS 26 Liquid Glass dock replica.
+    // Switch between the macOS 26 Liquid Glass dock replica (default) and the legacy Hoverdock dock glass.
     [[nodiscard]] bool MacosLiquidGlass() const noexcept;
     void SetMacosLiquidGlass(bool enabled) noexcept;
-    // Switch between the current Quick Settings look and the macOS 26 Control Centre liquid glass replica.
+    // Switch between the macOS 26 Control Centre liquid glass replica (default) and the legacy Quick Settings look.
     [[nodiscard]] bool MacosControlCentreGlass() const noexcept;
     void SetMacosControlCentreGlass(bool enabled) noexcept;
     // Dock reveal and hide animation duration in milliseconds (0 = instant, up to 2000ms).
@@ -138,15 +138,15 @@ private:
     bool m_searchHotkey = true;
     bool m_launchAtStartup = false;
     bool m_checkForUpdates = true;
-    bool m_rimLight = true;
-    bool m_lensing = true;
-    bool m_dispersion = true;
+    bool m_rimLight = false;
+    bool m_lensing = false;
+    bool m_dispersion = false;
     float m_frostAmount = 1.0F;
-    bool m_specular = true;
-    bool m_dropShadow = true;
-    bool m_depthShade = true;
-    bool m_macosLiquidGlass = false;
-    bool m_macosControlCentreGlass = false;
+    bool m_specular = false;
+    bool m_dropShadow = false;
+    bool m_depthShade = false;
+    bool m_macosLiquidGlass = true;
+    bool m_macosControlCentreGlass = true;
     int m_revealDurationMs = 50;
     bool m_lightPanels = false;
     bool m_handsFree = true;
