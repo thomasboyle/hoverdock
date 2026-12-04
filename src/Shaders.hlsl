@@ -110,7 +110,7 @@ void Dock27Shape(float2 pixel, float2 outputSize, float dpi,
     halfSize = max(outputSize * 0.5 - float2(marginPx + insetX, marginPx), float2(1.0, 1.0));
     iconS = 2.0 * halfSize.y / kDock27HeightS;
     cornerRadius = max(min(kDock27CornerS * iconS, min(halfSize.x, halfSize.y)), 1.0);
-    if (FxEnabled(scene1.x, (float)DOCK_FX_PANEL) > 0.5 && scene3.y > 0.0)
+    if ((((uint)scene1.x) & (uint)DOCK_FX_PANEL) != 0u && scene3.y > 0.0)
     {
         cornerRadius = max(min(scene3.y, min(halfSize.x, halfSize.y)), 1.0);
     }
