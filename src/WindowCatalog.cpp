@@ -2078,6 +2078,31 @@ std::wstring WindowCatalog::DisplayNameForApp(const PinnedApp& app, HWND running
     return name;
 }
 
+std::wstring WindowCatalog::CachedDisplayNameForApp(const PinnedApp& app, HWND runningWindow,
+    bool* cacheHitOut) {
+    const std::wstring runningExe =
+        runningWindow != nullptr ? ExecutablePath(runningWindow) : std::wstring{};
+    const std::wstring key = app.target + L'|' + app.name + L'|' + runningExe;
+    {
+        const std::lock_guard lock(s_displayNameMutex);
+        const auto cached = s_displayNameCache.find(key);
+        if (cached != s_displayNameCache.end()) {
+            if (cacheHitOut != nullptr) {
+                *cacheHitOut = true;
+            }
+            return cached->second;
+        }
+    }
+    if (cacheHitOut != nullptr) {
+        *cacheHitOut = false;
+    }
+    const std::wstring sanitizedStoredName = SanitizeAppDisplayName(app.name);
+    if (IsUsableDisplayName(sanitizedStoredName)) {
+        return sanitizedStoredName;
+    }
+    return FileNameWithoutExtension(app.target);
+}
+
 std::unordered_map<std::wstring, std::wstring> WindowCatalog::s_displayNameCache;
 std::mutex WindowCatalog::s_displayNameMutex;
 

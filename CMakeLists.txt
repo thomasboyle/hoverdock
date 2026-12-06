@@ -53,6 +53,7 @@ add_executable(Dock WIN32
     src/FileSearchIndex.cpp
     src/FileSearch.cpp
     src/SearchHotkey.cpp
+    src/MouseHook.cpp
     src/ScreenshotHotkey.cpp
     src/ScreenshotController.cpp
     src/DockSearch.cpp

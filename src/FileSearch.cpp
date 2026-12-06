@@ -1091,7 +1091,7 @@ void FileSearchService::SetApps(const std::vector<std::wstring>& appNames) {
     }
     apps.FinishVolume(volume);
     apps.RecomputeZones();
-    std::unique_lock lock(m_indexLock);
+    std::unique_lock lock(m_appsLock);
     m_apps = std::move(apps);
 }
 
@@ -1304,31 +1304,34 @@ bool FileSearchService::LoadCachedIndex(std::unique_ptr<FileIndex>& index, std::
 
 bool FileSearchService::SaveCachedIndex() noexcept {
     try {
-        std::shared_lock lock(m_indexLock);
-        FileSearchMode mode = FileSearchMode::Starting;
-        {
-            std::lock_guard statusLock(m_statusLock);
-            mode = m_status.mode;
-        }
-        if (m_index == nullptr || m_journals.empty() || m_journals.size() > 26 ||
-            m_index->LiveEntryCount() == 0) {
-            return false;
-        }
         const std::wstring path = IndexCachePath();
         if (path.empty()) {
             return false;
         }
-        std::vector<uint8_t> bytes(8);
-        bytes.reserve(m_index->MemoryBytes() + 256);
-        std::memcpy(bytes.data(), &kCacheFileMagic, sizeof(kCacheFileMagic));
-        bytes[4] = static_cast<uint8_t>(mode);
-        bytes[5] = static_cast<uint8_t>(m_journals.size());
-        for (const Journal& j : m_journals) {
-            CachedJournalHeader cj{j.volume, {}, static_cast<uint16_t>(j.letter), j.journalId, j.nextUsn};
-            const auto* cjBytes = reinterpret_cast<const uint8_t*>(&cj);
-            bytes.insert(bytes.end(), cjBytes, cjBytes + sizeof(cj));
+        std::vector<uint8_t> bytes;
+        {
+            std::shared_lock lock(m_indexLock);
+            FileSearchMode mode = FileSearchMode::Starting;
+            {
+                std::lock_guard statusLock(m_statusLock);
+                mode = m_status.mode;
+            }
+            if (m_index == nullptr || m_journals.empty() || m_journals.size() > 26 ||
+                m_index->LiveEntryCount() == 0) {
+                return false;
+            }
+            bytes.resize(8);
+            bytes.reserve(m_index->MemoryBytes() + 256);
+            std::memcpy(bytes.data(), &kCacheFileMagic, sizeof(kCacheFileMagic));
+            bytes[4] = static_cast<uint8_t>(mode);
+            bytes[5] = static_cast<uint8_t>(m_journals.size());
+            for (const Journal& j : m_journals) {
+                CachedJournalHeader cj{j.volume, {}, static_cast<uint16_t>(j.letter), j.journalId, j.nextUsn};
+                const auto* cjBytes = reinterpret_cast<const uint8_t*>(&cj);
+                bytes.insert(bytes.end(), cjBytes, cjBytes + sizeof(cj));
+            }
+            m_index->Serialize(bytes);
         }
-        m_index->Serialize(bytes);
 
         const std::wstring tmpPath = path + L".tmp";
         {
@@ -1695,7 +1698,7 @@ void FileSearchService::SearchThread() {
         const auto started = std::chrono::steady_clock::now();
         const std::string query = ToUtf8(request.query);
         {
-            std::shared_lock lock(m_indexLock);
+            std::shared_lock appsLock(m_appsLock);
             for (const filesearch::Hit& hit : m_apps.Search(query, request.appLimit)) {
                 FileSearchItem item;
                 item.kind = FileSearchItem::Kind::App;
@@ -1703,6 +1706,9 @@ void FileSearchService::SearchThread() {
                 item.name = FromUtf8(m_apps.Name(hit.entry));
                 reply->apps.push_back(std::move(item));
             }
+        }
+        {
+            std::shared_lock lock(m_indexLock);
             if (m_index != nullptr) {
                 for (const filesearch::Hit& hit : m_index->Search(query, request.fileLimit, &state, threads)) {
                     FileSearchItem item;

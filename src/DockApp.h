@@ -12,6 +12,7 @@
 #include "SearchAnimation.h"
 #include "DockReorderAnimation.h"
 #include "SearchHotkey.h"
+#include "MouseHook.h"
 #include "ScreenshotController.h"
 #include "ScreenshotHotkey.h"
 #include "WindowCatalog.h"
@@ -212,6 +213,8 @@ private:
     static constexpr UINT kTrayAsyncResultMessage = WM_APP + 50;
     // Global Print Screen hotkey toggled Hoverdock screenshots.
     static constexpr UINT kScreenshotHotkeyMessage = WM_APP + 51;
+    // Background display-name cache warming completed for a hovered icon.
+    static constexpr UINT kHoverLabelWarmMessage = WM_APP + 52;
     static constexpr UINT_PTR kWeatherTimerId = 10;
     static constexpr UINT_PTR kRefreshTimerId = 1;
     static constexpr UINT_PTR kDeferredRefreshTimerId = 2;
@@ -454,8 +457,6 @@ private:
         LPARAM lParam);
     static LRESULT CALLBACK DockSettingsProcedure(HWND window, UINT message, WPARAM wParam,
         LPARAM lParam);
-    static LRESULT CALLBACK MouseHook(int code, WPARAM wParam, LPARAM lParam);
-    static LRESULT CALLBACK OverflowDismissHook(int code, WPARAM wParam, LPARAM lParam);
     static BOOL CALLBACK FindTaskbarWindow(HWND window, LPARAM data);
 
     LRESULT HandleRendererMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
@@ -911,14 +912,19 @@ private:
         bool* anyTempModeOut = nullptr) noexcept;
     void EnsureTaskbarList();
     [[nodiscard]] bool CollapseNativeTaskbarAppBar(bool force = false);
+    void EnqueueTaskbarAppBarSuppress(std::vector<std::pair<HWND, RECT>> collapseTargets,
+        std::vector<std::pair<HWND, RECT>> removeSecondaryTargets, bool checkAutoHide,
+        bool coalesceIfBusy);
     void StartTaskbarMonitor() noexcept;
     void StopTaskbarMonitor() noexcept;
     void StartCursorWatch() noexcept;
     void StopCursorWatch() noexcept;
+    void PublishMouseHookSnapshot() noexcept;
     void EnsureMouseHook() noexcept;
     void ReinstallMouseHook() noexcept;
     void InstallOverflowDismissHook() noexcept;
     void RemoveOverflowDismissHook() noexcept;
+    void WarmDisplayNameAsync(const PinnedApp& app, HWND runningWindow);
     void DismissQuickSettings();
     void PumpCursorWatch();
     [[nodiscard]] UINT DesiredCursorWatchIntervalMs() const noexcept;
@@ -1003,8 +1009,7 @@ private:
     HWND m_hoverPreviewWindow = nullptr;
     HWND m_dragGhostWindow = nullptr;
     HWND m_searchWindow = nullptr;
-    HHOOK m_mouseHook = nullptr;
-    HHOOK m_overflowDismissHook = nullptr;
+    MouseHookService m_mouseHookService;
     struct HoverLabelCacheEntry {
         std::wstring text;
         SIZE labelSize{};
@@ -1182,8 +1187,6 @@ private:
     UINT m_cursorWatchAppliedMs = 0;
     UINT m_cursorWatchStationaryPumps = 0;
     double m_postWakeUntil = 0.0;
-    std::atomic<uint64_t> m_mouseHookEventCount{0};
-    std::atomic<uint32_t> m_mouseHookEpoch{1};
     uint64_t m_lastHookEventCount = 0;
     uint64_t m_elevatedFgHookCountAtFocus = 0;
     HWINEVENTHOOK m_foregroundHook = nullptr;
@@ -1197,11 +1200,14 @@ private:
     std::atomic<double> m_lastCatalogCompletedAt{0.0};
     // Runs every catalog refresh (BeginBackgroundRefresh) on one COM thread.
     StaWorker m_catalogWorker;
+    // Serializes SHAppBarMessage taskbar suppression IPC off the UI thread.
+    StaWorker m_taskbarWorker;
+    std::atomic<int> m_taskbarPendingJobs{0};
     std::atomic<UINT> m_hiddenCatalogEpoch{0};
     UINT m_hostRefreshHz = 60;
     UINT m_backdropFastPeriodMs = 0;
-    bool m_taskbarStateSaved = false;
-    UINT m_savedTaskbarState = 0;
+    std::atomic<bool> m_taskbarStateSaved{false};
+    std::atomic<UINT> m_savedTaskbarState{0};
     RECT m_savedWorkArea{};
     bool m_workAreaSaved = false;
     bool m_workAreaExpanded = false;
@@ -1304,6 +1310,11 @@ private:
     std::mutex m_refreshSnapshotMutex;
     std::optional<RefreshSnapshot> m_refreshSnapshot;
     std::atomic<UINT> m_pinIconGeneration{0};
+    std::atomic<UINT> m_pinIconActiveGen{0};
+    UINT m_pinIconInFlightExtent = 0;
+    std::vector<std::wstring> m_pinIconInFlightKeys;
+    bool m_pinIconInFlightTrashEmpty = false;
+    bool m_pinIconInFlightTrashFull = false;
     std::mutex m_pinIconMutex;
     std::optional<PinIconResult> m_pinIconPending;
     bool m_rendererInitFailed = false;

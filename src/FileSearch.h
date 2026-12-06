@@ -139,6 +139,7 @@ private:
 
     mutable std::shared_mutex m_indexLock;
     std::unique_ptr<filesearch::FileIndex> m_index;
+    mutable std::shared_mutex m_appsLock;
     filesearch::FileIndex m_apps;
     std::vector<Journal> m_journals;      // index thread only
     std::vector<BYTE> m_journalBuffer;    // index thread only

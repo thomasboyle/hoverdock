@@ -130,6 +130,7 @@ public:
     // One DXGI duplication acquire for this tick. Dock strip and open menu plates
     // share it so a 120 Hz backdrop tick does not consume the frame twice.
     void PollDesktopChanges(HMONITOR hostMonitor = nullptr) noexcept;
+    void WarmDesktopChangeWatch(HMONITOR hostMonitor = nullptr) noexcept;
     void FinishDesktopChangePoll() noexcept;
     [[nodiscard]] bool DesktopRegionChanged(const RECT& region, int popupIndex = -1) noexcept;
     [[nodiscard]] bool HadDesktopActivity() const noexcept;

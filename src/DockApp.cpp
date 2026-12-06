@@ -2571,9 +2571,7 @@ DockApp::~DockApp() {
     DestroyDragGhostWindow();
     StopCursorWatch();
     UnregisterForegroundWatch();
-    if (m_mouseHook != nullptr) {
-        UnhookWindowsHookEx(m_mouseHook);
-    }
+    m_mouseHookService.Stop();
     UnregisterSystemResumeNotifications();
     RestoreTaskbar();
     if (m_singleInstanceMutex != nullptr) {
@@ -2674,11 +2672,11 @@ int DockApp::Run() {
     StartSearchHotkey();
     StartScreenshotHotkey();
 
-    // Install WH_MOUSE_LL right before entering the message loop so hook
-    // callbacks are pumped immediately with zero risk of LowLevelHooksTimeout
-    // silent eviction during cold-boot initialization.
-    m_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, &DockApp::MouseHook, m_instance, 0);
-    if (m_mouseHook == nullptr) {
+    // Run WH_MOUSE_LL on a dedicated high-priority hook thread so cold-boot
+    // D3D12, COM, Explorer IPC, or disk stalls on this UI thread can never
+    // delay Windows's Raw Input Thread or freeze the system cursor.
+    PublishMouseHookSnapshot();
+    if (!m_mouseHookService.Start(m_instance)) {
         Log(L"Low-level mouse hook unavailable; the dock can still be shown by moving over its window.");
     }
     RegisterForegroundWatch();
@@ -2687,6 +2685,7 @@ int DockApp::Run() {
     GetCursorPos(&m_lastCursor);
     m_lastPointerSampleAt = QpcSeconds();
     HandlePointer(m_lastCursor);
+    PublishMouseHookSnapshot();
     if (m_visibility == VisibilityState::Hidden) {
         StartRefreshTimer();
     }
@@ -2787,8 +2786,10 @@ int DockApp::Run() {
                 }
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
+                PublishMouseHookSnapshot();
             }
         }
+        PublishMouseHookSnapshot();
 
     }
 }
@@ -3357,118 +3358,102 @@ LRESULT CALLBACK DockApp::ContextWindowProcedure(HWND window, UINT message, WPAR
     return DefWindowProcW(window, message, wParam, lParam);
 }
 
-LRESULT CALLBACK DockApp::MouseHook(int code, WPARAM wParam, LPARAM lParam) {
-    if (code == HC_ACTION && s_instance != nullptr && s_instance->m_window != nullptr) {
-        s_instance->m_mouseHookEventCount.fetch_add(1, std::memory_order_relaxed);
-        const auto* mouse = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
-        if (wParam == WM_MOUSEMOVE) {
-            s_instance->NoteCursorMonitorForSearchHotkey(mouse->pt);
-        }
-        if (wParam == WM_MOUSEMOVE && !s_instance->IsDragActive() &&
-            s_instance->NeedsHookPointerPost(mouse->pt)) {
-            static POINT s_lastPostedCursor{std::numeric_limits<LONG>::min(),
-                std::numeric_limits<LONG>::min()};
-            static uint32_t s_lastHookEpoch = 0;
-            const uint32_t epoch = s_instance->m_mouseHookEpoch.load(std::memory_order_relaxed);
-            if (epoch != s_lastHookEpoch ||
-                mouse->pt.x != s_lastPostedCursor.x || mouse->pt.y != s_lastPostedCursor.y) {
-                s_lastHookEpoch = epoch;
-                s_lastPostedCursor = mouse->pt;
-                PostMessageW(s_instance->m_window, kPointerMessage,
-                    static_cast<WPARAM>(static_cast<INT_PTR>(mouse->pt.x)),
-                    static_cast<LPARAM>(mouse->pt.y));
-            }
-        } else if ((wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN ||
-                       wParam == WM_MBUTTONDOWN) &&
-            s_instance->IsContextMenuOpen() &&
-            !s_instance->IsCursorOverContextMenu(mouse->pt)) {
-            // Defer dismissal off the WH_MOUSE_LL callback so TrimIdlePanelResources
-            // never runs re-entrantly mid-bake or mid-present.
-            if (s_instance->m_window != nullptr) {
-                PostMessageW(s_instance->m_window, kOverflowDismissMessage, 0, 0);
-            }
-        } else if (wParam == WM_LBUTTONDOWN && s_instance->IsOverflowOpen() &&
-            !s_instance->m_bluetooth.IsPairing() &&
-            !s_instance->IsCursorOverOverflow(mouse->pt) &&
-            !s_instance->IsCursorOverSettings(mouse->pt) &&
-            !s_instance->IsCursorOverContextMenu(mouse->pt) &&
-            s_instance->IconAtScreenPoint(mouse->pt) < 0) {
-            if (s_instance->m_window != nullptr) {
-                PostMessageW(s_instance->m_window, kOverflowDismissMessage, 1, 0);
-            }
-        } else if (wParam == WM_MOUSEWHEEL && s_instance->IsOverflowOpen() &&
-            s_instance->IsCursorOverOverflow(mouse->pt) &&
-            s_instance->m_overflowWindow != nullptr) {
-            // Wheel events go to the focus window, not the cursor window, so a
-            // NOACTIVATE popup would never see them. Intercept here instead.
-            if (s_instance->m_qsPage == QuickSettingsPage::Fans &&
-                s_instance->m_qsFansMaxScroll > 0) {
-                PostMessageW(s_instance->m_window, kOverflowWheelMessage,
-                    static_cast<WPARAM>(static_cast<INT_PTR>(
-                        GET_WHEEL_DELTA_WPARAM(mouse->mouseData))),
-                    0);
-                return 1;
-            }
-            POINT client = mouse->pt;
-            if (ScreenToClient(s_instance->m_overflowWindow, &client) != FALSE) {
-                const int hit = s_instance->OverflowHitIndex(client);
-                if (hit >= 0 &&
-                    static_cast<size_t>(hit) < s_instance->m_overflowHits.size() &&
-                    (s_instance->m_overflowHits[static_cast<size_t>(hit)].kind ==
-                            TrayFlyoutHitKind::Sound ||
-                        s_instance->m_overflowHits[static_cast<size_t>(hit)].kind ==
-                            TrayFlyoutHitKind::VolumeSlider ||
-                        s_instance->m_overflowHits[static_cast<size_t>(hit)].kind ==
-                            TrayFlyoutHitKind::Brightness ||
-                        s_instance->m_overflowHits[static_cast<size_t>(hit)].kind ==
-                            TrayFlyoutHitKind::BrightnessSlider ||
-                        s_instance->m_overflowHits[static_cast<size_t>(hit)].kind ==
-                            TrayFlyoutHitKind::CaptureGain)) {
-                    PostMessageW(s_instance->m_window, kOverflowWheelMessage,
-                        static_cast<WPARAM>(static_cast<INT_PTR>(
-                            GET_WHEEL_DELTA_WPARAM(mouse->mouseData))),
-                        0);
-                    return 1;
+void DockApp::PublishMouseHookSnapshot() noexcept {
+    MouseHookSnapshot snap{};
+    snap.targetWindow = m_window;
+    snap.inputWindow = m_inputWindow;
+    snap.pointerMessage = kPointerMessage;
+    snap.overflowDismissMessage = kOverflowDismissMessage;
+    snap.overflowWheelMessage = kOverflowWheelMessage;
+    snap.searchHotkeySyncMessage = kSearchHotkeySyncMessage;
+    snap.bottomHotZonePx = kBottomHotZonePixels;
+
+    snap.visibility = static_cast<uint8_t>(m_visibility);
+    snap.shellFlyoutHold = m_shellFlyoutHold;
+    snap.isDragActive = IsDragActive();
+    snap.holdPopupOpen = IsSearchOpen() || IsOverflowOpen();
+    snap.hasDockHoverOrGlint =
+        m_hoveredIcon >= 0 || m_hoveredDivider >= 0 || m_glintTargetStrength > 0.0F;
+    snap.searchHotkeyTrackMonitor = m_searchHotkeyTrackMonitor;
+
+    snap.contextMenuOpen = IsContextMenuOpen();
+    snap.overflowOpen = IsOverflowOpen();
+    snap.settingsOpen = IsDockSettingsOpen();
+    snap.bluetoothPairing = snap.overflowOpen && m_bluetooth.IsPairing();
+    snap.fansPageScrollable =
+        snap.overflowOpen && m_qsPage == QuickSettingsPage::Fans && m_qsFansMaxScroll > 0;
+
+    snap.pillScreenBounds = m_pillScreenBounds;
+    snap.hostBounds = m_hostBounds;
+
+    if (m_fgBorderlessValid && m_fgBorderlessCached) {
+        snap.fgBorderlessHwnd = m_fgBorderlessHwnd;
+        snap.fgBorderlessMonitor = m_fgBorderlessMonitor;
+        snap.fgBorderlessSuppress = true;
+    }
+
+    const size_t monCount = (std::min)(m_cachedMonitors.size(), MouseHookSnapshot::kMaxMonitors);
+    snap.monitorCount = monCount;
+    for (size_t i = 0; i < monCount; ++i) {
+        snap.monitors[i] = m_cachedMonitors[i];
+    }
+
+    if (snap.contextMenuOpen && m_contextWindow != nullptr) {
+        GetWindowRect(m_contextWindow, &snap.contextMenuRect);
+    }
+    if (snap.settingsOpen && m_settingsWindow != nullptr) {
+        GetWindowRect(m_settingsWindow, &snap.settingsRect);
+    }
+    if (snap.overflowOpen && m_overflowWindow != nullptr) {
+        GetWindowRect(m_overflowWindow, &snap.overflowRect);
+        POINT overflowOrigin{0, 0};
+        if (ClientToScreen(m_overflowWindow, &overflowOrigin) != FALSE) {
+            size_t wheelCount = 0;
+            for (const TrayFlyoutHit& hit : m_overflowHits) {
+                if (wheelCount >= MouseHookSnapshot::kMaxWheelRects) {
+                    break;
+                }
+                if (hit.kind == TrayFlyoutHitKind::Sound ||
+                    hit.kind == TrayFlyoutHitKind::VolumeSlider ||
+                    hit.kind == TrayFlyoutHitKind::Brightness ||
+                    hit.kind == TrayFlyoutHitKind::BrightnessSlider ||
+                    hit.kind == TrayFlyoutHitKind::CaptureGain) {
+                    RECT screenHit = hit.bounds;
+                    OffsetRect(&screenHit, overflowOrigin.x, overflowOrigin.y);
+                    snap.wheelRects[wheelCount++] = screenHit;
                 }
             }
-        } else if (wParam == WM_LBUTTONUP && s_instance->IsDragActive() &&
-            s_instance->m_inputWindow != nullptr) {
-            PostMessageW(s_instance->m_inputWindow, WM_LBUTTONUP, 0,
-                MAKELPARAM(mouse->pt.x, mouse->pt.y));
+            snap.wheelRectCount = wheelCount;
         }
-    }
-    return CallNextHookEx(nullptr, code, wParam, lParam);
-}
-
-
-LRESULT CALLBACK DockApp::OverflowDismissHook(int code, WPARAM wParam, LPARAM lParam) {
-    if (code == HC_ACTION && s_instance != nullptr &&
-        (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN)) {
-        const auto* key = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
-        if (key != nullptr && key->vkCode == VK_ESCAPE &&
-            (s_instance->IsContextMenuOpen() || s_instance->IsDockSettingsOpen() ||
-                s_instance->IsOverflowOpen())) {
-            PostMessageW(s_instance->m_window, kOverflowDismissMessage, 0, 0);
-            return 1;
+        size_t hitCount = 0;
+        for (size_t i = 0; i < m_iconRenderData.size() &&
+             hitCount < MouseHookSnapshot::kMaxIconHitRects; ++i) {
+            const DockIconRenderData& icon = m_iconRenderData[i];
+            if (icon.kind == DockIconKind::Divider || icon.kind == DockIconKind::TrayDivider) {
+                continue;
+            }
+            RECT hit = icon.bounds;
+            if (icon.kind == DockIconKind::Tray || icon.kind == DockIconKind::Clock ||
+                icon.kind == DockIconKind::Weather || icon.kind == DockIconKind::Trash) {
+                hit.top = 0;
+                hit.bottom = static_cast<LONG>(m_dockHeight);
+            }
+            OffsetRect(&hit, m_windowX, m_currentY);
+            snap.iconHitRects[hitCount++] = hit;
         }
+        snap.iconHitCount = hitCount;
     }
-    return CallNextHookEx(nullptr, code, wParam, lParam);
+
+    m_mouseHookService.UpdateSnapshot(snap);
 }
 
 void DockApp::InstallOverflowDismissHook() noexcept {
-    if (m_overflowDismissHook != nullptr || m_instance == nullptr) {
-        return;
-    }
-    m_overflowDismissHook = SetWindowsHookExW(WH_KEYBOARD_LL, &DockApp::OverflowDismissHook,
-        m_instance, 0);
+    PublishMouseHookSnapshot();
+    m_mouseHookService.SetEscapeDismissEnabled(true);
 }
 
 void DockApp::RemoveOverflowDismissHook() noexcept {
-    if (m_overflowDismissHook == nullptr) {
-        return;
-    }
-    UnhookWindowsHookEx(m_overflowDismissHook);
-    m_overflowDismissHook = nullptr;
+    m_mouseHookService.SetEscapeDismissEnabled(false);
 }
 
 void DockApp::DismissQuickSettings() {
@@ -3828,7 +3813,7 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
         // the cadence sync so Task Manager / fullscreen transitions take effect now.
         m_elevatedForegroundValid = false;
         m_elevatedForegroundHwnd = nullptr;
-        m_elevatedFgHookCountAtFocus = m_mouseHookEventCount.load(std::memory_order_relaxed);
+        m_elevatedFgHookCountAtFocus = m_mouseHookService.EventCount();
         m_cursorWatchCalm = false;
         m_cursorWatchStationaryPumps = 0;
         m_fgBorderlessValid = false;
@@ -4264,6 +4249,12 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
         m_screenshot.Toggle(m_window);
         return 0;
 
+    case kHoverLabelWarmMessage:
+        if (m_hoveredIcon >= 0 && m_visibility == VisibilityState::Visible) {
+            UpdateHoverLabel(true);
+        }
+        return 0;
+
     case kSearchMftAccessMessage:
         m_searchMftPrompting = false;
         if (wParam != 0) {
@@ -4645,8 +4636,8 @@ LRESULT DockApp::HandleInputMessage(HWND window, UINT message, WPARAM wParam, LP
             return 0;
         }
         HandlePointer(point);
-        const uint64_t hookEvents = m_mouseHookEventCount.load(std::memory_order_relaxed);
-        if (wake_policy::ShouldReinstallDeadMouseHook(m_mouseHook != nullptr,
+        const uint64_t hookEvents = m_mouseHookService.EventCount();
+        if (wake_policy::ShouldReinstallDeadMouseHook(m_mouseHookService.IsMouseInstalled(),
                 IsElevatedForeground(), m_sessionLocked, true,
                 m_lastHookEventCount, hookEvents)) {
             Log(L"Client move detected silent mouse-hook eviction; reinstalling.");
@@ -5664,9 +5655,13 @@ void DockApp::UpdateHoverLabel(bool forceGlassRefresh) {
         text = SystemTray::LabelForSlot(m_iconRenderData[static_cast<size_t>(m_hoveredIcon)].traySlot,
             m_tray.Status());
     } else if (static_cast<size_t>(m_hoveredIcon) < m_displayApps.size()) {
-        text = WindowCatalog::DisplayNameForApp(
-            m_displayApps[static_cast<size_t>(m_hoveredIcon)].app,
-            m_displayApps[static_cast<size_t>(m_hoveredIcon)].runningWindow);
+        const DisplayApp& hoveredApp = m_displayApps[static_cast<size_t>(m_hoveredIcon)];
+        bool nameCached = true;
+        text = WindowCatalog::CachedDisplayNameForApp(
+            hoveredApp.app, hoveredApp.runningWindow, &nameCached);
+        if (!nameCached) {
+            WarmDisplayNameAsync(hoveredApp.app, hoveredApp.runningWindow);
+        }
     }
     if (text.empty() || text.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
         HideHoverLabel();
@@ -6084,7 +6079,12 @@ bool DockApp::TryShowHoverPreview(const DisplayApp& displayApp, float scale, LON
         GetWindowTextW(previewSource, rawTitleBuf, static_cast<int>(std::size(rawTitleBuf)));
     const std::wstring_view rawTitle(
         rawTitleBuf, titleLen > 0 ? static_cast<size_t>(titleLen) : 0U);
-    const std::wstring appName = WindowCatalog::DisplayNameForApp(displayApp.app, previewSource);
+    bool nameCached = true;
+    const std::wstring appName = WindowCatalog::CachedDisplayNameForApp(
+        displayApp.app, previewSource, &nameCached);
+    if (!nameCached) {
+        WarmDisplayNameAsync(displayApp.app, previewSource);
+    }
     const std::wstring title = hover_preview_policy::SelectPreviewTitle(rawTitle, appName);
 
     const size_t cardBytes =
@@ -6207,6 +6207,10 @@ DockApp::IconLoadRequest DockApp::PrepareIconLoad() {
     // A full reload supersedes any in-flight incremental pin-icon work, which
     // was extracted for a possibly different extent.
     ++m_pinIconGeneration;
+    m_pinIconInFlightExtent = 0;
+    m_pinIconInFlightKeys.clear();
+    m_pinIconInFlightTrashEmpty = false;
+    m_pinIconInFlightTrashFull = false;
     m_trashIconsLoading = false;
     {
         const std::lock_guard lock(m_pinIconMutex);
@@ -6287,6 +6291,7 @@ void DockApp::FinishRendererInitialization() {
 
     EnsureMissingPinIconsAsync();
     RefreshRunningWindows(true);
+    m_renderer.WarmDesktopChangeWatch(m_hostMonitor);
     RegisterTrashNotify();
     RegisterTrashDropTarget();
     RefreshTrash(true);
@@ -6528,39 +6533,29 @@ void DockApp::EnsureTrayIcons() {
 }
 
 void DockApp::RefreshTray(bool forceLayout) {
-    // Steady visible-idle fast path: the dock face only shows clock/battery, so
-    // the 1 Hz tick skips WLAN/COM-audio/power-scheme IPC unless Quick Settings
-    // is open (its tiles need volume/network/brightness). When Quick Settings is
-    // open on the periodic 1 Hz tick (!forceLayout), offload the COM/WLAN/audio
-    // IPC to the persistent STA worker so WH_MOUSE_LL on the UI thread never stalls.
+    // Never run synchronous COM/WLAN/NLA/audio RPC on the UI thread (especially
+    // on the first dock reveal at boot while Windows services are still starting).
+    // Clock + battery refresh synchronously in microseconds; full status for
+    // Quick Settings runs asynchronously on m_catalogWorker.
     const bool popupOpen = IsOverflowOpen();
-    // Live tray list while the Tray page is open (registry + process scan
-    // on a worker). inFlight guard collapses overlapping requests.
     if (popupOpen && m_qsPage == QuickSettingsPage::SystemTray) {
         RequestTrayIconsAsync();
     }
-    bool changed = false;
-    if (forceLayout) {
-        changed = m_tray.Refresh() || forceLayout;
-    } else if (popupOpen) {
-        changed = m_tray.RefreshForDock();
-        if (!m_trayStatusInFlight.exchange(true, std::memory_order_acq_rel)) {
-            const int ddcPercent = m_tray.CachedDdcPercent();
-            const HWND targetWindow = m_window;
-            m_catalogWorker.Post([this, ddcPercent, targetWindow]() {
-                TrayStatus snapshot = SystemTray::QueryFullStatus(ddcPercent);
-                {
-                    const std::lock_guard lock(m_trayStatusMutex);
-                    m_trayStatusPending = std::move(snapshot);
-                }
-                m_trayStatusInFlight.store(false, std::memory_order_release);
-                if (targetWindow != nullptr) {
-                    PostMessageW(targetWindow, kTrayAsyncResultMessage, 0, 0);
-                }
-            });
-        }
-    } else {
-        changed = m_tray.RefreshForDock();
+    const bool changed = m_tray.RefreshForDock() || forceLayout;
+    if (popupOpen && !m_trayStatusInFlight.exchange(true, std::memory_order_acq_rel)) {
+        const int ddcPercent = m_tray.CachedDdcPercent();
+        const HWND targetWindow = m_window;
+        m_catalogWorker.Post([this, ddcPercent, targetWindow]() {
+            TrayStatus snapshot = SystemTray::QueryFullStatus(ddcPercent);
+            {
+                const std::lock_guard lock(m_trayStatusMutex);
+                m_trayStatusPending = std::move(snapshot);
+            }
+            m_trayStatusInFlight.store(false, std::memory_order_release);
+            if (targetWindow != nullptr) {
+                PostMessageW(targetWindow, kTrayAsyncResultMessage, 0, 0);
+            }
+        });
     }
     // Trash polls on the same 1 Hz tick (SHQueryRecycleBin is one cheap syscall).
     RefreshTrash(false);
@@ -6572,7 +6567,7 @@ void DockApp::RefreshTray(bool forceLayout) {
         QueueOverflowPaint();
     }
     // Non-blocking: the 1 Hz clock tick must not Present(1)/vsync-wait on the
-    // UI thread that services WH_MOUSE_LL (hitch while hovering the dock).
+    // UI thread while hovering the dock.
     QueueRenderFrame(false);
 }
 
@@ -7493,10 +7488,7 @@ void DockApp::SyncBoostDockQuiesce(
     m_mouseHookSuspendedForBoost = shouldSuspendForBoost;
     m_mouseHookSuspendedForExclusiveFullscreen = shouldSuspendForExclusiveFs;
     if (wantSuspended && !wasSuspended) {
-        if (m_mouseHook != nullptr) {
-            UnhookWindowsHookEx(m_mouseHook);
-            m_mouseHook = nullptr;
-        }
+        m_mouseHookService.SetMouseEnabled(false);
         SyncCursorWatchInterval();
         Log(shouldSuspendForBoost
             ? L"Boost: suspended WH_MOUSE_LL during fullscreen cursor-clipped game."
@@ -8431,6 +8423,7 @@ void DockApp::BeginOverflowShow() {
     m_bluetooth.RequestRefresh(false);
     qsOpenMark(L"BluetoothRequestRefresh");
     if (m_visibility == VisibilityState::Visible) {
+        RefreshTray(false);
         StartTrayTimer();
     }
     qsOpenMark(L"BeginOverflowShow-done");
@@ -12991,7 +12984,7 @@ void DockApp::HandlePointer(POINT cursor) {
         }
     }
     m_lastCursor = cursor;
-    m_lastHookEventCount = m_mouseHookEventCount.load(std::memory_order_relaxed);
+    m_lastHookEventCount = m_mouseHookService.EventCount();
     m_lastPointerSampleAt = now;
     UpdateGlintTarget(cursor);
     if (IsDragActive()) {
@@ -15290,6 +15283,11 @@ void DockApp::BeginBackgroundRefresh(bool force) {
                 if (app.app.target == kDividerTarget) {
                     continue;
                 }
+                if (!IsSpecialDockTarget(app.app.target)) {
+                    // Warm display-name cache off the UI thread so first hover
+                    // never hits cold-disk GetFileVersionInfoW / Shell COM.
+                    static_cast<void>(WindowCatalog::DisplayNameForApp(app.app, app.runningWindow));
+                }
                 const std::wstring key = WindowCatalog::IconCacheKey(app.app);
                 if (generation != m_refreshGeneration.load()) {
                     return;
@@ -15466,13 +15464,39 @@ void DockApp::EnsureMissingPinIconsAsync(bool forceAll) {
     if (missing.empty() && !needTrashEmpty && !needTrashFull) {
         return;
     }
+
+    const UINT extent =
+        m_loadedIconExtent != 0 ? m_loadedIconExtent : IconPixelExtent();
+    const UINT activeGen = m_pinIconActiveGen.load(std::memory_order_acquire);
+    if (!forceAll && activeGen != 0 &&
+        activeGen == m_pinIconGeneration.load(std::memory_order_acquire) &&
+        extent == m_pinIconInFlightExtent &&
+        (!needTrashEmpty || m_pinIconInFlightTrashEmpty) &&
+        (!needTrashFull || m_pinIconInFlightTrashFull)) {
+        const bool allCovered = std::ranges::all_of(missing, [this](const MissingIcon& icon) {
+            return std::ranges::find(m_pinIconInFlightKeys, icon.key) !=
+                m_pinIconInFlightKeys.end();
+        });
+        if (allCovered) {
+            return;
+        }
+    }
+
     if (needTrashEmpty || needTrashFull) {
         m_trashIconsLoading = true;
     }
 
     const UINT generation = ++m_pinIconGeneration;
-    const UINT extent =
-        m_loadedIconExtent != 0 ? m_loadedIconExtent : IconPixelExtent();
+    m_pinIconActiveGen.store(generation, std::memory_order_release);
+    m_pinIconInFlightExtent = extent;
+    m_pinIconInFlightTrashEmpty = needTrashEmpty;
+    m_pinIconInFlightTrashFull = needTrashFull;
+    m_pinIconInFlightKeys.clear();
+    m_pinIconInFlightKeys.reserve(missing.size());
+    for (const MissingIcon& icon : missing) {
+        m_pinIconInFlightKeys.push_back(icon.key);
+    }
+
     const UINT trashExtent = m_renderer.IconAtlasPixelExtent();
     const HWND replyWindow = m_window;
     {
@@ -15481,6 +15505,14 @@ void DockApp::EnsureMissingPinIconsAsync(bool forceAll) {
     }
     std::thread([this, generation, replyWindow, extent, trashExtent, needTrashEmpty, needTrashFull,
                     work = std::move(missing)]() {
+        struct ActiveGenGuard {
+            std::atomic<UINT>& activeGen;
+            UINT gen;
+            ~ActiveGenGuard() {
+                UINT expected = gen;
+                activeGen.compare_exchange_strong(expected, 0U, std::memory_order_acq_rel);
+            }
+        } activeGenGuard{m_pinIconActiveGen, generation};
         const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         struct ComGuard {
             bool owned = false;
@@ -15558,6 +15590,9 @@ void DockApp::ApplyPinIcons(UINT generation) {
         m_pinIconPending.reset();
     }
     m_trashIconsLoading = false;
+    m_pinIconInFlightKeys.clear();
+    m_pinIconInFlightTrashEmpty = false;
+    m_pinIconInFlightTrashFull = false;
     std::vector<std::wstring> targets;
     std::vector<std::vector<uint8_t>> pixels;
     targets.reserve(result.targets.size());
@@ -15591,6 +15626,80 @@ void DockApp::ApplyPinIcons(UINT generation) {
     QueueRenderFrame(false);
 }
 
+void DockApp::WarmDisplayNameAsync(const PinnedApp& app, HWND runningWindow) {
+    if (m_window == nullptr) {
+        return;
+    }
+    const HWND reply = m_window;
+    m_catalogWorker.Post([app, runningWindow, reply]() {
+        static_cast<void>(WindowCatalog::DisplayNameForApp(app, runningWindow));
+        if (IsWindow(reply) != FALSE) {
+            PostMessageW(reply, kHoverLabelWarmMessage, 0, 0);
+        }
+    });
+}
+
+void DockApp::EnqueueTaskbarAppBarSuppress(std::vector<std::pair<HWND, RECT>> collapseTargets,
+    std::vector<std::pair<HWND, RECT>> removeSecondaryTargets, bool checkAutoHide,
+    bool coalesceIfBusy) {
+    if (collapseTargets.empty() && removeSecondaryTargets.empty() && !checkAutoHide) {
+        return;
+    }
+    if (coalesceIfBusy && m_taskbarPendingJobs.load(std::memory_order_acquire) > 0) {
+        return;
+    }
+    m_taskbarPendingJobs.fetch_add(1, std::memory_order_acq_rel);
+    m_taskbarWorker.Post([this, collapseTargets = std::move(collapseTargets),
+                             removeSecondaryTargets = std::move(removeSecondaryTargets),
+                             checkAutoHide]() {
+        struct JobGuard {
+            std::atomic<int>& counter;
+            ~JobGuard() { counter.fetch_sub(1, std::memory_order_acq_rel); }
+        } guard{m_taskbarPendingJobs};
+
+        if (checkAutoHide) {
+            const UINT taskbarState = GetTaskbarAppBarState();
+            if (!m_taskbarStateSaved.exchange(true, std::memory_order_acq_rel)) {
+                m_savedTaskbarState.store(taskbarState, std::memory_order_release);
+            }
+            if ((taskbarState & ABS_AUTOHIDE) != 0) {
+                SetTaskbarAppBarState(taskbarState & ~ABS_AUTOHIDE);
+            }
+        }
+        for (const auto& [tray, monitorBounds] : collapseTargets) {
+            if (tray == nullptr || IsWindow(tray) == FALSE) {
+                continue;
+            }
+            APPBARDATA data{};
+            data.cbSize = sizeof(data);
+            data.hWnd = tray;
+            data.uEdge = ABE_BOTTOM;
+            data.rc = {monitorBounds.left, monitorBounds.bottom, monitorBounds.right,
+                monitorBounds.bottom};
+            SHAppBarMessage(ABM_QUERYPOS, &data);
+            data.rc.top = data.rc.bottom;
+            SHAppBarMessage(ABM_SETPOS, &data);
+            SHAppBarMessage(ABM_WINDOWPOSCHANGED, &data);
+            SetWindowPos(tray, HWND_BOTTOM, monitorBounds.left, monitorBounds.bottom,
+                monitorBounds.right - monitorBounds.left, 0,
+                SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_ASYNCWINDOWPOS);
+        }
+        for (const auto& [tray, monitorBounds] : removeSecondaryTargets) {
+            if (tray == nullptr || IsWindow(tray) == FALSE) {
+                continue;
+            }
+            APPBARDATA data{};
+            data.cbSize = sizeof(data);
+            data.hWnd = tray;
+            SHAppBarMessage(ABM_REMOVE, &data);
+            HideTaskbarWindow(tray);
+            SetWindowPos(tray, HWND_BOTTOM, monitorBounds.left, monitorBounds.bottom,
+                monitorBounds.right - monitorBounds.left, 0,
+                SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_ASYNCWINDOWPOS);
+        }
+    });
+}
+
 void DockApp::HideTaskbar() {
     SuppressNativeTaskbar();
     StartTaskbarMonitor();
@@ -15601,11 +15710,11 @@ void DockApp::RestoreTaskbar() {
     m_shellFlyoutHoldUntil = 0.0;
     m_shellFlyoutSeen = false;
     StopTaskbarMonitor();
+    m_taskbarWorker.Stop();
     ClearWakeLayout();
     DestroyFullscreenClaimWindows();
-    if (m_taskbarStateSaved) {
-        SetTaskbarAppBarState(m_savedTaskbarState);
-        m_taskbarStateSaved = false;
+    if (m_taskbarStateSaved.exchange(false, std::memory_order_acq_rel)) {
+        SetTaskbarAppBarState(m_savedTaskbarState.load(std::memory_order_acquire));
     }
 
     std::vector<HWND> taskbars;
@@ -15639,10 +15748,9 @@ void DockApp::RestoreTaskbar() {
 }
 
 void DockApp::SuppressNativeTaskbar() {
-    if (!m_taskbarStateSaved) {
-        m_savedTaskbarState = GetTaskbarAppBarState();
-        m_taskbarStateSaved = true;
-    }
+    // Offload SHAppBarMessage(ABM_GETSTATE/ABM_SETSTATE) to m_taskbarWorker so
+    // a busy Explorer at logon never stalls the UI thread.
+    EnqueueTaskbarAppBarSuppress({}, {}, true, false);
     // ITaskbarList::HrInit can fail once the taskbar is hidden/collapsed, so
     // establish the list first while Explorer is still in its normal state.
     EnsureTaskbarList();
@@ -15674,11 +15782,6 @@ void DockApp::SuppressNativeTaskbar() {
             m_savedWorkArea.bottom -= strip;
         }
         m_workAreaSaved = true;
-    }
-
-    const UINT taskbarState = GetTaskbarAppBarState();
-    if ((taskbarState & ABS_AUTOHIDE) != 0) {
-        SetTaskbarAppBarState(taskbarState & ~ABS_AUTOHIDE);
     }
 
     m_hiddenTaskbars.clear();
@@ -15801,6 +15904,7 @@ bool DockApp::ExpandSecondaryMonitorWorkAreas(bool force) {
         reinterpret_cast<LPARAM>(&m_monitorEnumScratch));
     const std::vector<std::pair<HMONITOR, RECT>>& monitors = m_monitorEnumScratch;
     bool changed = false;
+    std::vector<std::pair<HWND, RECT>> removeSecondaryTargets;
     for (const auto& [monitor, bounds] : monitors) {
         MONITORINFO information{sizeof(information)};
         if (GetMonitorInfoW(monitor, &information) == FALSE) {
@@ -15837,16 +15941,16 @@ bool DockApp::ExpandSecondaryMonitorWorkAreas(bool force) {
                 continue;
             }
 
-            APPBARDATA data{};
-            data.cbSize = sizeof(data);
-            data.hWnd = tray;
-            SHAppBarMessage(ABM_REMOVE, &data);
+            removeSecondaryTargets.emplace_back(tray, information.rcMonitor);
             HideTaskbarWindow(tray);
             SetWindowPos(tray, HWND_BOTTOM, information.rcMonitor.left, information.rcMonitor.bottom,
                 information.rcMonitor.right - information.rcMonitor.left, 0,
                 SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_ASYNCWINDOWPOS);
             changed = true;
         }
+    }
+    if (!removeSecondaryTargets.empty()) {
+        EnqueueTaskbarAppBarSuppress({}, std::move(removeSecondaryTargets), false, !force);
     }
     return changed;
 }
@@ -16045,6 +16149,7 @@ bool DockApp::CollapseNativeTaskbarAppBar(bool force) {
     CollectTaskbarWindows(m_taskbarEnumScratch);
     const std::vector<HWND>& taskbars = m_taskbarEnumScratch;
     bool collapsed = false;
+    std::vector<std::pair<HWND, RECT>> collapseTargets;
     m_collapsedTaskbarScratch.clear();
     if (m_collapsedTaskbarScratch.capacity() < taskbars.size()) {
         m_collapsedTaskbarScratch.reserve(taskbars.size());
@@ -16062,20 +16167,6 @@ bool DockApp::CollapseNativeTaskbarAppBar(bool force) {
         }
 
         const bool visible = IsWindowVisible(tray) != FALSE;
-        wchar_t className[64]{};
-        GetClassNameW(tray, className, static_cast<int>(std::size(className)));
-        bool hasAppBarRect = false;
-        RECT appBarRect{};
-        if (std::wstring_view(className) == L"Shell_TrayWnd") {
-            APPBARDATA posData{};
-            posData.cbSize = sizeof(posData);
-            posData.hWnd = tray;
-            if (SHAppBarMessage(ABM_GETTASKBARPOS, &posData) != 0) {
-                hasAppBarRect = true;
-                appBarRect = posData.rc;
-            }
-        }
-
         const RECT* lastCollapsedPtr = nullptr;
         for (const auto& [knownWindow, knownRect] : m_collapsedTaskbars) {
             if (knownWindow == tray) {
@@ -16084,24 +16175,18 @@ bool DockApp::CollapseNativeTaskbarAppBar(bool force) {
             }
         }
 
+        // Avoid synchronous SHAppBarMessage(ABM_GETTASKBARPOS) on the UI thread;
+        // local window rect + work-area state already detect uncollapsed bars.
         if (!wake_policy::ShouldCollapseTaskbarAppBar(force, visible,
                 trayRect, monitorBounds, monitorWorkAreaFull,
-                hasAppBarRect, appBarRect, lastCollapsedPtr)) {
+                false, RECT{}, lastCollapsedPtr)) {
             if (lastCollapsedPtr != nullptr) {
                 m_collapsedTaskbarScratch.emplace_back(tray, *lastCollapsedPtr);
             }
             continue;
         }
 
-        APPBARDATA data{};
-        data.cbSize = sizeof(data);
-        data.hWnd = tray;
-        data.uEdge = ABE_BOTTOM;
-        data.rc = {monitorBounds.left, monitorBounds.bottom, monitorBounds.right, monitorBounds.bottom};
-        SHAppBarMessage(ABM_QUERYPOS, &data);
-        data.rc.top = data.rc.bottom;
-        SHAppBarMessage(ABM_SETPOS, &data);
-        SHAppBarMessage(ABM_WINDOWPOSCHANGED, &data);
+        collapseTargets.emplace_back(tray, monitorBounds);
         SetWindowPos(tray, HWND_BOTTOM, monitorBounds.left, monitorBounds.bottom,
             monitorBounds.right - monitorBounds.left, 0,
             SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_ASYNCWINDOWPOS);
@@ -16111,6 +16196,9 @@ bool DockApp::CollapseNativeTaskbarAppBar(bool force) {
         collapsed = true;
     }
     m_collapsedTaskbars.swap(m_collapsedTaskbarScratch);
+    if (!collapseTargets.empty()) {
+        EnqueueTaskbarAppBarSuppress(std::move(collapseTargets), {}, false, !force);
+    }
     return collapsed;
 }
 
@@ -16163,11 +16251,7 @@ bool DockApp::MaintainNativeTaskbarSuppression() {
     }
 
     bool corrected = false;
-    const UINT taskbarState = GetTaskbarAppBarState();
-    if ((taskbarState & ABS_AUTOHIDE) != 0) {
-        SetTaskbarAppBarState(taskbarState & ~ABS_AUTOHIDE);
-        corrected = true;
-    }
+    EnqueueTaskbarAppBarSuppress({}, {}, true, true);
 
     corrected = CollapseNativeTaskbarAppBar() || corrected;
     CollectTaskbarWindows(m_taskbarEnumScratch);
@@ -16230,24 +16314,24 @@ void DockApp::StopCursorWatch() noexcept {
 }
 
 void DockApp::EnsureMouseHook() noexcept {
-    if (m_mouseHook != nullptr || m_instance == nullptr || m_sessionLocked ||
+    if (m_mouseHookService.IsMouseInstalled() || m_instance == nullptr || m_sessionLocked ||
         m_mouseHookSuspendedForBoost || m_mouseHookSuspendedForExclusiveFullscreen) {
         return;
     }
-    m_mouseHookEpoch.fetch_add(1, std::memory_order_relaxed);
-    m_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, &DockApp::MouseHook, m_instance, 0);
-    m_lastHookEventCount = m_mouseHookEventCount.load(std::memory_order_relaxed);
-    if (m_mouseHook == nullptr) {
-        Log(L"Low-level mouse hook reinstall failed.");
-    }
+    PublishMouseHookSnapshot();
+    m_mouseHookService.SetMouseEnabled(true);
+    m_lastHookEventCount = m_mouseHookService.EventCount();
 }
 
 void DockApp::ReinstallMouseHook() noexcept {
-    if (m_mouseHook != nullptr) {
-        UnhookWindowsHookEx(m_mouseHook);
-        m_mouseHook = nullptr;
+    if (m_instance == nullptr || m_sessionLocked ||
+        m_mouseHookSuspendedForBoost || m_mouseHookSuspendedForExclusiveFullscreen) {
+        m_mouseHookService.SetMouseEnabled(false);
+        return;
     }
-    EnsureMouseHook();
+    PublishMouseHookSnapshot();
+    m_mouseHookService.ReinstallMouse();
+    m_lastHookEventCount = m_mouseHookService.EventCount();
 }
 
 UINT DockApp::DesiredCursorWatchIntervalMs() const noexcept {
@@ -16259,26 +16343,27 @@ UINT DockApp::DesiredCursorWatchIntervalMs() const noexcept {
     // UIPI-block WH_MOUSE_LL. When Hidden with a healthy hook outside wake,
     // return 0: no timer — hot-zone entry arrives via the hook; FG changes
     // arrive via WinEvent.
+    const bool hasHook = m_mouseHookService.IsMouseInstalled();
     if (m_visibility == VisibilityState::Hidden) {
         if (m_mouseHookSuspendedForBoost || m_mouseHookSuspendedForExclusiveFullscreen) {
             return kCursorWatchHiddenIntervalMs;
         }
-        if (m_mouseHook == nullptr ||
+        if (!hasHook ||
             wake_policy::ShouldUsePostWakeCursorWatch(
                 true, m_sessionLocked, QpcSeconds(), m_postWakeUntil)) {
             return kCursorWatchIntervalMs;
         }
         if (IsElevatedForeground()) {
-            return wake_policy::DesiredHiddenElevatedWatchMs(m_mouseHook != nullptr,
+            return wake_policy::DesiredHiddenElevatedWatchMs(hasHook,
                 m_elevatedFgHookCountAtFocus,
-                m_mouseHookEventCount.load(std::memory_order_relaxed),
+                m_mouseHookService.EventCount(),
                 m_cursorWatchCalm, kCursorWatchIntervalMs, kCursorWatchCalmIntervalMs);
         }
         return kCursorWatchHiddenIntervalMs;
     }
     if (m_visibility == VisibilityState::Visible && m_cursorWatchCalm && !IsDragActive() &&
         !IsContextMenuOpen()) {
-        if (m_mouseHook != nullptr && !IsElevatedForeground() &&
+        if (hasHook && !IsElevatedForeground() &&
             !wake_policy::ShouldUsePostWakeCursorWatch(
                 true, m_sessionLocked, QpcSeconds(), m_postWakeUntil)) {
             return active_dock_policy::kCalmHealthyHookWatchMs;
@@ -16445,8 +16530,8 @@ void DockApp::PumpCursorWatch() {
         m_cursorWatchStationaryPumps = 0;
         SyncCursorWatchInterval();
     }
-    const uint64_t hookEvents = m_mouseHookEventCount.load(std::memory_order_relaxed);
-    if (wake_policy::ShouldReinstallDeadMouseHook(m_mouseHook != nullptr,
+    const uint64_t hookEvents = m_mouseHookService.EventCount();
+    if (wake_policy::ShouldReinstallDeadMouseHook(m_mouseHookService.IsMouseInstalled(),
             IsElevatedForeground(), m_sessionLocked, true,
             m_lastHookEventCount, hookEvents)) {
         Log(L"Cursor watch detected silent mouse-hook eviction; reinstalling.");

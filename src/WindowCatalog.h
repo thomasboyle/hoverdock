@@ -75,6 +75,10 @@ public:
         HWND runningWindow = nullptr);
     [[nodiscard]] static std::wstring DisplayNameForApp(const PinnedApp& app,
         HWND runningWindow = nullptr);
+    // Non-blocking lookup for UI hover paths: returns cached name or an
+    // instant in-memory fallback (no COM or cold-disk version-resource I/O).
+    [[nodiscard]] static std::wstring CachedDisplayNameForApp(const PinnedApp& app,
+        HWND runningWindow = nullptr, bool* cacheHitOut = nullptr);
 
 private:
     struct PinMatchProfile {

@@ -19,6 +19,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -2265,6 +2267,24 @@ struct StripWatchState {
     bool primed = false;
 };
 
+struct StripWatchAsyncState {
+    std::mutex mutex;
+    uint64_t generation = 0;
+    bool inFlight = false;
+    bool ready = false;
+    bool failed = false;
+    HMONITOR monitor = nullptr;
+    ComPtr<ID3D11Device> device;
+    ComPtr<IDXGIOutputDuplication> duplication;
+    RECT desktop{};
+    bool identityRotation = false;
+};
+
+std::shared_ptr<StripWatchAsyncState>& StripWatchAsync() {
+    static auto state = std::make_shared<StripWatchAsyncState>();
+    return state;
+}
+
 StripWatchState g_stripWatch{};
 
 void ResetStripWatch() noexcept {
@@ -2275,6 +2295,20 @@ void ResetStripWatch() noexcept {
     g_stripWatch.retryAfter = 0;
     g_stripWatch.identityRotation = false;
     g_stripWatch.primed = false;
+    try {
+        auto& asyncState = StripWatchAsync();
+        const std::lock_guard lock(asyncState->mutex);
+        ++asyncState->generation;
+        asyncState->inFlight = false;
+        asyncState->ready = false;
+        asyncState->failed = false;
+        asyncState->monitor = nullptr;
+        asyncState->duplication.Reset();
+        asyncState->device.Reset();
+        asyncState->desktop = {};
+        asyncState->identityRotation = false;
+    } catch (...) {
+    }
 }
 
 bool RectsIntersect(const RECT& left, const RECT& right) noexcept {
@@ -2300,73 +2334,137 @@ bool EnsureStripWatch(HMONITOR monitor) {
         return false;
     }
 
-    g_stripWatch.duplication.Reset();
-    g_stripWatch.device.Reset();
-    g_stripWatch.monitor = monitor;
-    g_stripWatch.desktop = {};
-    g_stripWatch.identityRotation = false;
-    g_stripWatch.primed = false;
-
-    ComPtr<IDXGIFactory1> factory;
-    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
-        g_stripWatch.retryAfter = now + 30000ULL;
-        return false;
-    }
-
-    ComPtr<IDXGIAdapter1> matchAdapter;
-    ComPtr<IDXGIOutput> matchOutput;
-    DXGI_OUTPUT_DESC matchDesc{};
-    bool found = false;
-    for (UINT adapterIndex = 0; !found; ++adapterIndex) {
-        ComPtr<IDXGIAdapter1> adapter;
-        if (factory->EnumAdapters1(adapterIndex, adapter.GetAddressOf()) == DXGI_ERROR_NOT_FOUND) {
-            break;
-        }
-        for (UINT outputIndex = 0; !found; ++outputIndex) {
-            ComPtr<IDXGIOutput> output;
-            if (adapter->EnumOutputs(outputIndex, output.GetAddressOf()) == DXGI_ERROR_NOT_FOUND) {
-                break;
+    auto& asyncState = StripWatchAsync();
+    uint64_t launchGen = 0;
+    {
+        const std::lock_guard lock(asyncState->mutex);
+        if (asyncState->ready && asyncState->monitor == monitor) {
+            asyncState->ready = false;
+            if (asyncState->failed || asyncState->duplication == nullptr) {
+                g_stripWatch.duplication.Reset();
+                g_stripWatch.device.Reset();
+                g_stripWatch.monitor = monitor;
+                g_stripWatch.desktop = {};
+                g_stripWatch.identityRotation = false;
+                g_stripWatch.primed = false;
+                g_stripWatch.retryAfter = now + 30000ULL;
+                asyncState->duplication.Reset();
+                asyncState->device.Reset();
+                return false;
             }
-            DXGI_OUTPUT_DESC desc{};
-            if (FAILED(output->GetDesc(&desc)) || desc.Monitor != monitor) {
-                continue;
-            }
-            matchAdapter = adapter;
-            matchOutput = output;
-            matchDesc = desc;
-            found = true;
+            g_stripWatch.device = std::move(asyncState->device);
+            g_stripWatch.duplication = std::move(asyncState->duplication);
+            g_stripWatch.desktop = asyncState->desktop;
+            g_stripWatch.identityRotation = asyncState->identityRotation;
+            g_stripWatch.monitor = monitor;
+            g_stripWatch.retryAfter = 0;
+            g_stripWatch.primed = false;
+            return true;
         }
-    }
-    if (!found) {
-        g_stripWatch.retryAfter = now + 30000ULL;
-        return false;
-    }
-
-    constexpr D3D_FEATURE_LEVEL kDupLevel = D3D_FEATURE_LEVEL_11_0;
-    if (FAILED(D3D11CreateDevice(matchAdapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
-            &kDupLevel, 1, D3D11_SDK_VERSION,
-            g_stripWatch.device.GetAddressOf(), nullptr, nullptr))) {
-        g_stripWatch.retryAfter = now + 30000ULL;
-        return false;
-    }
-
-    ComPtr<IDXGIOutput1> output1;
-    if (FAILED(matchOutput.As(&output1)) ||
-        FAILED(output1->DuplicateOutput(g_stripWatch.device.Get(),
-            g_stripWatch.duplication.GetAddressOf()))) {
-        g_stripWatch.device.Reset();
+        if (asyncState->inFlight && asyncState->monitor == monitor) {
+            return false;
+        }
         g_stripWatch.duplication.Reset();
-        g_stripWatch.retryAfter = now + 30000ULL;
-        return false;
+        g_stripWatch.device.Reset();
+        g_stripWatch.monitor = monitor;
+        g_stripWatch.desktop = {};
+        g_stripWatch.identityRotation = false;
+        g_stripWatch.primed = false;
+
+        launchGen = ++asyncState->generation;
+        asyncState->inFlight = true;
+        asyncState->ready = false;
+        asyncState->failed = false;
+        asyncState->monitor = monitor;
+        asyncState->duplication.Reset();
+        asyncState->device.Reset();
+        asyncState->desktop = {};
+        asyncState->identityRotation = false;
     }
-    g_stripWatch.desktop = matchDesc.DesktopCoordinates;
-    g_stripWatch.retryAfter = 0;
-    DXGI_OUTDUPL_DESC duplicationDesc{};
-    g_stripWatch.duplication->GetDesc(&duplicationDesc);
-    g_stripWatch.identityRotation = duplicationDesc.Rotation == DXGI_MODE_ROTATION_IDENTITY ||
-        duplicationDesc.Rotation == DXGI_MODE_ROTATION_UNSPECIFIED;
-    return true;
+
+    // Offload cold D3D11CreateDevice + IDXGIOutput1::DuplicateOutput off the UI
+    // thread; meanwhile PollDesktopDirt falls back to DwmGetCompositionTimingInfo.
+    try {
+        std::thread([state = asyncState, monitor, launchGen]() noexcept {
+            ComPtr<ID3D11Device> device;
+            ComPtr<IDXGIOutputDuplication> duplication;
+            RECT desktop{};
+            bool identityRotation = false;
+            bool ok = false;
+
+            ComPtr<IDXGIFactory1> factory;
+            if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+                ComPtr<IDXGIAdapter1> matchAdapter;
+                ComPtr<IDXGIOutput> matchOutput;
+                DXGI_OUTPUT_DESC matchDesc{};
+                bool found = false;
+                for (UINT adapterIndex = 0; !found; ++adapterIndex) {
+                    ComPtr<IDXGIAdapter1> adapter;
+                    if (factory->EnumAdapters1(adapterIndex, adapter.GetAddressOf()) ==
+                        DXGI_ERROR_NOT_FOUND) {
+                        break;
+                    }
+                    for (UINT outputIndex = 0; !found; ++outputIndex) {
+                        ComPtr<IDXGIOutput> output;
+                        if (adapter->EnumOutputs(outputIndex, output.GetAddressOf()) ==
+                            DXGI_ERROR_NOT_FOUND) {
+                            break;
+                        }
+                        DXGI_OUTPUT_DESC desc{};
+                        if (FAILED(output->GetDesc(&desc)) || desc.Monitor != monitor) {
+                            continue;
+                        }
+                        matchAdapter = adapter;
+                        matchOutput = output;
+                        matchDesc = desc;
+                        found = true;
+                    }
+                }
+                if (found) {
+                    constexpr D3D_FEATURE_LEVEL kDupLevel = D3D_FEATURE_LEVEL_11_0;
+                    if (SUCCEEDED(D3D11CreateDevice(matchAdapter.Get(), D3D_DRIVER_TYPE_UNKNOWN,
+                            nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &kDupLevel, 1,
+                            D3D11_SDK_VERSION, device.GetAddressOf(), nullptr, nullptr))) {
+                        ComPtr<IDXGIOutput1> output1;
+                        if (SUCCEEDED(matchOutput.As(&output1)) &&
+                            SUCCEEDED(output1->DuplicateOutput(
+                                device.Get(), duplication.GetAddressOf()))) {
+                            desktop = matchDesc.DesktopCoordinates;
+                            DXGI_OUTDUPL_DESC duplicationDesc{};
+                            duplication->GetDesc(&duplicationDesc);
+                            identityRotation =
+                                duplicationDesc.Rotation == DXGI_MODE_ROTATION_IDENTITY ||
+                                duplicationDesc.Rotation == DXGI_MODE_ROTATION_UNSPECIFIED;
+                            ok = true;
+                        } else {
+                            duplication.Reset();
+                            device.Reset();
+                        }
+                    }
+                }
+            }
+
+            const std::lock_guard lock(state->mutex);
+            if (state->generation == launchGen) {
+                state->inFlight = false;
+                state->ready = true;
+                state->failed = !ok;
+                if (ok) {
+                    state->device = std::move(device);
+                    state->duplication = std::move(duplication);
+                    state->desktop = desktop;
+                    state->identityRotation = identityRotation;
+                }
+            }
+        }).detach();
+    } catch (...) {
+        const std::lock_guard lock(asyncState->mutex);
+        if (asyncState->generation == launchGen) {
+            asyncState->inFlight = false;
+        }
+        g_stripWatch.retryAfter = now + 30000ULL;
+    }
+    return false;
 }
 
 // One duplication acquire per backdrop tick, shared by the dock strip and any
@@ -2573,6 +2671,16 @@ void Renderer::PollDesktopChanges(HMONITOR hostMonitor) noexcept {
         ? hostMonitor
         : (m_window != nullptr ? MonitorFromWindow(m_window, MONITOR_DEFAULTTONEAREST) : nullptr);
     PollDesktopDirt(monitor);
+}
+
+void Renderer::WarmDesktopChangeWatch(HMONITOR hostMonitor) noexcept {
+    const HMONITOR monitor = hostMonitor != nullptr
+        ? hostMonitor
+        : (m_window != nullptr ? MonitorFromWindow(m_window, MONITOR_DEFAULTTONEAREST) : nullptr);
+    try {
+        static_cast<void>(EnsureStripWatch(monitor));
+    } catch (...) {
+    }
 }
 
 void Renderer::FinishDesktopChangePoll() noexcept {
