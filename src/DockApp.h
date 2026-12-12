@@ -733,6 +733,7 @@ private:
         std::vector<uint8_t>& presentBits, SIZE& presentSize);
     [[nodiscard]] bool ApplySettingsLiveGlass(std::vector<uint8_t>& glassBits);
     [[nodiscard]] bool ApplyOverflowLiveGlass(std::vector<uint8_t>& glassBits);
+    [[nodiscard]] bool ApplyContextLiveGlass(std::vector<uint8_t>& glassBits);
     void BeginHide();
     void AdvanceAnimation();
     bool RenderFrame(bool allowBlockingGpuWait = true);
@@ -765,6 +766,8 @@ private:
     void PositionContextMenu();
     void PaintContextMenu();
     void PaintContextHoverFast();
+    void ApplyContextHoverHighlight(uint8_t* pixels, int width, int height,
+        const ContextHit& hit) const;
     void QueueContextPaint(bool hoverOnly = false);
     void ExecuteContextCommand(UINT command);
     [[nodiscard]] int ContextHitIndex(POINT point) const noexcept;
@@ -773,8 +776,6 @@ private:
     [[nodiscard]] bool IsCursorOverContextMenu(POINT cursor) const noexcept;
     void InvalidateContextGlass() noexcept;
     [[nodiscard]] bool ContextGlassValid(POINT origin) const noexcept;
-    void EnsureContextFonts(float scale);
-    void DestroyContextFonts() noexcept;
     void ActivatePressedApp();
     // Spotlight Search (DockSearch.cpp): glass panel centred above the dock,
     // Ctrl+Space, MFT-backed file index + app catalogue.
@@ -1496,9 +1497,10 @@ private:
     // Live glass targets: 0 Dock Settings, 1 Quick Settings, 2 context menu, 3 Search.
     bool m_popupGlassDirty[4] = {};
     RECT m_frostSliderTrack{};
-    // Dock Settings and Quick Settings Control Centre glass shapes (window px).
+    // Dock Settings, Quick Settings, and Context Menu Control Centre glass shapes (window px).
     std::vector<Renderer::CcShapeDesc> m_dsCcDescs;
     std::vector<Renderer::CcShapeDesc> m_qsCcDescs;
+    std::vector<Renderer::CcShapeDesc> m_contextCcDescs;
     SIZE m_settingsSize{};
     std::vector<uint8_t> m_settingsGlass;
     uint64_t m_settingsGlassCcHash = 0;
@@ -1764,7 +1766,6 @@ private:
     HWND m_contextWindow = nullptr;
     std::vector<ContextItem> m_contextItems;
     std::vector<ContextHit> m_contextHits;
-    std::vector<std::vector<uint8_t>> m_contextGlyphs;
     int m_contextHover = -1;
     bool m_contextPaintQueued = false;
     SIZE m_contextSize{};
@@ -1774,18 +1775,18 @@ private:
     bool m_contextHasApp = false;
     bool m_contextIsSpecial = false;
     std::vector<uint8_t> m_contextGlass;
+    uint64_t m_contextGlassCcHash = 0;
     SIZE m_contextGlassSize{};
     POINT m_contextGlassOrigin{};
     float m_contextGlassFrost = -1.0F;
     std::vector<uint8_t> m_contextBaseBits;
     std::vector<uint8_t> m_contextPresentBits;
+    std::vector<uint8_t> m_contextContentScratch;
     LayerPresentDib m_contextLayerDib{};
     RECT m_contextHoverDirty{};
     bool m_contextHoverDirtyValid = false;
     SIZE m_contextPresentSize{};
     bool m_contextHoverPaintOnly = false;
-    float m_contextFontScale = 0.0F;
-    HFONT m_contextLabelFont = nullptr;
     // --- Trash / Recycle Bin state (UI thread only unless noted) ---
     struct TrashState {
         ULONGLONG itemCount = 0;

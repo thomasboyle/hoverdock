@@ -2599,7 +2599,6 @@ DockApp::~DockApp() {
     DestroyContextMenu();
     DestroyHoverLabelWindow();
     DestroyHoverLabelFont();
-    DestroyContextFonts();
     DestroyDragGhostWindow();
     StopCursorWatch();
     UnregisterForegroundWatch();
@@ -9428,8 +9427,10 @@ UINT DockApp::PackPopupGlassFxFlags(bool dockFace, bool popupShadow, bool allowC
     UINT frostByte =
         static_cast<UINT>(std::lround(std::clamp(frostAmount, 0.0f, 1.0f) * 255.0f));
     if (allowCc &&
-        ((popupShadow && !m_qsCcShapes.empty()) || (dockFace && !popupShadow && !m_dsCcDescs.empty()))) {
-        // Quick Settings / Dock Settings: macOS 26 Control Centre material (own blur/lens stack).
+        ((popupShadow && !m_qsCcShapes.empty()) ||
+            (dockFace && !popupShadow && !m_dsCcDescs.empty()) ||
+            (!dockFace && !popupShadow && !m_contextCcDescs.empty()))) {
+        // Quick Settings / Dock Settings / Context Menu: macOS 26 Control Centre material (own blur/lens stack).
         glassFx |= DOCK_FX_CC;
         if (m_config.MacosControlCentreGlass()) {
             glassFx |= DOCK_FX_CC_LIQUID;
@@ -9534,6 +9535,38 @@ bool DockApp::ApplyOverflowLiveGlass(std::vector<uint8_t>& glassBits)
     return true;
 }
 
+bool DockApp::ApplyContextLiveGlass(std::vector<uint8_t>& glassBits)
+{
+    const int width = SaturatedInt(m_contextSize.cx);
+    const int height = SaturatedInt(m_contextSize.cy);
+    const size_t bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4U;
+    if (width <= 0 || height <= 0 || glassBits.size() != bytes || m_contextGlass.size() != bytes) {
+        return false;
+    }
+    if (std::memcmp(glassBits.data(), m_contextGlass.data(), bytes) == 0) {
+        return false;
+    }
+    const UINT dpi = HostDpi();
+    const float scale = static_cast<float>(dpi == 0 ? 96U : dpi) / 96.0F;
+    const LONG shadowMargin = std::max(1L, std::lround(DOCK_SHADOW_MARGIN_PT * scale));
+    const int contentWidth = width - static_cast<int>(shadowMargin * 2L);
+    const int contentHeight = height - static_cast<int>(shadowMargin * 2L);
+    if (contentWidth <= 0 || contentHeight <= 0 ||
+        m_contextContentScratch.size() !=
+            static_cast<size_t>(contentWidth) * static_cast<size_t>(contentHeight) * 4U) {
+        return ApplyLivePopupGlass(glassBits, m_contextSize, m_contextGlass, m_contextBaseBits,
+            m_contextPresentBits, m_contextPresentSize);
+    }
+    m_contextGlass.swap(glassBits);
+    m_contextBaseBits = m_contextGlass;
+    CompositePremul(m_contextBaseBits.data(), width, height,
+        static_cast<int>(shadowMargin), static_cast<int>(shadowMargin),
+        m_contextContentScratch.data(), contentWidth, contentHeight);
+    m_contextPresentBits = m_contextBaseBits;
+    m_contextPresentSize = m_contextSize;
+    return true;
+}
+
 bool DockApp::TickLivePopupGlass()
 {
     if (!m_rendererInitialized || m_frostSliderDragging) {
@@ -9598,8 +9631,7 @@ bool DockApp::TickLivePopupGlass()
             if (glass.size() == m_contextGlass.size() &&
                 m_contextGlassSize.cx == m_contextSize.cx &&
                 m_contextGlassSize.cy == m_contextSize.cy) {
-                if (ApplyLivePopupGlass(glass, m_contextSize, m_contextGlass, m_contextBaseBits,
-                        m_contextPresentBits, m_contextPresentSize)) {
+                if (ApplyContextLiveGlass(glass)) {
                     m_contextLayerDib.contentValid = false;
                     m_contextHoverDirtyValid = false;
                     PaintContextHoverFast();
@@ -9685,7 +9717,8 @@ bool DockApp::TickLivePopupGlass()
         bool unchanged = false;
         m_renderer.SetCcShapes(target == 0 ? m_dsCcDescs
                                            : (target == 1 ? m_qsCcDescs
-                                                          : std::vector<Renderer::CcShapeDesc>{}));
+                                                          : (target == 2 ? m_contextCcDescs
+                                                                         : std::vector<Renderer::CcShapeDesc>{})));
         m_renderer.SetPanelCornerRadius(target == 3 ? DockCornerRadiusPx(dpiScale) : 0.0F);
         if (m_renderer.BeginLiveGlassPanelBake(screenRect, static_cast<UINT>(width),
                 static_cast<UINT>(height), fxFlags, glassAlpha, dpiScale, m_settingsWindow,
@@ -9720,7 +9753,7 @@ bool DockApp::TryBakePopupGlass(POINT origin, LONG width, LONG height, uint8_t* 
     std::vector<uint8_t> glass;
     // Shapes are consumed at bake start; pick the set for this panel.
     m_renderer.SetCcShapes(popupShadow ? m_qsCcDescs
-                                       : (dockFace ? m_dsCcDescs : std::vector<Renderer::CcShapeDesc>{}));
+                                       : (dockFace ? m_dsCcDescs : m_contextCcDescs));
     if (!m_renderer.BakeGlassPanel(screenRect, static_cast<UINT>(width), static_cast<UINT>(height),
             PackPopupGlassFxFlags(dockFace, popupShadow), glassAlpha, dpiScale, m_settingsWindow,
             m_overflowWindow, alsoExclude != nullptr ? alsoExclude : m_contextWindow,
@@ -9839,8 +9872,12 @@ void DockApp::HandleSettingsClick(const SettingsHit& hit, UINT message) {
         ScheduleConfigSave();
         InvalidateSettingsGlass();
         InvalidateOverflowGlass();
+        InvalidateContextGlass();
         if (IsOverflowOpen()) {
             PaintOverflowPopup();
+        }
+        if (IsContextMenuOpen()) {
+            PaintContextMenu();
         }
         PaintSettingsPopup();
         break;
@@ -13521,13 +13558,16 @@ void DockApp::CloseContextMenu() noexcept {
     m_contextIsTrash = false;
     m_contextPaintQueued = false;
     m_contextHoverPaintOnly = false;
+    m_contextHoverDirtyValid = false;
     if (m_contextWindow != nullptr) {
         ShowWindow(m_contextWindow, SW_HIDE);
     }
     InvalidateContextGlass();
     std::vector<uint8_t>().swap(m_contextBaseBits);
     std::vector<uint8_t>().swap(m_contextPresentBits);
+    std::vector<uint8_t>().swap(m_contextContentScratch);
     std::vector<uint8_t>().swap(m_contextGlass);
+    m_contextCcDescs.clear();
     ReleaseLayerPresentDib(m_contextLayerDib);
     m_contextPresentSize = {};
     TrimIdlePopupMemory();
@@ -13539,8 +13579,6 @@ void DockApp::DestroyContextMenu() noexcept {
     CloseContextMenu();
     m_contextItems.clear();
     m_contextHits.clear();
-    m_contextGlyphs.clear();
-    DestroyContextFonts();
     if (m_contextWindow != nullptr) {
         DestroyWindow(m_contextWindow);
         m_contextWindow = nullptr;
@@ -13580,11 +13618,15 @@ bool DockApp::ContextScreenOrigin(POINT& origin) const {
     const LONG gap = std::max(8L, std::lround(10.0F * scale));
     const LONG margin = std::max(8L, std::lround(8.0F * scale));
     const LONG shadowMargin = DockShadowMarginPx(scale);
+    const LONG popupMargin = std::max(1L, std::lround(DOCK_SHADOW_MARGIN_PT * scale));
     LONG x = m_contextAnchor.x - m_contextSize.cx / 2L;
-    LONG y = m_currentY + shadowMargin - gap - m_contextSize.cy;
+    // Keep the visible glass plate anchored `gap` px above the dock glass
+    // (compensating for the transparent outer shadowMargin ring, matching
+    // OverflowScreenOrigin and SettingsScreenOrigin).
+    LONG y = m_currentY + shadowMargin - gap - m_contextSize.cy + popupMargin;
     // If the dock geometry is not ready yet, fall back above the cursor.
     if (m_currentY == 0) {
-        y = m_contextAnchor.y - gap - m_contextSize.cy;
+        y = m_contextAnchor.y - gap - m_contextSize.cy + popupMargin;
     }
     const LONG minX = m_hostBounds.left + margin;
     const LONG maxX = m_hostBounds.right - m_contextSize.cx - margin;
@@ -13625,6 +13667,7 @@ bool DockApp::IsCursorOverContextMenu(POINT cursor) const noexcept {
 
 void DockApp::InvalidateContextGlass() noexcept {
     std::vector<uint8_t>().swap(m_contextGlass);
+    m_contextGlassCcHash = 0;
     m_contextGlassSize = {};
     m_contextGlassOrigin = {};
     m_contextGlassFrost = -1.0F;
@@ -13637,24 +13680,6 @@ bool DockApp::ContextGlassValid(POINT origin) const noexcept {
         m_contextGlass.size() ==
             static_cast<size_t>(m_contextSize.cx) * static_cast<size_t>(m_contextSize.cy) * 4U &&
         std::abs(m_contextGlassFrost - m_config.FrostAmount()) < 0.001F;
-}
-
-void DockApp::EnsureContextFonts(float scale) {
-    if (m_contextLabelFont != nullptr && m_contextFontScale == scale) {
-        return;
-    }
-    DestroyContextFonts();
-    m_contextLabelFont = CreateFlyoutFont(std::max(14, static_cast<int>(std::lround(15.0F * scale))),
-        FW_NORMAL);
-    m_contextFontScale = scale;
-}
-
-void DockApp::DestroyContextFonts() noexcept {
-    if (m_contextLabelFont != nullptr) {
-        DeleteObject(m_contextLabelFont);
-        m_contextLabelFont = nullptr;
-    }
-    m_contextFontScale = 0.0F;
 }
 
 void DockApp::QueueContextPaint(bool hoverOnly) {
@@ -13673,19 +13698,30 @@ void DockApp::QueueContextPaint(bool hoverOnly) {
     PostMessageW(m_window, kContextPaintMessage, 0, 0);
 }
 
+void DockApp::ApplyContextHoverHighlight(uint8_t* pixels, int width, int height,
+    const ContextHit& hit) const {
+    if (pixels == nullptr || width <= 0 || height <= 0) {
+        return;
+    }
+    const UINT dpi = HostDpi();
+    const float scale = static_cast<float>(dpi == 0 ? 96U : dpi) / 96.0F;
+    const bool macosCc = m_config.MacosControlCentreGlass();
+    const uint8_t inkR = macosCc ? DOCK_CHROME_INK_R : DOCK_INK_R;
+    const uint8_t inkG = macosCc ? DOCK_CHROME_INK_G : DOCK_INK_G;
+    const uint8_t inkB = macosCc ? DOCK_CHROME_INK_B : DOCK_INK_B;
+    FillSquircleColorPremul(pixels, width, height, hit.bounds,
+        ContentSquircleRadius(hit.bounds, scale), macosCc ? 0.12F : 0.09F, inkB, inkG, inkR);
+}
+
 void DockApp::PaintContextHoverFast() {
+    POINT origin{};
     if (m_contextBaseBits.empty() || m_contextWindow == nullptr ||
         m_contextPresentSize.cx <= 0 || m_contextPresentSize.cy <= 0 ||
         m_contextPresentSize.cx != m_contextSize.cx ||
-        m_contextPresentSize.cy != m_contextSize.cy) {
+        m_contextPresentSize.cy != m_contextSize.cy ||
+        !ContextScreenOrigin(origin) || !ContextGlassValid(origin)) {
         PaintContextMenu();
         return;
-    }
-    POINT origin = m_contextOrigin;
-    if (origin.x == 0 && origin.y == 0) {
-        if (!ContextScreenOrigin(origin)) {
-            return;
-        }
     }
     const int width = SaturatedInt(m_contextPresentSize.cx);
     const int height = SaturatedInt(m_contextPresentSize.cy);
@@ -13727,41 +13763,10 @@ void DockApp::PaintContextHoverFast() {
 
     if (m_contextHover >= 0 && static_cast<size_t>(m_contextHover) < m_contextHits.size() &&
         static_cast<size_t>(m_contextHover) < m_contextItems.size() &&
-        static_cast<size_t>(m_contextHover) < m_contextGlyphs.size()) {
-        const RECT& hit = m_contextHits[static_cast<size_t>(m_contextHover)].bounds;
-        const UINT dpi = HostDpi();
-        const float scale = static_cast<float>(dpi == 0 ? 96U : dpi) / 96.0F;
-        const float radius = std::max(8.0F, 10.0F * scale);
-        const float cxL = static_cast<float>(hit.left) + radius;
-        const float cxR = static_cast<float>(hit.right) - radius;
-        const float cy = 0.5F * static_cast<float>(hit.top + hit.bottom);
-        // Concept hover: pale periwinkle blue (#DDE6FB-ish in BGR).
-        FillPillColorPremul(m_contextPresentBits.data(), width, height, cxL, cxR, cy, radius, 0.85F,
-            251, 234, 221);
-        // Re-draw the hovered row over the highlight so glyph + text stay crisp.
-        const LONG outerPad = std::max(6L, std::lround(8.0F * scale));
-        const LONG rowHeight = std::max(36L, std::lround(44.0F * scale));
-        const LONG iconBox = std::max(28L, std::lround(32.0F * scale));
-        const LONG iconGap = std::max(8L, std::lround(10.0F * scale));
-        const UINT glyphExtent =
-            static_cast<UINT>(std::max(14L, std::lround(20.0F * scale)));
-        const LONG panelWidth = SaturatedInt(m_contextSize.cx);
-        const size_t rowIndex = static_cast<size_t>(m_contextHover);
-        const ContextItem& item = m_contextItems[rowIndex];
-        const LONG rowTop = hit.top;
-        const std::vector<uint8_t>& glyph = m_contextGlyphs[rowIndex];
-        if (!glyph.empty()) {
-            const LONG iconLeft = outerPad + (iconBox - static_cast<LONG>(glyphExtent)) / 2L;
-            const LONG iconTop = rowTop + (rowHeight - static_cast<LONG>(glyphExtent)) / 2L;
-            CompositePremul(m_contextPresentBits.data(), width, height, SaturatedInt(iconLeft),
-                SaturatedInt(iconTop), glyph.data(), SaturatedInt(glyphExtent),
-                SaturatedInt(glyphExtent));
-        }
-        RECT label{outerPad + iconBox + iconGap, rowTop, panelWidth - outerPad - 8,
-            rowTop + rowHeight};
-        DrawFlyoutText(m_contextPresentBits.data(), width, height, label, m_contextLabelFont,
-            item.label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, 250);
-        RECT next = hit;
+        !m_contextItems[static_cast<size_t>(m_contextHover)].disabled) {
+        const ContextHit& hit = m_contextHits[static_cast<size_t>(m_contextHover)];
+        ApplyContextHoverHighlight(m_contextPresentBits.data(), width, height, hit);
+        RECT next = hit.bounds;
         next.left = (std::max)(0L, next.left - 8);
         next.top = (std::max)(0L, next.top - 8);
         next.right = (std::min)(static_cast<LONG>(width), next.right + 8);
@@ -13775,7 +13780,7 @@ void DockApp::PaintContextHoverFast() {
             dirty.right = (std::max)(dirty.right, next.right);
             dirty.bottom = (std::max)(dirty.bottom, next.bottom);
         }
-        m_contextHoverDirty = hit;
+        m_contextHoverDirty = hit.bounds;
         m_contextHoverDirtyValid = true;
     } else {
         m_contextHoverDirtyValid = false;
@@ -13783,7 +13788,7 @@ void DockApp::PaintContextHoverFast() {
 
     if (!PresentLayeredBits(m_contextWindow, origin, m_contextPresentSize.cx, m_contextPresentSize.cy,
             m_contextPresentBits.data(), m_contextPresentBits.size(), m_contextLayerDib,
-            haveDirty ? &dirty : nullptr)) {
+            haveDirty ? &dirty : nullptr, true)) {
         return;
     }
     if (!IsWindowVisible(m_contextWindow)) {
@@ -13797,50 +13802,89 @@ void DockApp::PaintContextMenu() {
     }
     const UINT dpi = HostDpi();
     const float scale = static_cast<float>(dpi == 0 ? 96U : dpi) / 96.0F;
-    EnsureContextFonts(scale);
-    const LONG outerPad = std::max(6L, std::lround(8.0F * scale));
-    const LONG rowHeight = std::max(36L, std::lround(44.0F * scale));
-    const LONG iconBox = std::max(28L, std::lround(32.0F * scale));
-    const LONG iconGap = std::max(8L, std::lround(10.0F * scale));
-    const LONG sepGap = std::max(6L, std::lround(7.0F * scale));
-    const LONG radius = std::max(14L, std::lround(18.0F * scale));
+    auto P = [&](float pt) { return static_cast<LONG>(std::lround(pt * scale)); };
+    const bool macosCc = m_config.MacosControlCentreGlass();
+    const LONG shadowMargin = std::max(1L, std::lround(DOCK_SHADOW_MARGIN_PT * scale));
+    EnsureOverflowFonts(scale);
+    HFONT labelFont = m_overflowLabelFont;
+    HFONT fallbackFont = m_overflowStatusFont != nullptr ? m_overflowStatusFont : labelFont;
+    const LONG outerPad = std::max(8L, P(10.0F));
+    const LONG rowHeight = std::max(36L, P(40.0F));
+    const LONG rowInset = std::max(6L, P(8.0F));
+    const LONG discRadiusPx = std::max(11L, P(13.0F));
+    const LONG discDiameter = discRadiusPx * 2L;
+    const LONG iconGap = std::max(8L, P(10.0F));
+    const LONG sepGap = std::max(4L, P(5.0F));
+    const LONG sepThickness = std::max(1L, P(1.0F));
 
-    // Measure the longest label so the menu hugs its content like the concept.
+    // Measure the longest label so the menu hugs its content cleanly.
     LONG maxText = 0;
     {
         HDC screen = GetDC(nullptr);
         if (screen != nullptr) {
-            HGDIOBJ previous = SelectObject(screen, m_contextLabelFont);
-            for (const ContextItem& item : m_contextItems) {
-                SIZE extent{};
-                if (GetTextExtentPoint32W(screen, item.label.c_str(),
-                        static_cast<int>(item.label.size()), &extent) != FALSE) {
-                    maxText = std::max(maxText, extent.cx);
+            if (labelFont != nullptr) {
+                HGDIOBJ previous = SelectObject(screen, labelFont);
+                for (const ContextItem& item : m_contextItems) {
+                    SIZE extent{};
+                    if (GetTextExtentPoint32W(screen, item.label.c_str(),
+                            static_cast<int>(item.label.size()), &extent) != FALSE) {
+                        maxText = std::max(maxText, extent.cx);
+                    }
                 }
+                SelectObject(screen, previous);
             }
-            SelectObject(screen, previous);
             ReleaseDC(nullptr, screen);
         }
     }
     if (maxText <= 0) {
-        maxText = std::lround(180.0F * scale);
+        maxText = P(160.0F);
     }
-    const LONG textPad = std::max(12L, std::lround(16.0F * scale));
-    LONG panelWidth = outerPad * 2L + iconBox + iconGap + maxText + textPad;
-    panelWidth = std::clamp(panelWidth, std::max(220L, std::lround(260.0F * scale)),
-        std::max(300L, std::lround(360.0F * scale)));
+    const LONG textBreath = std::max(6L, P(6.0F));
+    LONG panelWidth = outerPad * 2L + rowInset + discDiameter + iconGap + maxText + textBreath + rowInset;
+    panelWidth = std::clamp(panelWidth, std::max(200L, P(220.0F)), std::max(280L, P(320.0F)));
 
-    LONG contentY = outerPad;
+    LONG contentHeight = outerPad;
     for (const ContextItem& item : m_contextItems) {
         if (item.separatorBefore) {
-            contentY += sepGap * 2L + 1L;
+            contentHeight += sepGap * 2L + sepThickness;
         }
-        contentY += rowHeight;
+        contentHeight += rowHeight;
     }
-    contentY += outerPad;
-    m_contextSize.cx = panelWidth;
-    m_contextSize.cy = contentY;
+    contentHeight += outerPad;
+    m_contextSize.cx = panelWidth + shadowMargin * 2L;
+    m_contextSize.cy = contentHeight + shadowMargin * 2L;
 
+    // Concentric with outerPad (10pt) + inner row hover squircle radius (12pt),
+    // matching Quick Settings drill-in menus and Dock Settings modules.
+    const float shapeRadius = (std::min)(22.0F * scale,
+        0.5F * static_cast<float>((std::min)(panelWidth, contentHeight)));
+    const LONG fallbackRadius = std::max(12L, static_cast<LONG>(std::lround(shapeRadius)));
+
+    uint64_t ccHash = (1469598103934665603ULL ^ (macosCc ? 1ULL : 0ULL)) * 1099511628211ULL;
+    {
+        m_contextCcDescs.clear();
+        Renderer::CcShapeDesc desc;
+        desc.cx = 0.5F * static_cast<float>(panelWidth) + static_cast<float>(shadowMargin);
+        desc.cy = 0.5F * static_cast<float>(contentHeight) + static_cast<float>(shadowMargin);
+        desc.hw = 0.5F * static_cast<float>(panelWidth);
+        desc.hh = 0.5F * static_cast<float>(contentHeight);
+        desc.radius = shapeRadius;
+        for (const float value : {desc.cx, desc.cy, desc.hw, desc.hh, desc.radius}) {
+            ccHash = (ccHash ^ static_cast<uint64_t>(std::lround(value * 4.0F))) * 1099511628211ULL;
+        }
+        m_contextCcDescs.push_back(desc);
+    }
+
+    if (m_contextWindow != nullptr && IsWindow(m_contextWindow) == FALSE) {
+        m_contextWindow = nullptr;
+        m_contextHits.clear();
+        std::vector<uint8_t>().swap(m_contextBaseBits);
+        std::vector<uint8_t>().swap(m_contextPresentBits);
+        std::vector<uint8_t>().swap(m_contextContentScratch);
+        m_contextPresentSize = {};
+        InvalidateContextGlass();
+        ReleaseLayerPresentDib(m_contextLayerDib);
+    }
     if (m_contextWindow == nullptr) {
         const wchar_t className[] = L"LiquidGlassDockContextMenu";
         WNDCLASSEXW windowClass{sizeof(windowClass)};
@@ -13869,246 +13913,250 @@ void DockApp::PaintContextMenu() {
         return;
     }
 
-    HDC screen = GetDC(nullptr);
-    if (screen == nullptr) {
-        return;
-    }
-    HDC memory = CreateCompatibleDC(screen);
-    if (memory == nullptr) {
-        ReleaseDC(nullptr, screen);
-        return;
-    }
-    BITMAPV5HEADER header{};
-    header.bV5Size = sizeof(header);
-    header.bV5Width = m_contextSize.cx;
-    header.bV5Height = -m_contextSize.cy;
-    header.bV5Planes = 1;
-    header.bV5BitCount = 32;
-    header.bV5Compression = BI_BITFIELDS;
-    header.bV5RedMask = 0x00ff0000U;
-    header.bV5GreenMask = 0x0000ff00U;
-    header.bV5BlueMask = 0x000000ffU;
-    header.bV5AlphaMask = 0xff000000U;
-    void* bits = nullptr;
-    HBITMAP bitmap = CreateDIBSection(screen, reinterpret_cast<const BITMAPINFO*>(&header),
-        DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (bitmap == nullptr || bits == nullptr) {
-        DeleteDC(memory);
-        ReleaseDC(nullptr, screen);
-        return;
-    }
-    HGDIOBJ previousBitmap = SelectObject(memory, bitmap);
-    auto* pixels = static_cast<uint8_t*>(bits);
     const size_t pixelCount =
         static_cast<size_t>(m_contextSize.cx) * static_cast<size_t>(m_contextSize.cy);
-    ReleaseDC(nullptr, screen);
-    if (ContextGlassValid(origin)) {
-        std::memcpy(pixels, m_contextGlass.data(), m_contextGlass.size());
-    } else {
-        std::memset(pixels, 0, pixelCount * 4U);
-        const bool gpuGlass = TryBakePopupGlass(origin, m_contextSize.cx, m_contextSize.cy, pixels,
-            pixelCount * 4U, false, false, m_searchWindow);
+    const size_t bytes = pixelCount * 4U;
+    if (m_contextGlassCcHash != ccHash) {
+        m_contextGlass.clear();
+    }
+    if (!ContextGlassValid(origin)) {
+        m_contextGlass.resize(bytes);
+        std::memset(m_contextGlass.data(), 0, bytes);
+        const bool gpuGlass = TryBakePopupGlass(origin, m_contextSize.cx, m_contextSize.cy,
+            m_contextGlass.data(), bytes, false, false, nullptr);
         if (!gpuGlass) {
-        screen = GetDC(nullptr);
-        if (screen == nullptr) {
+            HDC screen = GetDC(nullptr);
+            if (screen == nullptr) {
+                InvalidateContextGlass();
+                return;
+            }
+            HDC memory = CreateCompatibleDC(screen);
+            if (memory == nullptr) {
+                ReleaseDC(nullptr, screen);
+                InvalidateContextGlass();
+                return;
+            }
+            BITMAPV5HEADER header{};
+            header.bV5Size = sizeof(header);
+            header.bV5Width = m_contextSize.cx;
+            header.bV5Height = -m_contextSize.cy;
+            header.bV5Planes = 1;
+            header.bV5BitCount = 32;
+            header.bV5Compression = BI_BITFIELDS;
+            header.bV5RedMask = 0x00ff0000U;
+            header.bV5GreenMask = 0x0000ff00U;
+            header.bV5BlueMask = 0x000000ffU;
+            header.bV5AlphaMask = 0xff000000U;
+            void* bits = nullptr;
+            HBITMAP bitmap = CreateDIBSection(screen, reinterpret_cast<const BITMAPINFO*>(&header),
+                DIB_RGB_COLORS, &bits, nullptr, 0);
+            if (bitmap == nullptr || bits == nullptr) {
+                DeleteDC(memory);
+                ReleaseDC(nullptr, screen);
+                InvalidateContextGlass();
+                return;
+            }
+            HGDIOBJ previousBitmap = SelectObject(memory, bitmap);
+            BitBlt(memory, 0, 0, SaturatedInt(m_contextSize.cx), SaturatedInt(m_contextSize.cy),
+                screen, SaturatedInt(origin.x), SaturatedInt(origin.y), SRCCOPY);
+            ReleaseDC(nullptr, screen);
+            auto* cpuPixels = static_cast<uint8_t*>(bits);
+            const float frostAmt = (std::max)(std::clamp(m_config.FrostAmount(), 0.0F, 1.0F),
+                DOCK_TEXT_PANEL_FROST_FLOOR);
+            const int frostRadius = PopupFrostRadiusPx(frostAmt, scale);
+            const int glassWInt = SaturatedInt(m_contextSize.cx);
+            const int glassHInt = SaturatedInt(m_contextSize.cy);
+            BoxBlurRgb(cpuPixels, glassWInt, glassHInt, frostRadius);
+            BoxBlurRgb(cpuPixels, glassWInt, glassHInt, frostRadius);
+            BoxBlurRgb(cpuPixels, glassWInt, glassHInt, frostRadius);
+
+            constexpr LONG kMaskSupersample = 2;
+            const LONG maskW = m_contextSize.cx * kMaskSupersample;
+            const LONG maskH = m_contextSize.cy * kMaskSupersample;
+            HDC maskDc = CreateCompatibleDC(memory);
+            void* maskBits = nullptr;
+            HBITMAP maskBitmap = nullptr;
+            if (maskDc != nullptr) {
+                BITMAPV5HEADER maskHeader = header;
+                maskHeader.bV5Width = maskW;
+                maskHeader.bV5Height = -maskH;
+                maskBitmap = CreateDIBSection(maskDc,
+                    reinterpret_cast<const BITMAPINFO*>(&maskHeader), DIB_RGB_COLORS, &maskBits,
+                    nullptr, 0);
+            }
+            if (maskDc != nullptr && maskBitmap != nullptr && maskBits != nullptr) {
+                HGDIOBJ previousMask = SelectObject(maskDc, maskBitmap);
+                RECT all{0, 0, maskW, maskH};
+                FillRect(maskDc, &all, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+                HBRUSH whiteBrush = CreateSolidBrush(RGB(255, 255, 255));
+                HPEN whitePen = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
+                HGDIOBJ previousBrush = SelectObject(maskDc, whiteBrush);
+                HGDIOBJ previousPen = SelectObject(maskDc, whitePen);
+                RoundRect(maskDc,
+                    SaturatedInt(shadowMargin * kMaskSupersample),
+                    SaturatedInt(shadowMargin * kMaskSupersample),
+                    SaturatedInt((m_contextSize.cx - shadowMargin) * kMaskSupersample),
+                    SaturatedInt((m_contextSize.cy - shadowMargin) * kMaskSupersample),
+                    SaturatedInt(fallbackRadius * 2L * kMaskSupersample),
+                    SaturatedInt(fallbackRadius * 2L * kMaskSupersample));
+                SelectObject(maskDc, previousPen);
+                SelectObject(maskDc, previousBrush);
+                DeleteObject(whitePen);
+                DeleteObject(whiteBrush);
+                auto* mask = static_cast<uint8_t*>(maskBits);
+                const LONG glassW = m_contextSize.cx;
+                const LONG glassH = m_contextSize.cy;
+                std::vector<float> coverage(pixelCount);
+                const float kMaskSamples =
+                    static_cast<float>(kMaskSupersample * kMaskSupersample);
+                for (LONG y = 0; y < glassH; ++y) {
+                    for (LONG x = 0; x < glassW; ++x) {
+                        unsigned covered = 0;
+                        for (LONG sampleY = 0; sampleY < kMaskSupersample; ++sampleY) {
+                            const size_t maskRow = (static_cast<size_t>(y) * kMaskSupersample +
+                                static_cast<size_t>(sampleY)) *
+                                static_cast<size_t>(maskW);
+                            for (LONG sampleX = 0; sampleX < kMaskSupersample; ++sampleX) {
+                                covered += mask[(maskRow +
+                                    static_cast<size_t>(x) * kMaskSupersample +
+                                    static_cast<size_t>(sampleX)) *
+                                    4U];
+                            }
+                        }
+                        coverage[static_cast<size_t>(y) * glassW + x] =
+                            static_cast<float>(covered) / (255.0F * kMaskSamples);
+                    }
+                }
+                std::vector<float> blurredCoverage = coverage;
+                BoxBlurFloatPlane(blurredCoverage, glassWInt, glassHInt,
+                    std::max(1, static_cast<int>(std::lround(2.6F * scale))));
+                ApplyLiquidGlassFace(cpuPixels, glassWInt, glassHInt, coverage, blurredCoverage,
+                    m_config.FrostAmount(), true, !macosCc);
+                ApplyPopupOuterShadow(cpuPixels, glassWInt, glassHInt,
+                    static_cast<int>(shadowMargin), shapeRadius, scale);
+                SelectObject(maskDc, previousMask);
+                DeleteObject(maskBitmap);
+                DeleteDC(maskDc);
+            }
+            std::memcpy(m_contextGlass.data(), cpuPixels, bytes);
             SelectObject(memory, previousBitmap);
             DeleteObject(bitmap);
             DeleteDC(memory);
-            return;
         }
-        BitBlt(memory, 0, 0, SaturatedInt(m_contextSize.cx), SaturatedInt(m_contextSize.cy), screen,
-            SaturatedInt(origin.x), SaturatedInt(origin.y), SRCCOPY);
-        ReleaseDC(nullptr, screen);
-        const float frostAmt = (std::max)(std::clamp(m_config.FrostAmount(), 0.0F, 1.0F),
-            DOCK_PANEL_FROST_BLUR_FLOOR);
-        const int frostRadius = PopupFrostRadiusPx(frostAmt, scale);
-        const int width = SaturatedInt(m_contextSize.cx);
-        const int height = SaturatedInt(m_contextSize.cy);
-        BoxBlurRgb(pixels, width, height, frostRadius);
-        BoxBlurRgb(pixels, width, height, frostRadius);
-        BoxBlurRgb(pixels, width, height, frostRadius);
-
-        constexpr LONG kMaskSupersample = 2;
-        const LONG maskW = m_contextSize.cx * kMaskSupersample;
-        const LONG maskH = m_contextSize.cy * kMaskSupersample;
-        HDC maskDc = CreateCompatibleDC(memory);
-        void* maskBits = nullptr;
-        HBITMAP maskBitmap = nullptr;
-        if (maskDc != nullptr) {
-            BITMAPV5HEADER maskHeader = header;
-            maskHeader.bV5Width = maskW;
-            maskHeader.bV5Height = -maskH;
-            maskBitmap = CreateDIBSection(maskDc, reinterpret_cast<const BITMAPINFO*>(&maskHeader),
-                DIB_RGB_COLORS, &maskBits, nullptr, 0);
-        }
-        if (maskDc != nullptr && maskBitmap != nullptr && maskBits != nullptr) {
-            HGDIOBJ previousMask = SelectObject(maskDc, maskBitmap);
-            RECT all{0, 0, maskW, maskH};
-            FillRect(maskDc, &all, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-            HBRUSH whiteBrush = CreateSolidBrush(RGB(255, 255, 255));
-            HPEN whitePen = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
-            HGDIOBJ previousBrush = SelectObject(maskDc, whiteBrush);
-            HGDIOBJ previousPen = SelectObject(maskDc, whitePen);
-            RoundRect(maskDc, 0, 0, maskW, maskH, SaturatedInt(radius * 2L * kMaskSupersample),
-                SaturatedInt(radius * 2L * kMaskSupersample));
-            SelectObject(maskDc, previousPen);
-            SelectObject(maskDc, previousBrush);
-            DeleteObject(whitePen);
-            DeleteObject(whiteBrush);
-            auto* mask = static_cast<uint8_t*>(maskBits);
-            const LONG glassW = m_contextSize.cx;
-            const LONG glassH = m_contextSize.cy;
-            std::vector<float> coverage(pixelCount);
-            const float kMaskSamples = static_cast<float>(kMaskSupersample * kMaskSupersample);
-            for (LONG y = 0; y < glassH; ++y) {
-                for (LONG x = 0; x < glassW; ++x) {
-                    unsigned covered = 0;
-                    for (LONG sampleY = 0; sampleY < kMaskSupersample; ++sampleY) {
-                        const size_t maskRow = (static_cast<size_t>(y) * kMaskSupersample +
-                            static_cast<size_t>(sampleY)) *
-                            static_cast<size_t>(maskW);
-                        for (LONG sampleX = 0; sampleX < kMaskSupersample; ++sampleX) {
-                            covered += mask[(maskRow + static_cast<size_t>(x) * kMaskSupersample +
-                                static_cast<size_t>(sampleX)) *
-                                4U];
-                        }
-                    }
-                    coverage[static_cast<size_t>(y) * glassW + x] =
-                        static_cast<float>(covered) / (255.0F * kMaskSamples);
-                }
-            }
-            std::vector<float> blurredCoverage = coverage;
-            BoxBlurFloatPlane(blurredCoverage, SaturatedInt(glassW), SaturatedInt(glassH),
-                std::max(1, static_cast<int>(std::lround(2.6F * scale))));
-            // Same liquid-glass face as the dock (calibrated tone map + rim).
-            ApplyLiquidGlassFace(pixels, SaturatedInt(glassW), SaturatedInt(glassH), coverage,
-                blurredCoverage, m_config.FrostAmount(), false, false);
-            SelectObject(maskDc, previousMask);
-            DeleteObject(maskBitmap);
-            DeleteDC(maskDc);
-        }
-        } // !gpuGlass
-        m_contextGlass.assign(pixels, pixels + pixelCount * 4U);
         m_contextGlassSize = m_contextSize;
         m_contextGlassOrigin = origin;
         m_contextGlassFrost = m_config.FrostAmount();
+        m_contextGlassCcHash = ccHash;
     }
 
     const int width = SaturatedInt(m_contextSize.cx);
     const int height = SaturatedInt(m_contextSize.cy);
+    m_contextBaseBits.resize(bytes);
+    std::memcpy(m_contextBaseBits.data(), m_contextGlass.data(), bytes);
+    const int contentWidth = SaturatedInt(panelWidth);
+    const int contentHeightInt = SaturatedInt(contentHeight);
+    m_contextContentScratch.assign(
+        static_cast<size_t>(contentWidth) * static_cast<size_t>(contentHeightInt) * 4U, 0);
+    uint8_t* content = m_contextContentScratch.data();
+
     const int pendingHover = m_contextHover;
     m_contextHits.clear();
-    m_contextGlyphs.clear();
-    m_contextGlyphs.reserve(m_contextItems.size());
 
-    // Same charcoal plate as QS/Dock Settings: light chrome for labels/glyphs.
-    SetFlyoutChromeInk(DOCK_CHROME_INK_R, DOCK_CHROME_INK_G, DOCK_CHROME_INK_B);
+    // Match Quick Settings and Dock Settings ink palette: smoked dark liquid
+    // glass uses crisp light ink; legacy Control Centre glass uses dark ink.
+    const uint8_t inkR = macosCc ? DOCK_CHROME_INK_R : DOCK_INK_R;
+    const uint8_t inkG = macosCc ? DOCK_CHROME_INK_G : DOCK_INK_G;
+    const uint8_t inkB = macosCc ? DOCK_CHROME_INK_B : DOCK_INK_B;
+    const uint8_t dimR = macosCc ? static_cast<uint8_t>(168) : static_cast<uint8_t>(128);
+    const uint8_t dimG = macosCc ? static_cast<uint8_t>(170) : static_cast<uint8_t>(130);
+    const uint8_t dimB = macosCc ? static_cast<uint8_t>(176) : static_cast<uint8_t>(134);
+    SetFlyoutChromeInk(inkR, inkG, inkB);
+    g_flyoutTextHalo = false;
 
-    const UINT glyphExtent =
-        static_cast<UINT>(std::max(14L, std::lround(20.0F * scale)));
-    for (const ContextItem& item : m_contextItems) {
-        if (item.glyph != 0) {
-            m_contextGlyphs.push_back(m_tray.RasterizeSymbol(item.glyph, glyphExtent));
-            RemapPremulInkColor(m_contextGlyphs.back(), DOCK_CHROME_INK_R, DOCK_CHROME_INK_G,
-                DOCK_CHROME_INK_B);
-        } else {
-            m_contextGlyphs.emplace_back();
-        }
-    }
+    const UINT glyphExtent = static_cast<UINT>(std::max(13L, P(15.0F)));
+    const float discRadius = static_cast<float>(discRadiusPx);
 
     LONG y = outerPad;
     for (size_t index = 0; index < m_contextItems.size(); ++index) {
         const ContextItem& item = m_contextItems[index];
         if (item.separatorBefore) {
             const LONG lineY = y + sepGap;
-            FillRectPremul(pixels, width, height,
-                {outerPad + 4, lineY, panelWidth - outerPad - 4, lineY + 1}, 0.16F);
-            y += sepGap * 2L + 1L;
+            FillRectColorPremul(content, contentWidth, contentHeightInt,
+                {outerPad + rowInset, lineY, panelWidth - outerPad - rowInset,
+                    lineY + sepThickness},
+                macosCc ? 0.14F : 0.10F, inkB, inkG, inkR);
+            y += sepGap * 2L + sepThickness;
         }
         const RECT rowBounds{outerPad, y, panelWidth - outerPad, y + rowHeight};
         m_contextHits.push_back({item.command, rowBounds});
-        y += rowHeight;
-    }
 
-    // Base frame without hover, then hover applied to the present copy so
-    // mouse moves can use the fast path.
-    const size_t bytes = pixelCount * 4U;
-    m_contextBaseBits.resize(bytes);
-    std::memcpy(m_contextBaseBits.data(), pixels, bytes);
+        const float discCx = static_cast<float>(rowBounds.left + rowInset) + discRadius;
+        const float discCy = 0.5F * static_cast<float>(rowBounds.top + rowBounds.bottom);
+        FillPillColorPremul(content, contentWidth, contentHeightInt, discCx, discCx, discCy,
+            discRadius, item.disabled ? 0.08F : 0.14F, inkB, inkG, inkR);
 
-    // Content: icons + labels + separators already have glass; draw text/icons.
-    y = outerPad;
-    for (size_t index = 0; index < m_contextItems.size(); ++index) {
-        const ContextItem& item = m_contextItems[index];
-        if (item.separatorBefore) {
-            y += sepGap * 2L + 1L;
+        std::vector<uint8_t> glyph;
+        if (item.glyph != 0) {
+            glyph = m_tray.RasterizeSymbol(item.glyph, glyphExtent);
+            if (!glyph.empty()) {
+                RemapPremulInkColor(glyph,
+                    item.disabled ? dimR : inkR,
+                    item.disabled ? dimG : inkG,
+                    item.disabled ? dimB : inkB);
+            }
         }
-        const LONG rowTop = y;
-        const LONG iconLeft = outerPad + (iconBox - static_cast<LONG>(glyphExtent)) / 2L;
-        const LONG iconTop = rowTop + (rowHeight - static_cast<LONG>(glyphExtent)) / 2L;
-        const std::vector<uint8_t>& glyph = m_contextGlyphs[index];
         if (!glyph.empty()) {
-            CompositePremul(pixels, width, height, SaturatedInt(iconLeft), SaturatedInt(iconTop),
-                glyph.data(), SaturatedInt(glyphExtent), SaturatedInt(glyphExtent));
+            const LONG glyphLeft =
+                static_cast<LONG>(std::lround(discCx - static_cast<float>(glyphExtent) * 0.5F));
+            const LONG glyphTop =
+                static_cast<LONG>(std::lround(discCy - static_cast<float>(glyphExtent) * 0.5F));
+            CompositePremul(content, contentWidth, contentHeightInt, SaturatedInt(glyphLeft),
+                SaturatedInt(glyphTop), glyph.data(), SaturatedInt(glyphExtent),
+                SaturatedInt(glyphExtent));
         } else if (item.command == kContextToggleBounds) {
-            RECT fallback{outerPad, rowTop, outerPad + iconBox, rowTop + rowHeight};
-            DrawFlyoutText(pixels, width, height, fallback, m_contextLabelFont, L"</>",
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE, 230);
+            RECT fallback{rowBounds.left + rowInset, rowBounds.top,
+                rowBounds.left + rowInset + discDiameter, rowBounds.bottom};
+            DrawFlyoutText(content, contentWidth, contentHeightInt, fallback, fallbackFont,
+                L"</>", DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                item.disabled ? static_cast<uint8_t>(130) : static_cast<uint8_t>(235));
         }
-        RECT labelBounds{outerPad + iconBox + iconGap, rowTop, panelWidth - outerPad - 8,
-            rowTop + rowHeight};
-        const BYTE labelAlpha = item.disabled ? static_cast<BYTE>(110) : static_cast<BYTE>(250);
-        DrawFlyoutText(pixels, width, height, labelBounds, m_contextLabelFont, item.label,
+
+        const LONG textLeft = rowBounds.left + rowInset + discDiameter + iconGap;
+        RECT labelBounds{textLeft, rowBounds.top, rowBounds.right - rowInset, rowBounds.bottom};
+        const uint8_t labelAlpha = item.disabled ? static_cast<uint8_t>(130)
+                                                 : static_cast<uint8_t>(255);
+        DrawFlyoutText(content, contentWidth, contentHeightInt, labelBounds, labelFont, item.label,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, labelAlpha);
         y += rowHeight;
     }
-    std::memcpy(m_contextBaseBits.data(), pixels, bytes);
-    m_contextPresentBits.resize(bytes);
-    std::memcpy(m_contextPresentBits.data(), pixels, bytes);
-    m_contextPresentSize = m_contextSize;
-    if (pendingHover >= 0 && static_cast<size_t>(pendingHover) < m_contextHits.size()) {
-        const RECT& hit = m_contextHits[static_cast<size_t>(pendingHover)].bounds;
-        const float hoverRadius = std::max(8.0F, 10.0F * scale);
-        const float cxL = static_cast<float>(hit.left) + hoverRadius;
-        const float cxR = static_cast<float>(hit.right) - hoverRadius;
-        const float cy = 0.5F * static_cast<float>(hit.top + hit.bottom);
-        FillPillColorPremul(m_contextPresentBits.data(), width, height, cxL, cxR, cy, hoverRadius,
-            0.85F, 251, 234, 221);
-        // Redraw the hovered row's content above the highlight so text stays crisp.
-        // Icons/text were already in base; re-composite them onto present.
-        const size_t rowIndex = static_cast<size_t>(pendingHover);
-        const ContextItem& item = m_contextItems[rowIndex];
-        // Re-draw highlight-aware content: copy base row then re-draw text/icon.
-        // Simplest correct: re-draw text + icon from base composition.
-        // Since base already has them, composite the highlight first would have
-        // been ideal; instead re-draw text over the highlight now.
-        LONG rowTop = m_contextHits[rowIndex].bounds.top;
-        const std::vector<uint8_t>& glyph = m_contextGlyphs[rowIndex];
-        if (!glyph.empty()) {
-            const LONG hlIconLeft = outerPad + (iconBox - static_cast<LONG>(glyphExtent)) / 2L;
-            const LONG hlIconTop = rowTop + (rowHeight - static_cast<LONG>(glyphExtent)) / 2L;
-            CompositePremul(m_contextPresentBits.data(), width, height, SaturatedInt(hlIconLeft),
-                SaturatedInt(hlIconTop), glyph.data(), SaturatedInt(glyphExtent),
-                SaturatedInt(glyphExtent));
-        }
-        RECT hlLabel{outerPad + iconBox + iconGap, rowTop, panelWidth - outerPad - 8,
-            rowTop + rowHeight};
-        DrawFlyoutText(m_contextPresentBits.data(), width, height, hlLabel, m_contextLabelFont,
-            item.label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, 250);
-        std::memcpy(pixels, m_contextPresentBits.data(), bytes);
+
+    CompositePremul(m_contextBaseBits.data(), width, height, static_cast<int>(shadowMargin),
+        static_cast<int>(shadowMargin), content, contentWidth, contentHeightInt);
+    for (ContextHit& hit : m_contextHits) {
+        OffsetRect(&hit.bounds, shadowMargin, shadowMargin);
     }
 
-    POINT source{0, 0};
-    POINT destination = origin;
-    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    UpdateLayeredWindow(m_contextWindow, nullptr, &destination, &m_contextSize, memory, &source,
-        0, &blend, ULW_ALPHA);
-    SelectObject(memory, previousBitmap);
-    DeleteObject(bitmap);
-    DeleteDC(memory);
-    // m_contextBaseBits already holds the clean no-hover frame (captured before
-    // the pending-hover highlight above), so the fast hover path stays valid.
-    ShowWindow(m_contextWindow, SW_SHOWNA);
+    m_contextPresentBits.resize(bytes);
+    std::memcpy(m_contextPresentBits.data(), m_contextBaseBits.data(), bytes);
+    m_contextPresentSize = m_contextSize;
+    m_contextHoverDirtyValid = false;
+    if (pendingHover >= 0 && static_cast<size_t>(pendingHover) < m_contextHits.size() &&
+        static_cast<size_t>(pendingHover) < m_contextItems.size() &&
+        !m_contextItems[static_cast<size_t>(pendingHover)].disabled) {
+        const ContextHit& hit = m_contextHits[static_cast<size_t>(pendingHover)];
+        ApplyContextHoverHighlight(m_contextPresentBits.data(), width, height, hit);
+        m_contextHoverDirty = hit.bounds;
+        m_contextHoverDirtyValid = true;
+    }
+
+    if (!PresentLayeredBits(m_contextWindow, origin, m_contextPresentSize.cx,
+            m_contextPresentSize.cy, m_contextPresentBits.data(), m_contextPresentBits.size(),
+            m_contextLayerDib, nullptr, true)) {
+        return;
+    }
+    if (!IsWindowVisible(m_contextWindow)) {
+        ShowWindow(m_contextWindow, SW_SHOWNA);
+    }
 }
 
 void DockApp::ExecuteContextCommand(UINT command) {
