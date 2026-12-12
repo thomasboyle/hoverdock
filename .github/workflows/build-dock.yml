@@ -35,6 +35,7 @@ jobs:
           out\bin\Release\TrayIconsTests.exe || exit /b 1
           out\bin\Release\AiMarkdownTests.exe || exit /b 1
           out\bin\Release\GroqProtocolTests.exe || exit /b 1
+          out\bin\Release\WindowsSettingsCatalogTests.exe || exit /b 1
           out\bin\Release\SearchAnimationTests.exe || exit /b 1
           out\bin\Release\AudioPolicyTests.exe || exit /b 1
           out\bin\Release\BluetoothPolicyTests.exe || exit /b 1
@@ -46,6 +47,7 @@ jobs:
           out\bin\Release\PerfBoostPolicyTests.exe || exit /b 1
           out\bin\Release\HoverPreviewPolicyTests.exe || exit /b 1
           out\bin\Release\ScreenshotModelTests.exe || exit /b 1
+          out\bin\Release\IconDiskCacheTests.exe || exit /b 1
           out\bin\Release\DockConfigTests.exe || exit /b 1
 
       - name: Install NSIS

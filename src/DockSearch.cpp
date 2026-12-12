@@ -61,6 +61,7 @@ constexpr UINT_PTR kSearchAnimTimerId = 4;
 constexpr int kMaxVisibleRows = 8;
 constexpr size_t kFileLimit = 40;
 constexpr size_t kAppLimit = 6;
+constexpr size_t kSettingLimit = 4;
 // Segoe MDL2 / Fluent icon code points.
 constexpr wchar_t kGlyphSearch[] = L"\uE721";
 constexpr wchar_t kGlyphGlobe[] = L"\uE774";
@@ -423,9 +424,9 @@ bool ForceForeground(HWND window) {
     return GetForegroundWindow() == window;
 }
 
-void ShellOpenAsync(std::wstring target, bool reveal) {
+void ShellOpenAsync(std::wstring target, bool reveal, std::wstring arguments = {}) {
     AllowSetForegroundWindow(ASFW_ANY);
-    std::thread([target = std::move(target), reveal]() {
+    std::thread([target = std::move(target), reveal, arguments = std::move(arguments)]() {
         const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         bool done = false;
         if (reveal) {
@@ -436,7 +437,8 @@ void ShellOpenAsync(std::wstring target, bool reveal) {
             }
         }
         if (!done) {
-            ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            ShellExecuteW(nullptr, L"open", target.c_str(),
+                arguments.empty() ? nullptr : arguments.c_str(), nullptr, SW_SHOWNORMAL);
         }
         if (SUCCEEDED(init)) {
             CoUninitialize();
@@ -758,6 +760,7 @@ bool DockApp::OpenSearch() {
     m_searchCaretVisible = true;
     m_searchMouse = {-1, -1};
     m_searchRows.clear();
+    m_searchLastAppliedQuery.clear();
     m_searchSelected = 0;
     m_searchScroll = 0;
     m_aiHover = -1;
@@ -840,6 +843,7 @@ void DockApp::FinishSearchHide() noexcept {
     const bool hideDock = m_searchHideDockAfterClose;
     m_searchHideDockAfterClose = false;
     m_searchRows.clear();
+    m_searchLastAppliedQuery.clear();
     m_searchRowRects.clear();
     m_searchGlass.clear();
     m_searchIcons.clear();
@@ -1302,6 +1306,7 @@ void DockApp::PaintSearch() {
                 const wchar_t* glyph = kGlyphFile;
                 switch (row.kind) {
                 case SearchRow::Kind::App: glyph = kGlyphApp; break;
+                case SearchRow::Kind::Setting: glyph = kGlyphSettings; break;
                 case SearchRow::Kind::Folder: glyph = kGlyphFolder; break;
                 case SearchRow::Kind::Web: glyph = kGlyphGlobe; break;
                 case SearchRow::Kind::EnableMft: glyph = kGlyphDrive; break;
@@ -1638,13 +1643,24 @@ void DockApp::SearchTextChanged() {
     const uint64_t request = ++m_searchRequestId;
     if (Trimmed(m_searchText).empty()) {
         m_searchRows.clear();
+        m_searchLastAppliedQuery.clear();
         m_searchSelected = 0;
         m_searchScroll = 0;
     } else {
-        m_fileSearch.Query(m_window, kSearchResultMessage, request, m_searchText, kFileLimit, kAppLimit);
+        m_fileSearch.Query(m_window, kSearchResultMessage, request, m_searchText, kFileLimit, kAppLimit,
+            kSettingLimit);
     }
     // Echo the keystroke now; results repaint when they arrive (~ms later).
     PaintSearch();
+}
+
+void DockApp::RequerySearchLive() {
+    if (!IsSearchOpen() || m_searchMode != SearchMode::Search || Trimmed(m_searchText).empty()) {
+        return;
+    }
+    const uint64_t request = ++m_searchRequestId;
+    m_fileSearch.Query(m_window, kSearchResultMessage, request, m_searchText, kFileLimit, kAppLimit,
+        kSettingLimit);
 }
 
 void DockApp::ApplySearchReply(std::unique_ptr<FileSearchReply> reply) {
@@ -1677,19 +1693,60 @@ void DockApp::ApplySearchReply(std::unique_ptr<FileSearchReply> reply) {
             std::to_wstring(reply->indexedEntries));
     }
     std::vector<SearchRow> rows;
+
+    // Interleave matched Apps and Windows Settings by score (Apps win ties),
+    // dropping any Settings entry whose title duplicates an installed App.
+    std::unordered_set<std::wstring> appTitles;
+    struct TopCandidate {
+        const FileSearchItem* item = nullptr;
+        bool isApp = false;
+    };
+    std::vector<TopCandidate> topItems;
+    topItems.reserve(reply->apps.size() + reply->settings.size());
     for (const FileSearchItem& item : reply->apps) {
         if (item.appIndex >= m_searchApps.size()) {
             continue;
         }
-        const LaunchTarget& target = m_searchApps[item.appIndex];
-        SearchRow row;
-        row.kind = SearchRow::Kind::App;
-        row.title = item.name;
-        row.subtitle = target.runningWindow != nullptr ? L"Application \u00B7 Running" : L"Application";
-        row.appIndex = item.appIndex;
-        row.iconSource = target.app.target;
-        row.iconKey = L"app|" + target.app.target;
-        rows.push_back(std::move(row));
+        std::wstring key = item.name;
+        CharLowerBuffW(key.data(), static_cast<DWORD>(key.size()));
+        appTitles.insert(std::move(key));
+        topItems.push_back({&item, true});
+    }
+    for (const FileSearchItem& item : reply->settings) {
+        std::wstring key = item.name;
+        CharLowerBuffW(key.data(), static_cast<DWORD>(key.size()));
+        if (appTitles.contains(key)) {
+            continue;
+        }
+        topItems.push_back({&item, false});
+    }
+    std::stable_sort(topItems.begin(), topItems.end(), [](const TopCandidate& a, const TopCandidate& b) {
+        if (a.item->score != b.item->score) {
+            return a.item->score > b.item->score;
+        }
+        return a.isApp && !b.isApp;
+    });
+    for (const TopCandidate& candidate : topItems) {
+        const FileSearchItem& item = *candidate.item;
+        if (candidate.isApp) {
+            const LaunchTarget& target = m_searchApps[item.appIndex];
+            SearchRow row;
+            row.kind = SearchRow::Kind::App;
+            row.title = item.name;
+            row.subtitle = target.runningWindow != nullptr ? L"Application \u00B7 Running" : L"Application";
+            row.appIndex = item.appIndex;
+            row.iconSource = target.app.target;
+            row.iconKey = L"app|" + target.app.target;
+            rows.push_back(std::move(row));
+        } else {
+            SearchRow row;
+            row.kind = SearchRow::Kind::Setting;
+            row.title = item.name;
+            row.subtitle = item.subtitle;
+            row.path = item.path;
+            row.arguments = item.arguments;
+            rows.push_back(std::move(row));
+        }
     }
     for (const FileSearchItem& item : reply->files) {
         SearchRow row;
@@ -1711,7 +1768,7 @@ void DockApp::ApplySearchReply(std::unique_ptr<FileSearchReply> reply) {
         }
         rows.push_back(std::move(row));
     }
-    if (reply->files.empty() && reply->indexing && reply->indexedEntries == 0) {
+    if (reply->files.empty() && !reply->partial && reply->indexing && reply->indexedEntries == 0) {
         SearchRow info;
         info.kind = SearchRow::Kind::Info;
         info.title = L"Indexing files\u2026";
@@ -1741,13 +1798,52 @@ void DockApp::ApplySearchReply(std::unique_ptr<FileSearchReply> reply) {
                           L"(asks for administrator approval once).";
         rows.push_back(std::move(enable));
     }
+
+    const bool sameQuery = !m_searchRows.empty() && reply->query == m_searchLastAppliedQuery;
+    if (sameQuery && rows.size() == m_searchRows.size()) {
+        bool identical = true;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const SearchRow& a = rows[i];
+            const SearchRow& b = m_searchRows[i];
+            if (a.kind != b.kind || a.title != b.title || a.subtitle != b.subtitle || a.path != b.path ||
+                a.arguments != b.arguments || a.appIndex != b.appIndex) {
+                identical = false;
+                break;
+            }
+        }
+        if (identical) {
+            return;
+        }
+    }
+
+    int nextSelected = 0;
+    int nextScroll = 0;
+    if (sameQuery && m_searchSelected > 0 && static_cast<size_t>(m_searchSelected) < m_searchRows.size()) {
+        const SearchRow& prev = m_searchRows[static_cast<size_t>(m_searchSelected)];
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (rows[i].kind == prev.kind && rows[i].title == prev.title && rows[i].path == prev.path &&
+                rows[i].appIndex == prev.appIndex) {
+                nextSelected = static_cast<int>(i);
+                const int maxScroll = std::max(0, static_cast<int>(rows.size()) - kMaxVisibleRows);
+                nextScroll = std::clamp(m_searchScroll, 0, maxScroll);
+                if (nextSelected < nextScroll) {
+                    nextScroll = nextSelected;
+                } else if (nextSelected >= nextScroll + kMaxVisibleRows) {
+                    nextScroll = nextSelected - kMaxVisibleRows + 1;
+                }
+                break;
+            }
+        }
+    }
+
     m_searchRows = std::move(rows);
-    m_searchSelected = 0;
+    m_searchLastAppliedQuery = reply->query;
+    m_searchSelected = nextSelected;
     while (m_searchSelected + 1 < static_cast<int>(m_searchRows.size()) &&
         m_searchRows[static_cast<size_t>(m_searchSelected)].kind == SearchRow::Kind::Info) {
         ++m_searchSelected;
     }
-    m_searchScroll = 0;
+    m_searchScroll = nextScroll;
     PaintSearch();
     RequestSearchIcons();
 }
@@ -1771,6 +1867,10 @@ void DockApp::ActivateSearchRow(int index, bool reveal) {
         }
         return;
     }
+    case SearchRow::Kind::Setting:
+        CloseSearch();
+        ShellOpenAsync(row.path, false, row.arguments);
+        return;
     case SearchRow::Kind::File:
     case SearchRow::Kind::Folder:
         CloseSearch();
@@ -1806,13 +1906,17 @@ void DockApp::ActivateSearchRow(int index, bool reveal) {
 
 // ---- apps + icons ---------------------------------------------------------------------
 
-void DockApp::RefreshSearchApps() {
+void DockApp::RefreshSearchApps(bool lowPriority) {
     if (m_searchAppsInFlight) {
         return;
     }
     m_searchAppsInFlight = true;
     const HWND reply = m_window;
-    std::thread([this, reply, displayApps = m_displayApps, running = m_windows.RunningWindows()]() {
+    std::thread([this, reply, lowPriority, displayApps = m_displayApps,
+                    running = m_windows.RunningWindows()]() {
+        if (lowPriority) {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
         auto result = std::make_unique<SearchAppsReply>();
         try {
             m_installedApps.EnsureLoaded();
@@ -1850,10 +1954,14 @@ void DockApp::ApplySearchApps(std::unique_ptr<SearchAppsReply> reply) {
     if (reply == nullptr || reply->targets.empty()) {
         return;
     }
+    const bool namesChanged = reply->names != m_searchAppNames;
     m_searchApps = std::move(reply->targets);
-    m_fileSearch.SetApps(reply->names);
-    if (IsSearchOpen() && !Trimmed(m_searchText).empty()) {
-        SearchTextChanged();
+    if (namesChanged) {
+        m_searchAppNames = std::move(reply->names);
+        m_fileSearch.SetApps(m_searchAppNames);
+        if (IsSearchOpen() && !Trimmed(m_searchText).empty()) {
+            RequerySearchLive();
+        }
     }
 }
 
@@ -2521,6 +2629,7 @@ void DockApp::OpenSearchEntry(SearchMode mode) {
 
 void DockApp::BuildSearchEntryRows() {
     m_searchRows.clear();
+    m_searchLastAppliedQuery.clear();
     m_searchScroll = 0;
     m_searchSelected = -1;
     SearchRow info;
@@ -2597,6 +2706,7 @@ void DockApp::CommitSearchEntry() {
         return;
     }
     m_searchRows.clear();
+    m_searchLastAppliedQuery.clear();
     m_searchRows.push_back(std::move(notice));
     m_searchSelected = 0;
     m_searchScroll = 0;
@@ -2616,6 +2726,7 @@ void DockApp::ExitSearchEntry(bool refresh) {
     m_searchMode = SearchMode::Search;
     m_aiAskAfterKey = false;
     m_searchRows.clear();
+    m_searchLastAppliedQuery.clear();
     m_searchSelected = 0;
     m_searchScroll = 0;
     if (refresh && IsSearchOpen()) {
@@ -2634,6 +2745,7 @@ void DockApp::StartSearchHotkey() {
 
 void DockApp::StartSearchServices() {
     m_fileSearch.Start(m_window, kSearchStatusMessage);
+    RefreshSearchApps(true);
     StartSearchHotkey();
 }
 

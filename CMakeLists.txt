@@ -111,15 +111,42 @@ target_compile_options(Dock PRIVATE
 )
 
 # Release PDBs: no codegen change, but crash dumps become analyzable.
+# Delay-load heavy subsystems (D3D12/D3D11/DXGI/DComp/DirectWrite, Magnifier,
+# networking, Bluetooth/HID/SetupAPI, PDH, crypto/crash dumps) so Windows
+# enters wWinMain and lifts startup priority immediately on cold boot instead
+# of stalling in the loader behind Defender and boot disk I/O.
 target_link_options(Dock PRIVATE
     /guard:cf
     /CETCOMPAT
+    /IGNORE:4199
+    /DELAYLOAD:d3d12.dll
+    /DELAYLOAD:d3d11.dll
+    /DELAYLOAD:dxgi.dll
+    /DELAYLOAD:dcomp.dll
+    /DELAYLOAD:dwrite.dll
+    /DELAYLOAD:magnification.dll
+    /DELAYLOAD:winhttp.dll
+    /DELAYLOAD:wlanapi.dll
+    /DELAYLOAD:iphlpapi.dll
+    /DELAYLOAD:BluetoothApis.dll
+    /DELAYLOAD:bthprops.cpl
+    /DELAYLOAD:cfgmgr32.dll
+    /DELAYLOAD:powrprof.dll
+    /DELAYLOAD:dxva2.dll
+    /DELAYLOAD:pdh.dll
+    /DELAYLOAD:setupapi.dll
+    /DELAYLOAD:hid.dll
+    /DELAYLOAD:dbghelp.dll
+    /DELAYLOAD:crypt32.dll
+    /DELAYLOAD:wintrust.dll
+    /DELAYLOAD:version.dll
     $<$<CONFIG:Release>:/DEBUG>
 )
 
 set_property(TARGET Dock PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
 
 target_link_libraries(Dock PRIVATE
+    delayimp
     d3d12
     d3d11
     dxgi
@@ -244,6 +271,7 @@ if(DOCK_BUILD_TESTS)
     # Search AI answers: Markdown parsing and the Groq protocol (portable).
     add_dock_test(AiMarkdownTests tests/AiMarkdownTests.cpp src/AiMarkdown.cpp)
     add_dock_test(GroqProtocolTests tests/GroqProtocolTests.cpp src/GroqProtocol.cpp)
+    add_dock_test(WindowsSettingsCatalogTests tests/WindowsSettingsCatalogTests.cpp src/FileSearchIndex.cpp)
     add_dock_test(SearchAnimationTests tests/SearchAnimationTests.cpp)
     add_dock_test(DockReorderAnimationTests tests/DockReorderAnimationTests.cpp)
     add_dock_test(AudioPolicyTests tests/AudioPolicyTests.cpp)
@@ -257,6 +285,7 @@ if(DOCK_BUILD_TESTS)
     add_dock_test(PerfBoostPolicyTests tests/PerfBoostPolicyTests.cpp)
     add_dock_test(HoverPreviewPolicyTests tests/HoverPreviewPolicyTests.cpp)
     add_dock_test(ScreenshotModelTests tests/ScreenshotModelTests.cpp)
+    add_dock_test(IconDiskCacheTests tests/IconDiskCacheTests.cpp)
     add_dock_test(DockConfigTests tests/DockConfigTests.cpp src/DockConfig.cpp src/GroqProtocol.cpp)
     target_link_libraries(DockConfigTests PRIVATE ole32 shell32 advapi32 crypt32)
     # AI answer pipeline benchmark (streaming parse/convert, request JSON); not a CTest.
@@ -267,6 +296,7 @@ if(DOCK_BUILD_TESTS)
     add_dock_test(ScreenshotBench tests/ScreenshotBench.cpp)
     add_test(NAME AiMarkdownTests COMMAND AiMarkdownTests)
     add_test(NAME GroqProtocolTests COMMAND GroqProtocolTests)
+    add_test(NAME WindowsSettingsCatalogTests COMMAND WindowsSettingsCatalogTests)
     add_test(NAME SearchAnimationTests COMMAND SearchAnimationTests)
     add_test(NAME DockReorderAnimationTests COMMAND DockReorderAnimationTests)
     add_test(NAME AudioPolicyTests COMMAND AudioPolicyTests)
@@ -280,6 +310,7 @@ if(DOCK_BUILD_TESTS)
     add_test(NAME PerfBoostPolicyTests COMMAND PerfBoostPolicyTests)
     add_test(NAME HoverPreviewPolicyTests COMMAND HoverPreviewPolicyTests)
     add_test(NAME ScreenshotModelTests COMMAND ScreenshotModelTests)
+    add_test(NAME IconDiskCacheTests COMMAND IconDiskCacheTests)
     add_test(NAME DockConfigTests COMMAND DockConfigTests)
 endif()
 

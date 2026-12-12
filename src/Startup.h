@@ -15,6 +15,14 @@
 // safe and gives a fallback when Task Scheduler is unavailable.
 // Per-user (no elevation) so the dock itself can toggle it and the
 // per-user NSIS installer can set it without UAC.
+struct StartupSyncResult {
+    bool enabled = false;
+    bool runKeyOk = false;
+    bool logonTaskOk = false;
+    int logonTaskPriority = 0;
+    long logonTaskHr = 0;
+};
+
 class Startup {
 public:
     [[nodiscard]] static std::wstring CurrentExecutablePath();
@@ -23,7 +31,7 @@ public:
     // Reconciles the registry with the persisted config value. Called once at
     // startup so a moved/copied Dock.exe repairs a stale Run entry and an
     // installer-driven value does not fight the settings toggle.
-    static void SyncWithConfig(bool configEnabled);
+    static StartupSyncResult SyncWithConfig(bool configEnabled);
 
 private:
     Startup() = delete;

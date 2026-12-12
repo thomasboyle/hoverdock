@@ -1,6 +1,7 @@
 #include "DockApp.h"
 #include "DockConfigIni.h"
 #include "DockTheme.hlsli"
+#include "IconDiskCache.h"
 #include "PerfBoost.h"
 #include "Profile.h"
 #include <share.h>
@@ -54,6 +55,34 @@
 namespace {
 std::mutex g_configSaveMutex;
 std::atomic<uint64_t> g_configSaveGeneration{0};
+std::mutex g_iconCacheSaveMutex;
+std::atomic<uint64_t> g_iconCacheSaveGeneration{0};
+
+std::wstring PinIconCachePath() {
+    std::wstring dir;
+    const DWORD needed = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
+    if (needed > 1) {
+        dir.resize(needed);
+        const DWORD copied = GetEnvironmentVariableW(L"LOCALAPPDATA", dir.data(), needed);
+        if (copied > 0 && copied < needed) {
+            dir.resize(copied);
+        } else {
+            dir.clear();
+        }
+    }
+    if (dir.empty()) {
+        PWSTR base = nullptr;
+        if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_CREATE, nullptr, &base)) ||
+            base == nullptr) {
+            return {};
+        }
+        dir.assign(base);
+        CoTaskMemFree(base);
+    }
+    dir += L"\\Hoverdock";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\icon-cache.bin";
+}
 }  // namespace
 
 DockApp* DockApp::s_instance = nullptr;
@@ -2556,6 +2585,9 @@ DockApp::~DockApp() {
     ShutdownPeripheralBattery();
     ShutdownQuickSettingsWorkers();
     ++m_pinIconGeneration;
+    if (m_bootIconCacheFuture.valid()) {
+        m_bootIconCacheFuture.wait();
+    }
     // Refresh jobs use this object: finish them first.
     m_catalogWorker.Stop();
     m_bluetooth.Stop();
@@ -2636,6 +2668,10 @@ int DockApp::Run() {
     if (const std::optional<int> handOff = HandOffToNewerInstalledCopy()) {
         return *handOff;
     }
+    // Start D3D12 device, frame resources, and cached/parallel PSO pipelines
+    // on a worker thread as early as possible so GPU init overlaps with window
+    // creation, layout, hooks, and hotkeys.
+    m_renderer.BeginDeviceCreation();
     {
         std::string current = Updater::CurrentVersion();
         std::wstring wide(current.begin(), current.end());
@@ -2655,30 +2691,35 @@ int DockApp::Run() {
     m_bluetoothTestMessage = RegisterWindowMessageW(L"Hoverdock.BluetoothTest");
     RegisterSystemResumeNotifications();
 
-    // Start D3D12 device, frame resources, and cached/parallel PSO pipelines
-    // on a worker thread; kRendererReadyMessage finishes swap-chain setup on
-    // the UI thread without blocking mouse-hook or Ctrl+Space readiness.
-    m_renderer.BeginDeviceCreation(m_window, kRendererReadyMessage);
+    // Attach ready notification for the already-running D3D12 worker thread
+    // and warm DXGI desktop duplication in parallel so the first reveal uses
+    // cached desktop dirt tracking without activating WC_MAGNIFIER.
+    m_renderer.SetDeviceCreationNotify(m_window, kRendererReadyMessage);
+    m_renderer.WarmDesktopChangeWatch(m_hostMonitor);
+    // Treat the first 10 s after cold boot like post-wake: zero-spin BeginShow
+    // catalog catchup and automatic hook-eviction safety watch.
+    m_postWakeUntil = QpcSeconds() + wake_policy::kPostWakeFastWatchSeconds;
 
     // The dock face only renders clock + battery; skip synchronous WLAN/audio/
     // network COM RPC at boot (Quick Settings refreshes those when opened).
     static_cast<void>(m_tray.RefreshForDock());
     RebuildDisplayApps();
     RebuildLayout(false);
+    BeginPinIconDiskCacheLoad();
 
-    // Register Ctrl+Space before entering the loop so Spotlight Search is
-    // triggerable immediately (Search falls back to CPU glass until D3D12 is
-    // ready and upgrades seamlessly once kRendererReadyMessage arrives).
-    StartSearchHotkey();
-    StartScreenshotHotkey();
-
-    // Run WH_MOUSE_LL on a dedicated high-priority hook thread so cold-boot
-    // D3D12, COM, Explorer IPC, or disk stalls on this UI thread can never
-    // delay Windows's Raw Input Thread or freeze the system cursor.
+    // Run WH_MOUSE_LL on a dedicated high-priority hook thread first so edge
+    // triggers are live immediately and cold-boot D3D12, COM, Explorer IPC, or
+    // disk stalls on this UI thread can never delay Windows's Raw Input Thread
+    // or freeze the system cursor.
     PublishMouseHookSnapshot();
     if (!m_mouseHookService.Start(m_instance)) {
         Log(L"Low-level mouse hook unavailable; the dock can still be shown by moving over its window.");
     }
+    // Register Ctrl+Space and Print Screen hotkeys before entering the loop
+    // (Search falls back to CPU glass until D3D12 is ready and upgrades
+    // seamlessly once kRendererReadyMessage arrives).
+    StartSearchHotkey();
+    StartScreenshotHotkey();
     RegisterForegroundWatch();
     StartCursorWatch();
 
@@ -2693,9 +2734,6 @@ int DockApp::Run() {
     // Suppress the native taskbar on the very first message-loop turn so
     // WH_MOUSE_LL and Ctrl+Space are already pumping even if Explorer is busy.
     PostMessageW(m_window, kStartupTaskbarMessage, 0, 0);
-    if (m_renderer.IsDeviceCreationReady()) {
-        PostMessageW(m_window, kRendererReadyMessage, 0, 0);
-    }
 
     // Stagger non-critical background services (Task Scheduler sync, taskbar
     // pin sync, Weather, Badges, Bluetooth, DDC brightness) so they do not
@@ -4218,7 +4256,11 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
 
     case kSearchStatusMessage:
         if (IsSearchOpen()) {
-            SearchTextChanged();
+            if (wParam == FileSearchService::kStatusLiveUpdate) {
+                RequerySearchLive();
+            } else {
+                SearchTextChanged();
+            }
         }
         return 0;
 
@@ -6200,7 +6242,17 @@ void DockApp::HideHoverLabel() noexcept {
 
 void DockApp::LoadIconTextures() {
     const IconLoadRequest request = PrepareIconLoad();
-    ApplyIconLoad(request, Renderer::ExtractIconPixelBuffers(request.candidates, request.extent));
+    std::vector<std::vector<uint8_t>> pixels =
+        Renderer::ExtractIconPixelBuffers(request.candidates, request.extent);
+    std::vector<std::pair<std::wstring, std::vector<uint8_t>>> cacheUpdates;
+    cacheUpdates.reserve(request.cacheKeys.size());
+    for (size_t i = 0; i < request.cacheKeys.size() && i < pixels.size(); ++i) {
+        if (!pixels[i].empty() && !IsSpecialDockTarget(request.cacheKeys[i])) {
+            cacheUpdates.emplace_back(request.cacheKeys[i], pixels[i]);
+        }
+    }
+    ApplyIconLoad(request, pixels);
+    PersistPinIconDiskCacheAsync(m_renderer.IconAtlasPixelExtent(), std::move(cacheUpdates));
 }
 
 DockApp::IconLoadRequest DockApp::PrepareIconLoad() {
@@ -6260,13 +6312,47 @@ void DockApp::FinishRendererInitialization() {
         return;
     }
 
-    // Seed procedural glyphs (Start, Search) in memory immediately so the dock
-    // comes up without blocking on cold-disk shell icon extraction.
-    const IconLoadRequest iconLoad = PrepareIconLoad();
+    // Seed procedural glyphs (Start, Search) plus any persisted disk-cached pin
+    // and Trash icons in one sequential read so frame 1 renders real icons with
+    // zero cold-disk Shell COM / Defender stalls.
+    IconLoadRequest iconLoad = PrepareIconLoad();
+    const UINT expectedAtlasExtent = Renderer::IconAtlasExtentForDisplay(iconLoad.extent);
+    std::unordered_map<std::wstring, std::vector<uint8_t>> cachedIcons;
+    if (m_bootIconCacheFuture.valid()) {
+        try {
+            if (m_bootIconCacheExtent == expectedAtlasExtent) {
+                cachedIcons = m_bootIconCacheFuture.get();
+            } else {
+                static_cast<void>(m_bootIconCacheFuture.get());
+            }
+        } catch (...) {
+            cachedIcons.clear();
+        }
+    }
+
     std::vector<std::vector<uint8_t>> initialIcons(iconLoad.candidates.size());
     for (size_t i = 0; i < iconLoad.candidates.size(); ++i) {
         if (!iconLoad.candidates[i].empty() && IsSpecialDockTarget(iconLoad.candidates[i][0])) {
             initialIcons[i] = Renderer::ExtractIconPixels(iconLoad.candidates[i], iconLoad.extent);
+        } else if (auto it = cachedIcons.find(iconLoad.cacheKeys[i]); it != cachedIcons.end()) {
+            initialIcons[i] = std::move(it->second);
+        }
+    }
+
+    bool seededTrashEmpty = false;
+    bool seededTrashFull = false;
+    if (iconLoad.cacheKeys.size() < 512U) {
+        if (auto it = cachedIcons.find(RecycleBin::kEmptyTarget); it != cachedIcons.end()) {
+            iconLoad.cacheKeys.emplace_back(RecycleBin::kEmptyTarget);
+            initialIcons.push_back(std::move(it->second));
+            seededTrashEmpty = true;
+        }
+    }
+    if (iconLoad.cacheKeys.size() < 512U) {
+        if (auto it = cachedIcons.find(RecycleBin::kFullTarget); it != cachedIcons.end()) {
+            iconLoad.cacheKeys.emplace_back(RecycleBin::kFullTarget);
+            initialIcons.push_back(std::move(it->second));
+            seededTrashFull = true;
         }
     }
 
@@ -6276,6 +6362,9 @@ void DockApp::FinishRendererInitialization() {
         m_renderer.SetHoverLabelWindow(m_hoverLabelWindow);
         m_renderer.SetHoverPreviewWindow(m_hoverPreviewWindow);
         ApplyIconLoad(iconLoad, initialIcons, true);
+        if (seededTrashEmpty && seededTrashFull) {
+            m_loadedTrashExtent = m_renderer.IconAtlasPixelExtent();
+        }
         AssignIconTextureIndices();
     } catch (const std::exception& exception) {
         m_rendererInitFailed = true;
@@ -6289,14 +6378,6 @@ void DockApp::FinishRendererInitialization() {
         return;
     }
 
-    EnsureMissingPinIconsAsync();
-    RefreshRunningWindows(true);
-    m_renderer.WarmDesktopChangeWatch(m_hostMonitor);
-    RegisterTrashNotify();
-    RegisterTrashDropTarget();
-    RefreshTrash(true);
-    // Start the low-priority MFT/cached file index loader now that D3D12 is up.
-    m_fileSearch.Start(m_window, kSearchStatusMessage);
     Log(L"Dock initialized.");
 
     // If Search was opened via Ctrl+Space before D3D12 finished, upgrade its
@@ -6306,7 +6387,8 @@ void DockApp::FinishRendererInitialization() {
         PaintSearch();
     }
 
-    // Honour an edge-show (or Search open) requested while D3D12 was coming up.
+    // Honour an edge-show (or Search open) requested while D3D12 was coming up
+    // before launching non-blocking background workers.
     const bool pendingShow = m_showPendingRenderer;
     m_showPendingRenderer = false;
     POINT cursor{};
@@ -6322,6 +6404,10 @@ void DockApp::FinishRendererInitialization() {
     } else if (haveCursor) {
         HandlePointer(cursor);
     }
+
+    EnsureMissingPinIconsAsync();
+    RefreshRunningWindows(true);
+    m_renderer.WarmDesktopChangeWatch(m_hostMonitor);
 }
 
 void DockApp::EnsureDeferredBootServicesStarted() {
@@ -6335,8 +6421,40 @@ void DockApp::EnsureDeferredBootServicesStarted() {
     // a contended Schedule service at logon never stalls dock initialization.
     {
         const bool launchAtStartup = m_config.LaunchAtStartup();
-        std::thread([launchAtStartup] { Startup::SyncWithConfig(launchAtStartup); }).detach();
+        const std::wstring logDir = ConfigDirectory(m_config.Path());
+        std::thread([launchAtStartup, logDir] {
+            const StartupSyncResult sync = Startup::SyncWithConfig(launchAtStartup);
+            if (!sync.enabled) {
+                return;
+            }
+            const std::wstring msg = sync.logonTaskOk
+                ? (L"Startup sync: logon task active (priority " +
+                      std::to_wstring(sync.logonTaskPriority) + L"), Run key " +
+                      (sync.runKeyOk ? L"ok." : L"failed."))
+                : (L"Startup sync: logon task unavailable (HRESULT " +
+                      std::to_wstring(static_cast<unsigned long>(sync.logonTaskHr)) +
+                      L"); using immediate Run key.");
+            if (!logDir.empty()) {
+                std::wofstream log(logDir + L"\\dock.log", std::ios::app);
+                if (log) {
+                    log << msg << L'\n';
+                }
+            }
+            OutputDebugStringW((msg + L"\n").c_str());
+        }).detach();
     }
+
+    // Shell change notification and OLE drag-drop registration do synchronous
+    // IPC to Explorer/OLE; run them here once the dock is already interactive.
+    RegisterTrashNotify();
+    RegisterTrashDropTarget();
+    RefreshTrash(true);
+    // Start the low-priority MFT/cached file index loader after boot settles
+    // (OpenSearch also starts it immediately if Ctrl+Space is pressed earlier).
+    m_fileSearch.Start(m_window, kSearchStatusMessage);
+    // Pre-warm the installed app catalogue alongside the file index so
+    // Applications appear at the top immediately on the first Spotlight open.
+    RefreshSearchApps(true);
 
     // Reconcile taskbar pins asynchronously when FollowTaskbarPins is enabled.
     if (m_config.FollowsTaskbarPins()) {
@@ -15612,11 +15730,19 @@ void DockApp::ApplyPinIcons(UINT generation) {
     if (targets.empty()) {
         return;
     }
+    std::vector<std::pair<std::wstring, std::vector<uint8_t>>> cacheUpdates;
+    cacheUpdates.reserve(targets.size());
+    for (size_t i = 0; i < targets.size() && i < pixels.size(); ++i) {
+        if (!pixels[i].empty() && !IsSpecialDockTarget(targets[i])) {
+            cacheUpdates.emplace_back(targets[i], pixels[i]);
+        }
+    }
     try {
         m_renderer.UpdateCachedIcons(targets, pixels);
     } catch (const std::exception&) {
         Log(L"Incremental pin icon upload failed; reloading icons.");
         LoadIconTextures();
+        return;
     }
     if (updatedTrash && m_renderer.HasIconForTarget(RecycleBin::kEmptyTarget) &&
         m_renderer.HasIconForTarget(RecycleBin::kFullTarget)) {
@@ -15624,6 +15750,133 @@ void DockApp::ApplyPinIcons(UINT generation) {
     }
     AssignIconTextureIndices();
     QueueRenderFrame(false);
+    PersistPinIconDiskCacheAsync(m_renderer.IconAtlasPixelExtent(), std::move(cacheUpdates));
+}
+
+void DockApp::BeginPinIconDiskCacheLoad() {
+    if (m_bootIconCacheFuture.valid()) {
+        return;
+    }
+    const UINT atlasExtent = Renderer::IconAtlasExtentForDisplay(IconPixelExtent());
+    m_bootIconCacheExtent = atlasExtent;
+    m_bootIconCacheFuture = std::async(std::launch::async, [atlasExtent]() {
+        std::unordered_map<std::wstring, std::vector<uint8_t>> icons;
+        const std::wstring path = PinIconCachePath();
+        if (path.empty()) {
+            return icons;
+        }
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            return icons;
+        }
+        LARGE_INTEGER fileSize{};
+        if (GetFileSizeEx(file, &fileSize) == FALSE || fileSize.QuadPart <= 0 ||
+            static_cast<size_t>(fileSize.QuadPart) > icon_disk_cache::kMaxCacheBytes) {
+            CloseHandle(file);
+            return icons;
+        }
+        std::vector<uint8_t> bytes(static_cast<size_t>(fileSize.QuadPart));
+        DWORD readBytes = 0;
+        const BOOL ok = ReadFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &readBytes,
+            nullptr);
+        CloseHandle(file);
+        if (ok == FALSE || readBytes != static_cast<DWORD>(bytes.size())) {
+            return icons;
+        }
+        static_cast<void>(icon_disk_cache::Deserialize(bytes, atlasExtent, icons));
+        return icons;
+    });
+}
+
+void DockApp::PersistPinIconDiskCacheAsync(UINT atlasExtent,
+    std::vector<std::pair<std::wstring, std::vector<uint8_t>>> updates) {
+    if (atlasExtent == 0 || updates.empty()) {
+        return;
+    }
+    // Keep only current pinned app keys + Trash so unpinned apps do not grow
+    // the cache unboundedly across months of use.
+    std::unordered_set<std::wstring> keepKeys;
+    keepKeys.reserve(m_displayApps.size() + 2U);
+    for (const DisplayApp& app : m_displayApps) {
+        if (!IsLayoutOnlyTarget(app.app.target) && !IsSpecialDockTarget(app.app.target)) {
+            keepKeys.insert(WindowCatalog::IconCacheKey(app.app));
+        }
+    }
+    keepKeys.emplace(RecycleBin::kEmptyTarget);
+    keepKeys.emplace(RecycleBin::kFullTarget);
+
+    const uint64_t generation = ++g_iconCacheSaveGeneration;
+    std::thread([atlasExtent, generation, updates = std::move(updates),
+                    keepKeys = std::move(keepKeys)]() mutable {
+        const std::wstring path = PinIconCachePath();
+        if (path.empty()) {
+            return;
+        }
+        const std::lock_guard lock(g_iconCacheSaveMutex);
+        if (generation != g_iconCacheSaveGeneration.load(std::memory_order_acquire)) {
+            return;
+        }
+
+        // Merge updates into any existing same-extent cache on disk off the UI
+        // thread (zero GPU readback or Flush on the UI thread).
+        std::unordered_map<std::wstring, std::vector<uint8_t>> merged;
+        {
+            HANDLE existing = CreateFileW(path.c_str(), GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            if (existing != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER fileSize{};
+                if (GetFileSizeEx(existing, &fileSize) != FALSE && fileSize.QuadPart > 0 &&
+                    static_cast<size_t>(fileSize.QuadPart) <= icon_disk_cache::kMaxCacheBytes) {
+                    std::vector<uint8_t> existingBytes(static_cast<size_t>(fileSize.QuadPart));
+                    DWORD readBytes = 0;
+                    if (ReadFile(existing, existingBytes.data(),
+                            static_cast<DWORD>(existingBytes.size()), &readBytes, nullptr) !=
+                            FALSE &&
+                        readBytes == static_cast<DWORD>(existingBytes.size())) {
+                        static_cast<void>(
+                            icon_disk_cache::Deserialize(existingBytes, atlasExtent, merged));
+                    }
+                }
+                CloseHandle(existing);
+            }
+        }
+        for (auto& [key, pix] : updates) {
+            if (!key.empty() && !pix.empty()) {
+                merged[std::move(key)] = std::move(pix);
+            }
+        }
+
+        std::vector<icon_disk_cache::Entry> entries;
+        entries.reserve(merged.size());
+        for (auto& [key, pix] : merged) {
+            if (keepKeys.contains(key)) {
+                entries.push_back({key, std::move(pix)});
+            }
+        }
+        std::vector<uint8_t> bytes;
+        if (!icon_disk_cache::Serialize(atlasExtent, entries, bytes)) {
+            return;
+        }
+
+        const std::wstring tempPath = path + L".tmp";
+        HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            return;
+        }
+        DWORD written = 0;
+        const auto totalBytes = static_cast<DWORD>(bytes.size());
+        const bool ok =
+            WriteFile(file, bytes.data(), totalBytes, &written, nullptr) != FALSE &&
+            written == totalBytes;
+        CloseHandle(file);
+        if (!ok || MoveFileExW(tempPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) == FALSE) {
+            DeleteFileW(tempPath.c_str());
+        }
+    }).detach();
 }
 
 void DockApp::WarmDisplayNameAsync(const PinnedApp& app, HWND runningWindow) {
@@ -15658,6 +15911,9 @@ void DockApp::EnqueueTaskbarAppBarSuppress(std::vector<std::pair<HWND, RECT>> co
         } guard{m_taskbarPendingJobs};
 
         if (checkAutoHide) {
+            // Establish ITaskbarList2 on the worker thread before collapsing
+            // the AppBar (HrInit can fail once the taskbar is already hidden).
+            EnsureTaskbarListOnWorker();
             const UINT taskbarState = GetTaskbarAppBarState();
             if (!m_taskbarStateSaved.exchange(true, std::memory_order_acq_rel)) {
                 m_savedTaskbarState.store(taskbarState, std::memory_order_release);
@@ -15710,6 +15966,16 @@ void DockApp::RestoreTaskbar() {
     m_shellFlyoutHoldUntil = 0.0;
     m_shellFlyoutSeen = false;
     StopTaskbarMonitor();
+    {
+        std::vector<std::pair<HWND, bool>> unmarks;
+        unmarks.reserve(m_fullscreenClaims.size());
+        for (const FullscreenClaim& claim : m_fullscreenClaims) {
+            if (claim.window != nullptr) {
+                unmarks.emplace_back(claim.window, false);
+            }
+        }
+        EnqueueTaskbarFullscreenMarks(std::move(unmarks), true);
+    }
     m_taskbarWorker.Stop();
     ClearWakeLayout();
     DestroyFullscreenClaimWindows();
@@ -15748,12 +16014,10 @@ void DockApp::RestoreTaskbar() {
 }
 
 void DockApp::SuppressNativeTaskbar() {
-    // Offload SHAppBarMessage(ABM_GETSTATE/ABM_SETSTATE) to m_taskbarWorker so
-    // a busy Explorer at logon never stalls the UI thread.
+    // Offload SHAppBarMessage(ABM_GETSTATE/ABM_SETSTATE) and ITaskbarList2
+    // initialization to m_taskbarWorker so a busy Explorer at logon never
+    // stalls the UI thread.
     EnqueueTaskbarAppBarSuppress({}, {}, true, false);
-    // ITaskbarList::HrInit can fail once the taskbar is hidden/collapsed, so
-    // establish the list first while Explorer is still in its normal state.
-    EnsureTaskbarList();
 
     std::vector<HWND> visibleCheck;
     EnumWindows(&DockApp::FindTaskbarWindow, reinterpret_cast<LPARAM>(&visibleCheck));
@@ -15955,7 +16219,7 @@ bool DockApp::ExpandSecondaryMonitorWorkAreas(bool force) {
     return changed;
 }
 
-void DockApp::EnsureTaskbarList() {
+void DockApp::EnsureTaskbarListOnWorker() {
     if (m_taskbarList2 != nullptr) {
         return;
     }
@@ -15963,22 +16227,40 @@ void DockApp::EnsureTaskbarList() {
         IID_PPV_ARGS(&m_taskbarList2));
     if (FAILED(created)) {
         m_taskbarList2 = nullptr;
-        Log(L"ITaskbarList2 is unavailable (HRESULT " + std::to_wstring(static_cast<unsigned long>(created)) +
-            L").");
         return;
     }
     const HRESULT initialized = m_taskbarList2->HrInit();
     if (FAILED(initialized)) {
         m_taskbarList2->Release();
         m_taskbarList2 = nullptr;
-        Log(L"ITaskbarList2 initialization failed (HRESULT " +
-            std::to_wstring(static_cast<unsigned long>(initialized)) + L").");
     }
 }
 
-void DockApp::EnsureFullscreenClaimWindows() {
-    EnsureTaskbarList();
+void DockApp::EnqueueTaskbarFullscreenMarks(std::vector<std::pair<HWND, bool>> marks,
+    bool releaseTaskbarList) {
+    if (marks.empty() && !releaseTaskbarList) {
+        return;
+    }
+    m_taskbarWorker.Post([this, marks = std::move(marks), releaseTaskbarList]() {
+        if (!marks.empty()) {
+            EnsureTaskbarListOnWorker();
+            if (m_taskbarList2 != nullptr) {
+                for (const auto& [window, fullscreen] : marks) {
+                    if (window != nullptr && IsWindow(window) != FALSE) {
+                        static_cast<void>(m_taskbarList2->MarkFullscreenWindow(
+                            window, fullscreen ? TRUE : FALSE));
+                    }
+                }
+            }
+        }
+        if (releaseTaskbarList && m_taskbarList2 != nullptr) {
+            m_taskbarList2->Release();
+            m_taskbarList2 = nullptr;
+        }
+    });
+}
 
+void DockApp::EnsureFullscreenClaimWindows() {
     const wchar_t className[] = L"LiquidGlassDockFullscreenClaim";
     WNDCLASSEXW windowClass{sizeof(windowClass)};
     windowClass.lpfnWndProc = &FullscreenClaimProcedure;
@@ -16004,15 +16286,14 @@ void DockApp::EnsureFullscreenClaimWindows() {
             ++index;
             continue;
         }
-        if (m_taskbarList2 != nullptr && claim.window != nullptr) {
-            m_taskbarList2->MarkFullscreenWindow(claim.window, FALSE);
-        }
         if (claim.window != nullptr) {
             DestroyWindow(claim.window);
         }
         m_fullscreenClaims.erase(m_fullscreenClaims.begin() + static_cast<std::ptrdiff_t>(index));
     }
 
+    std::vector<std::pair<HWND, bool>> marks;
+    marks.reserve(monitors.size());
     constexpr DWORD extendedStyle = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED |
         WS_EX_TRANSPARENT;
     for (const auto& [monitor, bounds] : monitors) {
@@ -16045,10 +16326,11 @@ void DockApp::EnsureFullscreenClaimWindows() {
 
         SetWindowPos(claim->window, HWND_BOTTOM, bounds.left, bounds.top, width, height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        if (m_taskbarList2 != nullptr) {
-            m_taskbarList2->MarkFullscreenWindow(claim->window, TRUE);
-            m_fullscreenClaimsMarked = true;
-        }
+        marks.emplace_back(claim->window, true);
+    }
+    if (!marks.empty()) {
+        m_fullscreenClaimsMarked = true;
+        EnqueueTaskbarFullscreenMarks(std::move(marks));
     }
 }
 
@@ -16130,19 +16412,12 @@ void DockApp::ResumeDeferredFullscreenWorkIfReady() {
 
 void DockApp::DestroyFullscreenClaimWindows() noexcept {
     for (FullscreenClaim& claim : m_fullscreenClaims) {
-        if (m_taskbarList2 != nullptr && claim.window != nullptr) {
-            m_taskbarList2->MarkFullscreenWindow(claim.window, FALSE);
-        }
         if (claim.window != nullptr) {
             DestroyWindow(claim.window);
         }
     }
     m_fullscreenClaims.clear();
     m_fullscreenClaimsMarked = false;
-    if (m_taskbarList2 != nullptr) {
-        m_taskbarList2->Release();
-        m_taskbarList2 = nullptr;
-    }
 }
 
 bool DockApp::CollapseNativeTaskbarAppBar(bool force) {
@@ -16717,14 +16992,14 @@ void DockApp::UnmarkFullscreenClaims() {
         return;
     }
     m_fullscreenClaimsMarked = false;
-    EnsureTaskbarList();
-    if (m_taskbarList2 != nullptr) {
-        for (FullscreenClaim& claim : m_fullscreenClaims) {
-            if (claim.window != nullptr) {
-                m_taskbarList2->MarkFullscreenWindow(claim.window, FALSE);
-            }
+    std::vector<std::pair<HWND, bool>> marks;
+    marks.reserve(m_fullscreenClaims.size());
+    for (const FullscreenClaim& claim : m_fullscreenClaims) {
+        if (claim.window != nullptr) {
+            marks.emplace_back(claim.window, false);
         }
     }
+    EnqueueTaskbarFullscreenMarks(std::move(marks));
 }
 
 void DockApp::PrepareShellForStartMenu() {

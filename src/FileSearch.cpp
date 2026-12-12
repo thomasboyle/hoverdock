@@ -1,5 +1,6 @@
 #include "FileSearch.h"
 #include "WakePolicy.h"
+#include "WindowsSettingsCatalog.h"
 
 #include <KnownFolders.h>
 #include <ShlObj.h>
@@ -31,7 +32,8 @@ constexpr DWORD kJournalBufferBytes = 256U << 10;
 constexpr uint32_t kMaxChunkBytes = 4U << 20;
 constexpr DWORD kHelperConnectTimeoutMs = 30000;
 constexpr DWORD kPipeReadTimeoutMs = 60000;
-constexpr DWORD kActivePollMs = 250;
+constexpr DWORD kActivePollMs = 100;
+constexpr ULONGLONG kLiveNotifyThrottleMs = 250ULL;
 constexpr DWORD kWarmGracePollMs = 1000;
 constexpr DWORD kHibernatedPollMs = 300000;
 constexpr ULONGLONG kResidentIdleGraceMs = 3000ULL;
@@ -1041,6 +1043,9 @@ void FileSearchService::Stop() noexcept {
         m_hasRequest = false;
     }
     m_requestReady.notify_all();
+    {
+        std::lock_guard statusLock(m_statusLock);
+    }
     m_residentCv.notify_all();
     if (m_indexThread.joinable()) {
         m_indexThread.join();
@@ -1096,10 +1101,14 @@ void FileSearchService::SetApps(const std::vector<std::wstring>& appNames) {
 }
 
 void FileSearchService::Query(HWND reply, UINT message, uint64_t requestId, std::wstring query, size_t fileLimit,
-    size_t appLimit) {
+    size_t appLimit, size_t settingLimit) {
     m_lastDemandTick.store(GetTickCount64(), std::memory_order_relaxed);
     if (m_wake != nullptr) {
         SetEvent(m_wake);
+    }
+    {
+        std::lock_guard statusLock(m_statusLock);
+        m_latestRequestId = requestId;
     }
     {
         std::lock_guard lock(m_requestLock);
@@ -1107,10 +1116,11 @@ void FileSearchService::Query(HWND reply, UINT message, uint64_t requestId, std:
             m_searchThread = std::thread([this] { SearchThread(); });
             m_searchThreadStarted = true;
         }
-        m_request = {reply, message, requestId, std::move(query), fileLimit, appLimit};
+        m_request = {reply, message, requestId, std::move(query), fileLimit, appLimit, settingLimit};
         m_hasRequest = true;
     }
     m_requestReady.notify_one();
+    m_residentCv.notify_all();
 }
 
 FileSearchService::Status FileSearchService::GetStatus() const {
@@ -1120,9 +1130,9 @@ FileSearchService::Status FileSearchService::GetStatus() const {
     return status;
 }
 
-void FileSearchService::NotifyStatus() const noexcept {
+void FileSearchService::NotifyStatus(WPARAM kind) const noexcept {
     if (m_notify != nullptr && m_statusMessage != 0) {
-        PostMessageW(m_notify, m_statusMessage, 0, 0);
+        PostMessageW(m_notify, m_statusMessage, kind, 0);
     }
 }
 
@@ -1366,7 +1376,7 @@ void FileSearchService::CloseJournals() noexcept {
     m_journals.clear();
 }
 
-FileSearchService::PollStatus FileSearchService::PollJournals() {
+FileSearchService::PollStatus FileSearchService::PollJournals(filesearch::FileIndex* targetIndex) {
     struct Update {
         uint8_t volume;
         bool remove;
@@ -1450,19 +1460,47 @@ FileSearchService::PollStatus FileSearchService::PollJournals() {
         m_dirtySinceSave = true;
     }
     if (!updates.empty()) {
-        std::unique_lock lock(m_indexLock);
-        if (m_index != nullptr) {
+        auto applyTo = [&updates](FileIndex& index) {
+            bool visibleChange = false;
             for (const Update& update : updates) {
                 if (update.remove) {
-                    m_index->Remove(update.volume, update.id);
+                    const uint32_t existing = index.Find(update.volume, update.id);
+                    if (existing != FileIndex::kNone && index.ZoneOf(existing) != filesearch::Zone::Excluded) {
+                        visibleChange = true;
+                    }
+                    index.Remove(update.volume, update.id);
                 } else {
-                    m_index->Upsert(update.volume, update.id, update.parent, update.flags, update.name);
+                    index.Upsert(update.volume, update.id, update.parent, update.flags, update.name);
+                    const uint32_t entry = index.Find(update.volume, update.id);
+                    if (entry != FileIndex::kNone && index.ZoneOf(entry) != filesearch::Zone::Excluded) {
+                        visibleChange = true;
+                    }
                 }
             }
-            m_index->CompactIfWasteful();
-            std::lock_guard statusLock(m_statusLock);
-            m_status.entries = m_index->LiveEntryCount();
-            m_status.memoryBytes = m_index->MemoryBytes();
+            index.CompactIfWasteful();
+            return visibleChange;
+        };
+
+        if (targetIndex != nullptr) {
+            static_cast<void>(applyTo(*targetIndex));
+        } else {
+            bool visibleChange = false;
+            {
+                std::unique_lock lock(m_indexLock);
+                if (m_index != nullptr) {
+                    visibleChange = applyTo(*m_index);
+                    std::lock_guard statusLock(m_statusLock);
+                    m_status.entries = m_index->LiveEntryCount();
+                    m_status.memoryBytes = m_index->MemoryBytes();
+                }
+            }
+            if (visibleChange && m_active.load(std::memory_order_acquire)) {
+                const ULONGLONG now = GetTickCount64();
+                if (now - m_lastLiveNotifyTick >= kLiveNotifyThrottleMs) {
+                    m_lastLiveNotifyTick = now;
+                    NotifyStatus(kStatusLiveUpdate);
+                }
+            }
         }
     }
     return status;
@@ -1480,6 +1518,7 @@ void FileSearchService::IndexThread() {
             std::unique_lock lock(m_indexLock);
             m_index.reset();
             std::lock_guard statusLock(m_statusLock);
+            m_resident = false;
             m_status.memoryBytes = 0;
         }
         std::vector<BYTE>().swap(m_journalBuffer);
@@ -1516,13 +1555,21 @@ void FileSearchService::IndexThread() {
             }
             break;
         }
+        m_journals = std::move(journals);
+        // Catch up any USN records written during the build/load BEFORE
+        // publishing m_index so queries never observe a pre-catchup snapshot.
+        if (built && index != nullptr && PollJournals(index.get()) == PollStatus::RebuildNeeded) {
+            forceRebuild = true;
+            WaitForSingleObject(m_wake, kRetryBuildMs);
+            continue;
+        }
         const double buildMs =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
-        m_journals = std::move(journals);
         {
             std::unique_lock lock(m_indexLock);
             m_index = built ? std::move(index) : nullptr;
             std::lock_guard statusLock(m_statusLock);
+            m_resident = m_index != nullptr;
             m_status.mode = built ? mode : FileSearchMode::Starting;
             m_status.indexing = false;
             m_status.entries = m_index != nullptr ? m_index->LiveEntryCount() : (built ? cachedEntries : 0);
@@ -1536,11 +1583,6 @@ void FileSearchService::IndexThread() {
             continue;
         }
         if (m_index != nullptr) {
-            if (PollJournals() == PollStatus::RebuildNeeded) {
-                forceRebuild = true;
-                WaitForSingleObject(m_wake, kRetryBuildMs);
-                continue;
-            }
             static_cast<void>(SaveCachedIndex());
             m_dirtySinceSave = false;
             if (!NeedResident()) {
@@ -1600,18 +1642,21 @@ void FileSearchService::IndexThread() {
                         break;
                     }
                     m_journals = std::move(reopened);
+                    // Catch up USN changes into the private loaded index BEFORE
+                    // exposing m_index so queries never miss recently created files.
+                    const PollStatus polled = PollJournals(loaded.get());
+                    if (polled == PollStatus::RebuildNeeded) {
+                        forceRebuild = true;
+                        break;
+                    }
                     {
                         std::unique_lock lock(m_indexLock);
                         m_index = std::move(loaded);
                         std::lock_guard statusLock(m_statusLock);
+                        m_resident = true;
                         m_status.mode = loadedMode;
                         m_status.entries = m_index->LiveEntryCount();
                         m_status.memoryBytes = m_index->MemoryBytes();
-                    }
-                    const PollStatus polled = PollJournals();
-                    if (polled == PollStatus::RebuildNeeded) {
-                        forceRebuild = true;
-                        break;
                     }
                     m_residentCv.notify_all();
                     if (!NeedResident()) {
@@ -1683,30 +1728,90 @@ void FileSearchService::SearchThread() {
         if (m_wake != nullptr) {
             SetEvent(m_wake);
         }
-        {
-            std::unique_lock statusLock(m_statusLock);
-            m_residentCv.wait(statusLock, [this] {
-                return m_stop.load() || m_status.indexing || m_status.entries == 0 || m_index != nullptr;
-            });
-            if (m_stop.load()) {
-                return;
+        const auto superseded = [this] {
+            std::lock_guard lock(m_requestLock);
+            return m_hasRequest;
+        };
+        const auto post = [&request](std::unique_ptr<FileSearchReply> message) {
+            FileSearchReply* raw = message.release();
+            if (PostMessageW(request.reply, request.message, 0, reinterpret_cast<LPARAM>(raw)) == FALSE) {
+                delete raw;
             }
-        }
-        auto reply = std::make_unique<FileSearchReply>();
-        reply->requestId = request.id;
-        reply->query = request.query;
+        };
+
         const auto started = std::chrono::steady_clock::now();
         const std::string query = ToUtf8(request.query);
+
+        // Match installed apps and Windows Settings immediately (<1 ms),
+        // without blocking behind hibernated file-index disk hydration.
+        std::vector<FileSearchItem> matchedApps;
         {
             std::shared_lock appsLock(m_appsLock);
             for (const filesearch::Hit& hit : m_apps.Search(query, request.appLimit)) {
                 FileSearchItem item;
                 item.kind = FileSearchItem::Kind::App;
                 item.appIndex = hit.entry - 1;
+                item.score = hit.score;
                 item.name = FromUtf8(m_apps.Name(hit.entry));
-                reply->apps.push_back(std::move(item));
+                matchedApps.push_back(std::move(item));
             }
         }
+        std::vector<FileSearchItem> matchedSettings;
+        if (request.settingLimit > 0) {
+            for (const winsettings::Hit& hit : winsettings::Search(query, request.settingLimit)) {
+                const winsettings::Entry& entry = winsettings::kEntries[hit.index];
+                FileSearchItem item;
+                item.kind = FileSearchItem::Kind::Setting;
+                item.score = hit.score;
+                item.name = FromUtf8(entry.title);
+                item.subtitle = FromUtf8(entry.subtitle);
+                item.path = FromUtf8(entry.target);
+                item.arguments = FromUtf8(entry.arguments);
+                matchedSettings.push_back(std::move(item));
+            }
+        }
+
+        // If the file index is currently hibernated and hydrating, publish app
+        // & settings hits right away, then wait for hydration (interruptible by
+        // newer keystrokes) before sending the complete reply with files.
+        bool needsHydration = false;
+        {
+            std::lock_guard statusLock(m_statusLock);
+            needsHydration = !m_stop.load() && !m_status.indexing && m_status.entries > 0 && !m_resident;
+        }
+        if (needsHydration) {
+            if ((!matchedApps.empty() || !matchedSettings.empty()) && !superseded() &&
+                request.reply != nullptr) {
+                auto fastReply = std::make_unique<FileSearchReply>();
+                fastReply->requestId = request.id;
+                fastReply->query = request.query;
+                fastReply->apps = matchedApps;
+                fastReply->settings = matchedSettings;
+                fastReply->searchMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - started).count();
+                fastReply->partial = true;
+                post(std::move(fastReply));
+            }
+            {
+                std::unique_lock statusLock(m_statusLock);
+                m_residentCv.wait(statusLock, [this, reqId = request.id] {
+                    return m_stop.load() || m_status.indexing || m_status.entries == 0 || m_resident ||
+                        m_latestRequestId != reqId;
+                });
+                if (m_stop.load()) {
+                    return;
+                }
+            }
+            if (superseded()) {
+                continue;
+            }
+        }
+
+        auto reply = std::make_unique<FileSearchReply>();
+        reply->requestId = request.id;
+        reply->query = request.query;
+        reply->apps = std::move(matchedApps);
+        reply->settings = std::move(matchedSettings);
         {
             std::shared_lock lock(m_indexLock);
             if (m_index != nullptr) {
@@ -1715,6 +1820,7 @@ void FileSearchService::SearchThread() {
                     item.kind = (m_index->Flags(hit.entry) & filesearch::kFlagDirectory) != 0
                         ? FileSearchItem::Kind::Folder
                         : FileSearchItem::Kind::File;
+                    item.score = hit.score;
                     item.name = FromUtf8(m_index->Name(hit.entry));
                     item.path = FromUtf8(m_index->Path(hit.entry));
                     // Avoid exposing other users' profile trees.
@@ -1733,16 +1839,6 @@ void FileSearchService::SearchThread() {
             std::lock_guard lock(m_statusLock);
             reply->indexing = m_status.indexing;
         }
-        const auto superseded = [this] {
-            std::lock_guard lock(m_requestLock);
-            return m_hasRequest;
-        };
-        const auto post = [&request](std::unique_ptr<FileSearchReply> message) {
-            FileSearchReply* raw = message.release();
-            if (PostMessageW(request.reply, request.message, 0, reinterpret_cast<LPARAM>(raw)) == FALSE) {
-                delete raw;
-            }
-        };
         // Names first: size/date need file-system round trips (cold disks,
         // cloud placeholders), which must never delay the results.
         if (superseded() || request.reply == nullptr) {

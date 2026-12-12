@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <future>
+#include <mutex>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -86,7 +87,11 @@ public:
     // Starts D3D12 device, frame resources, and PSO pipeline creation on a
     // worker thread; posts notifyMessage to notifyWindow when ready.
     void BeginDeviceCreation(HWND notifyWindow = nullptr, UINT notifyMessage = 0);
+    // Attaches (or updates) the ready notification target after BeginDeviceCreation
+    // started early; posts immediately if creation already finished.
+    void SetDeviceCreationNotify(HWND notifyWindow, UINT notifyMessage) noexcept;
     [[nodiscard]] bool IsDeviceCreationReady() const noexcept;
+    [[nodiscard]] static UINT IconAtlasExtentForDisplay(UINT displayExtent) noexcept;
     void Initialize(HWND window, UINT width, UINT height);
     void Resize(UINT width, UINT height);
     void LoadIcons(const std::vector<std::wstring>& cacheKeys,
@@ -468,5 +473,9 @@ private:
     UINT m_panelBakeHeight = 0;
 
     HANDLE m_frameLatencyWaitableObject = nullptr;
+    std::mutex m_deviceNotifyMutex;
+    HWND m_deviceNotifyWindow = nullptr;
+    UINT m_deviceNotifyMessage = 0;
+    bool m_deviceCreationDone = false;
     std::future<void> m_deviceCreation;
 };

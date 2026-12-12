@@ -36,11 +36,14 @@ enum class FileSearchMode : uint8_t {
 };
 
 struct FileSearchItem {
-    enum class Kind : uint8_t { App, File, Folder };
+    enum class Kind : uint8_t { App, Setting, File, Folder };
     Kind kind = Kind::File;
     uint32_t appIndex = 0;        // Kind::App: index into the list given to SetApps
+    int32_t score = 0;
     std::wstring name;
-    std::wstring path;            // files / folders
+    std::wstring subtitle;        // Kind::Setting: category label
+    std::wstring path;            // files / folders / Kind::Setting launch target
+    std::wstring arguments;       // Kind::Setting: optional launch arguments
     ULONGLONG size = 0;
     FILETIME modified{};
     bool haveMetadata = false;
@@ -50,23 +53,30 @@ struct FileSearchReply {
     uint64_t requestId = 0;
     std::wstring query;
     std::vector<FileSearchItem> apps;
+    std::vector<FileSearchItem> settings;
     std::vector<FileSearchItem> files;
     double searchMs = 0.0;
     // Second reply for the same request: `files` now carry size/date.
     bool metadata = false;
+    // Early reply sent with apps/settings while a hibernated file index hydrates.
+    bool partial = false;
     bool indexing = false;
     size_t indexedEntries = 0;
 };
 
 class FileSearchService {
 public:
+    static constexpr WPARAM kStatusChanged = 0;
+    static constexpr WPARAM kStatusLiveUpdate = 1;
+
     FileSearchService() = default;
     ~FileSearchService();
     FileSearchService(const FileSearchService&) = delete;
     FileSearchService& operator=(const FileSearchService&) = delete;
 
     // Starts background indexing (idempotent). `statusMessage` is posted to
-    // `notify` whenever the index (re)builds or its mode changes.
+    // `notify` whenever the index (re)builds, changes mode, or ingests live
+    // journal updates while Search is active.
     void Start(HWND notify, UINT statusMessage);
     void Stop() noexcept;
     // Reindex from scratch (after the user enabled MFT access).
@@ -78,7 +88,7 @@ public:
     // Async query; only the newest pending request is executed. The reply
     // (heap FileSearchReply*) is posted as lParam of `message`.
     void Query(HWND reply, UINT message, uint64_t requestId, std::wstring query, size_t fileLimit,
-        size_t appLimit);
+        size_t appLimit, size_t settingLimit = 0);
 
     struct Status {
         FileSearchMode mode = FileSearchMode::Starting;
@@ -104,6 +114,7 @@ private:
         std::wstring query;
         size_t fileLimit = 0;
         size_t appLimit = 0;
+        size_t settingLimit = 0;
     };
     struct Journal {
         uint8_t volume = 0;
@@ -129,10 +140,11 @@ private:
         FileSearchMode& mode, bool metadataOnly = false, size_t* outLiveEntries = nullptr);
     bool SaveCachedIndex() noexcept;
     [[nodiscard]] bool NeedResident() const noexcept;
-    // Drains live USN records into m_index and advances each journal's nextUsn.
-    [[nodiscard]] PollStatus PollJournals();
+    // Drains live USN records into `targetIndex` (or `m_index` when null) and
+    // advances each journal's nextUsn.
+    [[nodiscard]] PollStatus PollJournals(filesearch::FileIndex* targetIndex = nullptr);
     void CloseJournals() noexcept;
-    void NotifyStatus() const noexcept;
+    void NotifyStatus(WPARAM kind = kStatusChanged) const noexcept;
 
     HWND m_notify = nullptr;
     UINT m_statusMessage = 0;
@@ -144,6 +156,7 @@ private:
     std::vector<Journal> m_journals;      // index thread only
     std::vector<BYTE> m_journalBuffer;    // index thread only
     bool m_dirtySinceSave = false;        // index thread only
+    ULONGLONG m_lastLiveNotifyTick = 0;   // index thread only
 
     std::thread m_indexThread;
     std::thread m_searchThread;
@@ -157,6 +170,8 @@ private:
     mutable std::mutex m_statusLock;
     std::condition_variable m_residentCv;
     Status m_status;
+    bool m_resident = false;
+    uint64_t m_latestRequestId = 0;
     std::atomic<size_t> m_progress{0};
 
     std::mutex m_requestLock;

@@ -121,44 +121,7 @@ bool IsNoiseAumid(const std::wstring& aumid) {
     return false;
 }
 
-std::wstring QueryVersionString(const std::wstring& path, const wchar_t* valueName) {
-    if (path.empty() || !IsExistingFile(path)) {
-        return {};
-    }
-    const DWORD versionSize = GetFileVersionInfoSizeW(path.c_str(), nullptr);
-    if (versionSize == 0) {
-        return {};
-    }
-
-    std::vector<BYTE> data(versionSize);
-    if (GetFileVersionInfoW(path.c_str(), 0, versionSize, data.data()) == FALSE) {
-        return {};
-    }
-
-    struct LangAndCodePage {
-        WORD language;
-        WORD codePage;
-    };
-    LangAndCodePage* translations = nullptr;
-    UINT translationSize = 0;
-    if (VerQueryValueW(data.data(), L"\\VarFileInfo\\Translation",
-            reinterpret_cast<void**>(&translations), &translationSize) == FALSE ||
-        translationSize < sizeof(LangAndCodePage) || translations == nullptr) {
-        return {};
-    }
-
-    wchar_t subBlock[128]{};
-    swprintf_s(subBlock, L"\\StringFileInfo\\%04x%04x\\%s", translations[0].language,
-        translations[0].codePage, valueName);
-    void* value = nullptr;
-    UINT valueSize = 0;
-    if (VerQueryValueW(data.data(), subBlock, &value, &valueSize) == FALSE || value == nullptr) {
-        return {};
-    }
-    return Trim(std::wstring(static_cast<wchar_t*>(value)));
-}
-
-void FillVersionInfo(InstalledApp& app) {
+void FillExecutableInfo(InstalledApp& app) {
     const std::wstring path = app.executablePath.empty() ? app.launch.target : app.executablePath;
     if (path.empty() || path.rfind(L"shell:", 0) == 0 || !IsExistingFile(path)) {
         return;
@@ -168,15 +131,6 @@ void FillVersionInfo(InstalledApp& app) {
     }
     if (app.executableName.empty()) {
         app.executableName = FileName(path);
-    }
-    if (app.description.empty()) {
-        app.description = QueryVersionString(path, L"FileDescription");
-    }
-    if (app.productName.empty()) {
-        app.productName = QueryVersionString(path, L"ProductName");
-    }
-    if (app.publisher.empty()) {
-        app.publisher = QueryVersionString(path, L"CompanyName");
     }
 }
 
@@ -355,7 +309,7 @@ void WalkStartMenu(const std::wstring& root, std::unordered_map<std::wstring, si
         if (!ResolveShortcut(entries->path().wstring(), app)) {
             continue;
         }
-        FillVersionInfo(app);
+        FillExecutableInfo(app);
         std::error_code relativeError;
         const std::filesystem::path relative = std::filesystem::relative(entries->path().parent_path(),
             rootPath, relativeError);
@@ -404,10 +358,6 @@ void EnumerateAppsFolder(std::unordered_map<std::wstring, size_t>& index,
         app.shortcutName = name;
         app.aumid = aumid;
         app.launch.target = std::wstring(kAppsFolderPrefix) + aumid;
-        app.description = ShellItemString(item2.Get(), PKEY_FileDescription);
-        app.publisher = ShellItemString(item2.Get(), PKEY_Company);
-        app.comment = ShellItemString(item2.Get(), PKEY_Comment);
-        FillVersionInfo(app);
         AppendUnique(index, apps, std::move(app));
         item.Reset();
     }

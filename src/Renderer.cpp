@@ -68,13 +68,26 @@ void Fnv1aUpdate(uint64_t& hash, const void* data, size_t size) noexcept {
 }
 
 std::wstring PsoCachePath(D3D_SHADER_MODEL shaderModel) {
-    PWSTR base = nullptr;
-    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_CREATE, nullptr, &base)) ||
-        base == nullptr) {
-        return {};
+    std::wstring dir;
+    const DWORD needed = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
+    if (needed > 1) {
+        dir.resize(needed);
+        const DWORD copied = GetEnvironmentVariableW(L"LOCALAPPDATA", dir.data(), needed);
+        if (copied > 0 && copied < needed) {
+            dir.resize(copied);
+        } else {
+            dir.clear();
+        }
     }
-    std::wstring dir(base);
-    CoTaskMemFree(base);
+    if (dir.empty()) {
+        PWSTR base = nullptr;
+        if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_CREATE, nullptr, &base)) ||
+            base == nullptr) {
+            return {};
+        }
+        dir.assign(base);
+        CoTaskMemFree(base);
+    }
     dir += L"\\Hoverdock";
     CreateDirectoryW(dir.c_str(), nullptr);
     return dir + (shaderModel == D3D_SHADER_MODEL_6_6
@@ -1059,17 +1072,35 @@ void RecordFrostBlur(ID3D12GraphicsCommandList* cmd, float frostAmt,
 }  // namespace
 
 void Renderer::BeginDeviceCreation(HWND notifyWindow, UINT notifyMessage) {
+    {
+        const std::lock_guard lock(m_deviceNotifyMutex);
+        if (notifyWindow != nullptr && notifyMessage != 0) {
+            m_deviceNotifyWindow = notifyWindow;
+            m_deviceNotifyMessage = notifyMessage;
+        }
+    }
     if (!m_deviceCreation.valid() && m_device == nullptr) {
-        m_deviceCreation = std::async(std::launch::async, [this, notifyWindow, notifyMessage] {
+        {
+            const std::lock_guard lock(m_deviceNotifyMutex);
+            m_deviceCreationDone = false;
+        }
+        m_deviceCreation = std::async(std::launch::async, [this] {
             struct NotifyGuard {
-                HWND window = nullptr;
-                UINT message = 0;
+                Renderer* self = nullptr;
                 ~NotifyGuard() {
+                    HWND window = nullptr;
+                    UINT message = 0;
+                    {
+                        const std::lock_guard lock(self->m_deviceNotifyMutex);
+                        self->m_deviceCreationDone = true;
+                        window = self->m_deviceNotifyWindow;
+                        message = self->m_deviceNotifyMessage;
+                    }
                     if (window != nullptr && message != 0 && IsWindow(window) != FALSE) {
                         PostMessageW(window, message, 0, 0);
                     }
                 }
-            } guard{notifyWindow, notifyMessage};
+            } guard{this};
             CreateDevice();
             CreateFrameResources();
             CreateRootSignatureAndPipelines();
@@ -1077,9 +1108,29 @@ void Renderer::BeginDeviceCreation(HWND notifyWindow, UINT notifyMessage) {
     }
 }
 
+void Renderer::SetDeviceCreationNotify(HWND notifyWindow, UINT notifyMessage) noexcept {
+    if (notifyWindow == nullptr || notifyMessage == 0) {
+        return;
+    }
+    bool alreadyDone = false;
+    {
+        const std::lock_guard lock(m_deviceNotifyMutex);
+        m_deviceNotifyWindow = notifyWindow;
+        m_deviceNotifyMessage = notifyMessage;
+        alreadyDone = m_deviceCreationDone;
+    }
+    if (alreadyDone && IsWindow(notifyWindow) != FALSE) {
+        PostMessageW(notifyWindow, notifyMessage, 0, 0);
+    }
+}
+
 bool Renderer::IsDeviceCreationReady() const noexcept {
     return m_deviceCreation.valid() &&
         m_deviceCreation.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+}
+
+UINT Renderer::IconAtlasExtentForDisplay(UINT displayExtent) noexcept {
+    return IconAtlasExtent(std::max(1U, displayExtent));
 }
 
 Renderer::~Renderer() {
@@ -2237,8 +2288,30 @@ void TrimSampleWorkerResources(bool hideMagnifierHost) noexcept {
 // BitBlt only if the magnifier cannot sample.
 bool CaptureScreenExcluding(const RECT& screen, uint8_t* destBits, HDC fallbackDc,
     const HWND* exclude, UINT excludeCount) noexcept {
-    const ScreenSampleStatus magnified =
-        RunScreenSample(ScreenSampleKind::Magnifier, screen, destBits, exclude, excludeCount);
+    // Filter to windows that are actually visible. During BeginShow() all dock
+    // windows are still SW_HIDE, so plain SRCCOPY BitBlt captures the clean
+    // desktop in ~1 ms without activating WC_MAGNIFIER (which can perturb DWM
+    // hardware cursor / MPO composition on Windows 11) and without toggling
+    // SetWindowDisplayAffinity.
+    HWND visibleExclude[8]{};
+    UINT visibleCount = 0;
+    for (UINT i = 0; i < excludeCount && visibleCount < 8U; ++i) {
+        if (exclude != nullptr && exclude[i] != nullptr && IsWindowVisible(exclude[i]) != FALSE) {
+            visibleExclude[visibleCount++] = exclude[i];
+        }
+    }
+    if (visibleCount == 0U) {
+        const int width = static_cast<int>(screen.right - screen.left);
+        const int height = static_cast<int>(screen.bottom - screen.top);
+        if (width <= 0 || height <= 0) {
+            return false;
+        }
+        return RunScreenSample(ScreenSampleKind::BitBlt, screen, destBits, nullptr, 0U) ==
+            ScreenSampleStatus::Ok;
+    }
+
+    const ScreenSampleStatus magnified = RunScreenSample(
+        ScreenSampleKind::Magnifier, screen, destBits, visibleExclude, visibleCount);
     if (magnified == ScreenSampleStatus::Ok) {
         return true;
     }
@@ -2250,8 +2323,8 @@ bool CaptureScreenExcluding(const RECT& screen, uint8_t* destBits, HDC fallbackD
     if (width <= 0 || height <= 0) {
         return false;
     }
-    return RunScreenSample(ScreenSampleKind::BitBlt, screen, destBits, exclude, excludeCount) ==
-        ScreenSampleStatus::Ok;
+    return RunScreenSample(ScreenSampleKind::BitBlt, screen, destBits, visibleExclude,
+               visibleCount) == ScreenSampleStatus::Ok;
 }
 
 struct StripWatchState {
@@ -3366,10 +3439,14 @@ void Renderer::CreateRootSignatureAndPipelines() {
 
     if (cacheMiss) {
         // ID3D12Device::CreateGraphicsPipelineState is free-threaded. Overlap
-        // the large GlassPS compilation with the four smaller blur/icon PSOs.
+        // the large GlassPS compilation with two parallel tasks for the blur
+        // and icon PSOs so cold-cache starts finish faster.
+        const bool needBlurPair = m_blurPipeline == nullptr || m_blurVPipeline == nullptr;
+        const bool needAuxPair = m_blurH2Pipeline == nullptr || m_iconPipeline == nullptr;
+        std::future<void> blurFuture;
         std::future<void> auxFuture;
-        if (needAux && needGlass) {
-            auxFuture = std::async(std::launch::async, [&] {
+        if (needBlurPair && (needGlass || needAuxPair)) {
+            blurFuture = std::async(std::launch::async, [&] {
                 if (m_blurPipeline == nullptr) {
                     Check(m_device->CreateGraphicsPipelineState(&blurHDesc,
                               IID_PPV_ARGS(&m_blurPipeline)),
@@ -3380,6 +3457,10 @@ void Renderer::CreateRootSignatureAndPipelines() {
                               IID_PPV_ARGS(&m_blurVPipeline)),
                         "Create vertical iteration blur pipeline");
                 }
+            });
+        }
+        if (needAuxPair && (needGlass || needBlurPair)) {
+            auxFuture = std::async(std::launch::async, [&] {
                 if (m_blurH2Pipeline == nullptr) {
                     Check(m_device->CreateGraphicsPipelineState(&blurH2Desc,
                               IID_PPV_ARGS(&m_blurH2Pipeline)),
@@ -3397,9 +3478,9 @@ void Renderer::CreateRootSignatureAndPipelines() {
                       IID_PPV_ARGS(&m_glassPipeline)),
                 "Create glass pipeline");
         }
-        if (auxFuture.valid()) {
-            auxFuture.get();
-        } else if (needAux) {
+        if (blurFuture.valid()) {
+            blurFuture.get();
+        } else if (needBlurPair) {
             if (m_blurPipeline == nullptr) {
                 Check(m_device->CreateGraphicsPipelineState(&blurHDesc,
                           IID_PPV_ARGS(&m_blurPipeline)),
@@ -3410,6 +3491,10 @@ void Renderer::CreateRootSignatureAndPipelines() {
                           IID_PPV_ARGS(&m_blurVPipeline)),
                     "Create vertical iteration blur pipeline");
             }
+        }
+        if (auxFuture.valid()) {
+            auxFuture.get();
+        } else if (needAuxPair) {
             if (m_blurH2Pipeline == nullptr) {
                 Check(m_device->CreateGraphicsPipelineState(&blurH2Desc,
                           IID_PPV_ARGS(&m_blurH2Pipeline)),

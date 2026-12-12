@@ -215,6 +215,7 @@ Section "Install"
     ; left alone here; the dock repairs stale paths on next launch.
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${RUNVALUE}" '"$INSTDIR\${APPEXE}"'
     WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize" "StartupDelayInMSec" 0
+    WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize" "WaitForIdleState" 0
   ${EndIf}
   ; Startup::SyncWithConfig in Dock.exe creates/repairs the COM logon task
   ; asynchronously with DisallowStartIfOnBatteries=false and PT0S delay.

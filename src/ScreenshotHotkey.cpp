@@ -145,15 +145,12 @@ LRESULT ScreenshotHotkey::HandleLowLevelKey(WPARAM wParam, const KBDLLHOOKSTRUCT
 }
 
 void ScreenshotHotkey::Run(HANDLE ready) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     m_threadId = GetCurrentThreadId();
     m_filter.Reset();
     MSG message{};
     // Ensure a message queue exists before Start() can signal WM_QUIT.
     PeekMessageW(&message, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
-
-    // Disable Windows 11's built-in Print Screen -> Snipping Tool binding while
-    // Hoverdock is active (restored cleanly in Stop()).
-    DisableWindowsSnippingForPrtScn();
 
     // Always install WH_KEYBOARD_LL as the primary interceptor: on Windows 11,
     // RegisterHotKey(VK_SNAPSHOT) can succeed while Explorer still launches
@@ -174,9 +171,13 @@ void ScreenshotHotkey::Run(HANDLE ready) {
     m_installed.store(usingHook || registered);
     SetEvent(ready);
     if (!usingHook && !registered) {
-        RestoreWindowsSnippingForPrtScn();
         return;
     }
+
+    // Disable Windows 11's built-in Print Screen -> Snipping Tool binding after
+    // signalling ready so the UI thread never blocks on registry + broadcast
+    // WM_SETTINGCHANGE during boot (restored cleanly in Stop()).
+    DisableWindowsSnippingForPrtScn();
 
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         if (registered && message.message == WM_HOTKEY && message.wParam == kScreenshotHotkeyId) {

@@ -1853,8 +1853,9 @@ inline void StrokeRoundedRectBgra(uint8_t* pixels, int width, int height,
         return;
     }
 
-    // General rounded/thick stroke: skip interior pixels completely (evaluate
-    // only the outer perimeter bands of width `band`).
+    // General rounded/thick stroke: separate thin straight edge bands
+    // (`edgeBand = ceil(thickness) + 2`, constant SDF per row/col, zero hypot)
+    // from the 4 corner squares (`cornerBand`, squared-distance reject before sqrt).
     const int pad = static_cast<int>(std::ceil(thickness)) + 1;
     const int x0 = std::max(0, rect.left - pad);
     const int y0 = std::max(0, rect.top - pad);
@@ -1863,22 +1864,49 @@ inline void StrokeRoundedRectBgra(uint8_t* pixels, int width, int height,
     if (x0 >= x1 || y0 >= y1) {
         return;
     }
-    const int band = static_cast<int>(std::ceil(std::max(r, thickness))) + 2;
-    const int topBandEnd = std::clamp(rect.top + band, y0, y1);
-    const int botBandStart = std::clamp(rect.bottom - band, topBandEnd, y1);
-    const int leftBandEnd = std::clamp(rect.left + band, x0, x1);
-    const int rightBandStart = std::clamp(rect.right - band, leftBandEnd, x1);
+    const float cx = static_cast<float>(rect.left) + halfW;
+    const float cy = static_cast<float>(rect.top) + halfH;
+    const float innerHalfW = halfW - r;
+    const float innerHalfH = halfH - r;
     const float halfT = thickness * 0.5F;
+    const float rStrokeOut = r + 0.5F;
+    const float rStrokeOutSq = rStrokeOut * rStrokeOut;
+    const float rStrokeIn = std::max(0.0F, r - thickness - 0.5F);
+    const float rStrokeInSq = rStrokeIn * rStrokeIn;
 
-    auto paintStrokeSpan = [&](int y, int sx0, int sx1) noexcept {
+    const int cornerBand = static_cast<int>(std::ceil(std::max(r, thickness))) + 2;
+    const int edgeBand = static_cast<int>(std::ceil(thickness)) + 2;
+    const int topCornerEnd = std::clamp(rect.top + cornerBand, y0, y1);
+    const int botCornerStart = std::clamp(rect.bottom - cornerBand, topCornerEnd, y1);
+    const int leftCornerEnd = std::clamp(rect.left + cornerBand, x0, x1);
+    const int rightCornerStart = std::clamp(rect.right - cornerBand, leftCornerEnd, x1);
+    const int leftEdgeEnd = std::clamp(rect.left + edgeBand, x0, x1);
+    const int rightEdgeStart = std::clamp(rect.right - edgeBand, leftEdgeEnd, x1);
+
+    auto paintCornerSpan = [&](int y, int sx0, int sx1) noexcept {
         if (sx0 >= sx1) {
             return;
         }
         const float py = static_cast<float>(y) + 0.5F;
+        const float qy = std::fabs(py - cy) - innerHalfH;
+        const float qyPos = std::max(qy, 0.0F);
+        const float qySq = qyPos * qyPos;
         uint8_t* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(width) * 4U;
         for (int x = sx0; x < sx1; ++x) {
-            const float px = static_cast<float>(x) + 0.5F;
-            const float sdf = RoundedRectSdf(px, py, rect, r);
+            const float qx = std::fabs(static_cast<float>(x) + 0.5F - cx) - innerHalfW;
+            float sdf = 0.0F;
+            if (qx > 0.0F && qy > 0.0F) {
+                const float d2 = qx * qx + qySq;
+                if (d2 >= rStrokeOutSq || d2 <= rStrokeInSq) {
+                    continue;
+                }
+                sdf = std::sqrt(d2) - r;
+            } else {
+                sdf = std::max(qx, qy) - r;
+                if (sdf >= 0.5F || sdf <= -(thickness + 0.5F)) {
+                    continue;
+                }
+            }
             const float dist = std::fabs(sdf + halfT) - halfT;
             const float cov = std::clamp(0.5F - dist, 0.0F, 1.0F);
             if (cov > 0.001F) {
@@ -1893,15 +1921,74 @@ inline void StrokeRoundedRectBgra(uint8_t* pixels, int width, int height,
         }
     };
 
-    for (int y = y0; y < topBandEnd; ++y) {
-        paintStrokeSpan(y, x0, x1);
+    auto paintFlatHorizSpan = [&](int y, int sx0, int sx1) noexcept {
+        if (sx0 >= sx1) {
+            return;
+        }
+        const float py = static_cast<float>(y) + 0.5F;
+        // Between leftCornerEnd and rightCornerStart, qx <= 0 and qy > qx, so sdf is constant across X.
+        const float sdf = std::fabs(py - cy) - halfH;
+        const float dist = std::fabs(sdf + halfT) - halfT;
+        const float cov = std::clamp(0.5F - dist, 0.0F, 1.0F);
+        if (cov <= 0.001F) {
+            return;
+        }
+        uint8_t* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(width) * 4U;
+        const float alpha = cov * baseAlpha;
+        if (!premultiplied) {
+            const auto alphaByte = static_cast<uint8_t>(std::lround(std::clamp(alpha, 0.0F, 1.0F) * 255.0F));
+            BlendOpaqueSpanBgra(row + static_cast<size_t>(sx0) * 4U, sx1 - sx0,
+                ColorRgba{color.r, color.g, color.b, alphaByte});
+        } else {
+            for (int x = sx0; x < sx1; ++x) {
+                BlendPremulPixel(row + static_cast<size_t>(x) * 4U, color.r, color.g, color.b, alpha);
+            }
+        }
+    };
+
+    const int topEdgeEnd = std::clamp(rect.top + edgeBand, y0, topCornerEnd);
+    const int botEdgeStart = std::clamp(rect.bottom - edgeBand, botCornerStart, y1);
+
+    for (int y = y0; y < topCornerEnd; ++y) {
+        paintCornerSpan(y, x0, leftCornerEnd);
+        if (y < topEdgeEnd) {
+            paintFlatHorizSpan(y, leftCornerEnd, rightCornerStart);
+        }
+        paintCornerSpan(y, rightCornerStart, x1);
     }
-    for (int y = topBandEnd; y < botBandStart; ++y) {
-        paintStrokeSpan(y, x0, leftBandEnd);
-        paintStrokeSpan(y, rightBandStart, x1);
+    for (int y = topCornerEnd; y < botCornerStart; ++y) {
+        uint8_t* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(width) * 4U;
+        for (int x = x0; x < leftEdgeEnd; ++x) {
+            const float sdf = std::fabs(static_cast<float>(x) + 0.5F - cx) - halfW;
+            const float dist = std::fabs(sdf + halfT) - halfT;
+            const float cov = std::clamp(0.5F - dist, 0.0F, 1.0F);
+            if (cov > 0.001F) {
+                if (premultiplied) {
+                    BlendPremulPixel(row + static_cast<size_t>(x) * 4U, color.r, color.g, color.b, cov * baseAlpha);
+                } else {
+                    BlendBgraPixel(row + static_cast<size_t>(x) * 4U, color.r, color.g, color.b, cov * baseAlpha);
+                }
+            }
+        }
+        for (int x = rightEdgeStart; x < x1; ++x) {
+            const float sdf = std::fabs(static_cast<float>(x) + 0.5F - cx) - halfW;
+            const float dist = std::fabs(sdf + halfT) - halfT;
+            const float cov = std::clamp(0.5F - dist, 0.0F, 1.0F);
+            if (cov > 0.001F) {
+                if (premultiplied) {
+                    BlendPremulPixel(row + static_cast<size_t>(x) * 4U, color.r, color.g, color.b, cov * baseAlpha);
+                } else {
+                    BlendBgraPixel(row + static_cast<size_t>(x) * 4U, color.r, color.g, color.b, cov * baseAlpha);
+                }
+            }
+        }
     }
-    for (int y = botBandStart; y < y1; ++y) {
-        paintStrokeSpan(y, x0, x1);
+    for (int y = botCornerStart; y < y1; ++y) {
+        paintCornerSpan(y, x0, leftCornerEnd);
+        if (y >= botEdgeStart) {
+            paintFlatHorizSpan(y, leftCornerEnd, rightCornerStart);
+        }
+        paintCornerSpan(y, rightCornerStart, x1);
     }
 }
 
@@ -1993,16 +2080,35 @@ inline void StrokeCircleBgra(uint8_t* pixels, int width, int height,
 }
 
 // Blits an opaque BGRA image into `dstRect` of a premultiplied-BGRA layered
-// window with crisp anti-aliased rounded corners (SDF evaluated only in the 4 corners).
+// window with crisp anti-aliased rounded corners (squared-distance early
+// accept/reject in the 4 corners, single sqrt only on the 1 px AA fringe).
 inline void BlitRoundedBgraPremul(uint8_t* dst, int dstW, int dstH,
     RectI dstRect, float radius, const uint8_t* src, int srcW, int srcH) noexcept {
     if (dst == nullptr || src == nullptr || dstW <= 0 || dstH <= 0 ||
         srcW <= 0 || srcH <= 0 || dstRect.Width() != srcW || dstRect.Height() != srcH) {
         return;
     }
-    const int corner = static_cast<int>(std::ceil(std::max(0.0F, radius)));
+    const float halfW = 0.5F * static_cast<float>(srcW);
+    const float halfH = 0.5F * static_cast<float>(srcH);
+    const float r = std::clamp(radius, 0.0F, std::min(halfW, halfH));
+    const float cx = static_cast<float>(dstRect.left) + halfW;
+    const float cy = static_cast<float>(dstRect.top) + halfH;
+    const float innerHalfW = halfW - r;
+    const float innerHalfH = halfH - r;
+    const float rIn = std::max(0.0F, r - 0.5F);
+    const float rInSq = rIn * rIn;
+    const float rOut = r + 0.5F;
+    const float rOutSq = rOut * rOut;
+
+    const int corner = static_cast<int>(std::ceil(r));
     const int midStart = std::min(srcW, corner);
     const int midEnd = std::max(midStart, srcW - corner);
+    const int clipTx0 = std::max(0, -dstRect.left);
+    const int clipTx1 = std::min(srcW, dstW - dstRect.left);
+    if (clipTx0 >= clipTx1) {
+        return;
+    }
+
     for (int ty = 0; ty < srcH; ++ty) {
         const int y = dstRect.top + ty;
         if (y < 0 || y >= dstH) {
@@ -2012,23 +2118,56 @@ inline void BlitRoundedBgraPremul(uint8_t* dst, int dstW, int dstH,
         uint8_t* dstRow = dst + static_cast<size_t>(y) * static_cast<size_t>(dstW) * 4U;
         const bool inVertCorner = corner > 0 && (ty < corner || ty >= srcH - corner);
         if (!inVertCorner) {
-            const int x0 = std::max(0, dstRect.left);
-            const int x1 = std::min(dstW, dstRect.right);
-            if (x1 > x0) {
-                std::memcpy(dstRow + static_cast<size_t>(x0) * 4U,
-                    srcRow + static_cast<size_t>(x0 - dstRect.left) * 4U,
-                    static_cast<size_t>(x1 - x0) * 4U);
-            }
+            std::memcpy(dstRow + static_cast<size_t>(dstRect.left + clipTx0) * 4U,
+                srcRow + static_cast<size_t>(clipTx0) * 4U,
+                static_cast<size_t>(clipTx1 - clipTx0) * 4U);
             continue;
         }
         const float py = static_cast<float>(y) + 0.5F;
+        const float qy = std::fabs(py - cy) - innerHalfH;
         auto blendCornerRange = [&](int tx0, int tx1) noexcept {
-            for (int tx = tx0; tx < tx1; ++tx) {
+            const int b = std::max(tx0, clipTx0);
+            const int e = std::min(tx1, clipTx1);
+            if (b >= e) {
+                return;
+            }
+            if (qy <= 0.0F) {
+                if (r >= 0.5F) {
+                    std::memcpy(dstRow + static_cast<size_t>(dstRect.left + b) * 4U,
+                        srcRow + static_cast<size_t>(b) * 4U,
+                        static_cast<size_t>(e - b) * 4U);
+                    return;
+                }
+            }
+            const float qyPos = std::max(qy, 0.0F);
+            const float qySq = qyPos * qyPos;
+            for (int tx = b; tx < e; ++tx) {
                 const int x = dstRect.left + tx;
-                if (x < 0 || x >= dstW) {
+                const float qx = std::fabs(static_cast<float>(x) + 0.5F - cx) - innerHalfW;
+                if (qx <= 0.0F && qy <= 0.0F && std::max(qx, qy) - r <= -0.5F) {
+                    std::memcpy(dstRow + static_cast<size_t>(x) * 4U,
+                        srcRow + static_cast<size_t>(tx) * 4U, 4U);
                     continue;
                 }
-                const float sdf = RoundedRectSdf(static_cast<float>(x) + 0.5F, py, dstRect, radius);
+                if (qx > 0.0F && qy > 0.0F) {
+                    const float d2 = qx * qx + qySq;
+                    if (d2 >= rOutSq) {
+                        continue;
+                    }
+                    if (d2 <= rInSq) {
+                        std::memcpy(dstRow + static_cast<size_t>(x) * 4U,
+                            srcRow + static_cast<size_t>(tx) * 4U, 4U);
+                        continue;
+                    }
+                    const float cov = std::clamp(0.5F - (std::sqrt(d2) - r), 0.0F, 1.0F);
+                    if (cov > 0.001F) {
+                        const uint8_t* sp = srcRow + static_cast<size_t>(tx) * 4U;
+                        BlendPremulPixel(dstRow + static_cast<size_t>(x) * 4U, sp[2], sp[1], sp[0], cov);
+                    }
+                    continue;
+                }
+                const float sdf = std::max(qx, 0.0F) + std::max(qy, 0.0F) +
+                    std::min(std::max(qx, qy), 0.0F) - r;
                 const float cov = std::clamp(0.5F - sdf, 0.0F, 1.0F);
                 if (cov > 0.001F) {
                     const uint8_t* sp = srcRow + static_cast<size_t>(tx) * 4U;
@@ -2037,14 +2176,12 @@ inline void BlitRoundedBgraPremul(uint8_t* dst, int dstW, int dstH,
             }
         };
         blendCornerRange(0, midStart);
-        if (midEnd > midStart) {
-            const int x0 = std::max(0, dstRect.left + midStart);
-            const int x1 = std::min(dstW, dstRect.left + midEnd);
-            if (x1 > x0) {
-                std::memcpy(dstRow + static_cast<size_t>(x0) * 4U,
-                    srcRow + static_cast<size_t>(x0 - dstRect.left) * 4U,
-                    static_cast<size_t>(x1 - x0) * 4U);
-            }
+        const int mb = std::max(midStart, clipTx0);
+        const int me = std::min(midEnd, clipTx1);
+        if (me > mb) {
+            std::memcpy(dstRow + static_cast<size_t>(dstRect.left + mb) * 4U,
+                srcRow + static_cast<size_t>(mb) * 4U,
+                static_cast<size_t>(me - mb) * 4U);
         }
         blendCornerRange(midEnd, srcW);
     }
@@ -2123,93 +2260,454 @@ inline void PaintFrostedGlassPillOnDesktop(uint8_t* dst, const uint8_t* frozenDe
                 static_cast<size_t>(padX0)) * 4U,
             static_cast<size_t>(pw) * 4U);
     }
-    // Two-pass separable box blur (approximates Gaussian frost cleanly on a small pill).
+    // Two-pass separable box blur: exact reciprocal multiply (0 divisions/px),
+    // clamp-free horizontal zones, and row-major vertical pass for sequential L1 streaming.
+    const uint32_t win = static_cast<uint32_t>(blurR * 2 + 1);
+    const uint32_t inv = ((1U << 16U) + win - 1U) / win;  // exact floor(sum / win) for win <= 29
+    const size_t rowStride = static_cast<size_t>(pw) * 4U;
+    constexpr size_t kStackSumElems = 1024U * 4U;
+    uint16_t stackSums[kStackSumElems];
+    uint16_t* colSums = stackSums;
+    if (rowStride > kStackSumElems) {
+        thread_local std::vector<uint16_t> heapSums;
+        if (heapSums.size() < rowStride) {
+            heapSums.resize(rowStride);
+        }
+        colSums = heapSums.data();
+    }
+
     for (int pass = 0; pass < 2; ++pass) {
         // Horizontal: tmpA -> tmpB
-        for (int y = 0; y < ph; ++y) {
-            const uint8_t* sRow = tmpA.data() + static_cast<size_t>(y) * static_cast<size_t>(pw) * 4U;
-            uint8_t* dRow = tmpB.data() + static_cast<size_t>(y) * static_cast<size_t>(pw) * 4U;
-            uint32_t sb = 0, sg = 0, sr = 0;
-            const int win = blurR * 2 + 1;
-            for (int k = -blurR; k <= blurR; ++k) {
-                const int sx = std::clamp(k, 0, pw - 1);
-                const uint8_t* p = sRow + static_cast<size_t>(sx) * 4U;
-                sb += p[0]; sg += p[1]; sr += p[2];
+        if (pw <= blurR * 2 + 1) {
+            for (int y = 0; y < ph; ++y) {
+                const uint8_t* sRow = tmpA.data() + static_cast<size_t>(y) * rowStride;
+                uint8_t* dRow = tmpB.data() + static_cast<size_t>(y) * rowStride;
+                uint32_t sb = 0, sg = 0, sr = 0;
+                for (int k = -blurR; k <= blurR; ++k) {
+                    const uint8_t* p = sRow + static_cast<size_t>(std::clamp(k, 0, pw - 1)) * 4U;
+                    sb += p[0]; sg += p[1]; sr += p[2];
+                }
+                for (int x = 0; x < pw; ++x) {
+                    uint8_t* dp = dRow + static_cast<size_t>(x) * 4U;
+                    dp[0] = static_cast<uint8_t>((sb * inv) >> 16U);
+                    dp[1] = static_cast<uint8_t>((sg * inv) >> 16U);
+                    dp[2] = static_cast<uint8_t>((sr * inv) >> 16U);
+                    dp[3] = 255;
+                    const uint8_t* pOut = sRow + static_cast<size_t>(std::clamp(x - blurR, 0, pw - 1)) * 4U;
+                    const uint8_t* pIn = sRow + static_cast<size_t>(std::clamp(x + blurR + 1, 0, pw - 1)) * 4U;
+                    sb = sb + pIn[0] - pOut[0];
+                    sg = sg + pIn[1] - pOut[1];
+                    sr = sr + pIn[2] - pOut[2];
+                }
             }
-            for (int x = 0; x < pw; ++x) {
-                uint8_t* dp = dRow + static_cast<size_t>(x) * 4U;
-                dp[0] = static_cast<uint8_t>(sb / static_cast<uint32_t>(win));
-                dp[1] = static_cast<uint8_t>(sg / static_cast<uint32_t>(win));
-                dp[2] = static_cast<uint8_t>(sr / static_cast<uint32_t>(win));
-                dp[3] = 255;
-                const int xOut = std::clamp(x - blurR, 0, pw - 1);
-                const int xIn = std::clamp(x + blurR + 1, 0, pw - 1);
-                const uint8_t* pOut = sRow + static_cast<size_t>(xOut) * 4U;
-                const uint8_t* pIn = sRow + static_cast<size_t>(xIn) * 4U;
-                sb = sb + pIn[0] - pOut[0];
-                sg = sg + pIn[1] - pOut[1];
-                sr = sr + pIn[2] - pOut[2];
+        } else {
+            const int midEnd = pw - 1 - blurR;
+            const uint32_t leftRepeat = static_cast<uint32_t>(blurR + 1);
+#if defined(SCREENSHOT_SIMD_NEON)
+            const uint16_t inv16 = static_cast<uint16_t>(inv);
+            auto loadPx = [](const uint8_t* p) noexcept -> uint16x4_t {
+                uint32_t v = 0;
+                std::memcpy(&v, p, 4);
+                return vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(v))));
+            };
+            auto storePx = [](uint8_t* dstPx, uint16x4_t q) noexcept {
+                const uint8x8_t b = vmovn_u16(vcombine_u16(q, q));
+                const uint32_t v = vget_lane_u32(vreinterpret_u32_u8(b), 0) | 0xFF000000U;
+                std::memcpy(dstPx, &v, 4);
+            };
+            auto initRow = [&](const uint8_t* sRow) noexcept -> uint16x4_t {
+                uint16x4_t s = vmul_n_u16(loadPx(sRow), static_cast<uint16_t>(leftRepeat));
+                for (int k = 1; k <= blurR; ++k) {
+                    s = vadd_u16(s, loadPx(sRow + static_cast<size_t>(k) * 4U));
+                }
+                return s;
+            };
+            auto doLeft = [&](const uint8_t* sRow, uint8_t* dRow, uint16x4_t s) noexcept -> uint16x4_t {
+                const uint16x4_t first = loadPx(sRow);
+                for (int x = 0; x < blurR; ++x) {
+                    storePx(dRow + static_cast<size_t>(x) * 4U, vshrn_n_u32(vmull_n_u16(s, inv16), 16));
+                    s = vsub_u16(vadd_u16(s, loadPx(sRow + static_cast<size_t>(x + blurR + 1) * 4U)), first);
+                }
+                return s;
+            };
+            auto doRight = [&](const uint8_t* sRow, const uint8_t* pOut, uint8_t* dp, uint16x4_t s) noexcept {
+                const uint16x4_t last = loadPx(sRow + static_cast<size_t>(pw - 1) * 4U);
+                for (int x = midEnd; x < pw; ++x) {
+                    storePx(dp, vshrn_n_u32(vmull_n_u16(s, inv16), 16));
+                    s = vsub_u16(vadd_u16(s, last), loadPx(pOut));
+                    pOut += 4;
+                    dp += 4;
+                }
+            };
+            const uint8x16_t vAlphaMask = vreinterpretq_u8_u32(vdupq_n_u32(0xFF000000U));
+            const size_t enterOff = static_cast<size_t>(2 * blurR + 1) * 4U;
+            const size_t midOff = static_cast<size_t>(blurR) * 4U;
+            int y = 0;
+            for (; y + 3 < ph; y += 4) {
+                const uint8_t* s0 = tmpA.data() + static_cast<size_t>(y) * rowStride;
+                const uint8_t* s1 = s0 + rowStride;
+                const uint8_t* s2 = s1 + rowStride;
+                const uint8_t* s3 = s2 + rowStride;
+                uint8_t* d0 = tmpB.data() + static_cast<size_t>(y) * rowStride;
+                uint8_t* d1 = d0 + rowStride;
+                uint8_t* d2 = d1 + rowStride;
+                uint8_t* d3 = d2 + rowStride;
+                uint16x4_t sum0 = doLeft(s0, d0, initRow(s0));
+                uint16x4_t sum1 = doLeft(s1, d1, initRow(s1));
+                uint16x4_t sum2 = doLeft(s2, d2, initRow(s2));
+                uint16x4_t sum3 = doLeft(s3, d3, initRow(s3));
+                const uint8_t* l0 = s0; const uint8_t* l1 = s1; const uint8_t* l2 = s2; const uint8_t* l3 = s3;
+                const uint8_t* e0 = s0 + enterOff; const uint8_t* e1 = s1 + enterOff;
+                const uint8_t* e2 = s2 + enterOff; const uint8_t* e3 = s3 + enterOff;
+                uint8_t* o0 = d0 + midOff; uint8_t* o1 = d1 + midOff;
+                uint8_t* o2 = d2 + midOff; uint8_t* o3 = d3 + midOff;
+                int x = blurR;
+                for (; x + 3 < midEnd; x += 4) {
+                    auto step4 = [&](uint16x4_t& sum, const uint8_t* l, const uint8_t* e, uint8_t* o) noexcept {
+                        const uint8x16_t ev = vld1q_u8(e);
+                        const uint8x16_t lv = vld1q_u8(l);
+                        const uint16x8_t dLo = vsubq_u16(vmovl_u8(vget_low_u8(ev)), vmovl_u8(vget_low_u8(lv)));
+                        const uint16x8_t dHi = vsubq_u16(vmovl_u8(vget_high_u8(ev)), vmovl_u8(vget_high_u8(lv)));
+                        const uint16x4_t q0 = vshrn_n_u32(vmull_n_u16(sum, inv16), 16);
+                        sum = vadd_u16(sum, vget_low_u16(dLo));
+                        const uint16x4_t q1 = vshrn_n_u32(vmull_n_u16(sum, inv16), 16);
+                        sum = vadd_u16(sum, vget_high_u16(dLo));
+                        const uint16x4_t q2 = vshrn_n_u32(vmull_n_u16(sum, inv16), 16);
+                        sum = vadd_u16(sum, vget_low_u16(dHi));
+                        const uint16x4_t q3 = vshrn_n_u32(vmull_n_u16(sum, inv16), 16);
+                        sum = vadd_u16(sum, vget_high_u16(dHi));
+                        vst1q_u8(o, vorrq_u8(vcombine_u8(vmovn_u16(vcombine_u16(q0, q1)),
+                            vmovn_u16(vcombine_u16(q2, q3))), vAlphaMask));
+                    };
+                    step4(sum0, l0, e0, o0);
+                    step4(sum1, l1, e1, o1);
+                    step4(sum2, l2, e2, o2);
+                    step4(sum3, l3, e3, o3);
+                    l0 += 16; l1 += 16; l2 += 16; l3 += 16;
+                    e0 += 16; e1 += 16; e2 += 16; e3 += 16;
+                    o0 += 16; o1 += 16; o2 += 16; o3 += 16;
+                }
+                for (; x < midEnd; ++x) {
+                    storePx(o0, vshrn_n_u32(vmull_n_u16(sum0, inv16), 16));
+                    sum0 = vsub_u16(vadd_u16(sum0, loadPx(e0)), loadPx(l0));
+                    storePx(o1, vshrn_n_u32(vmull_n_u16(sum1, inv16), 16));
+                    sum1 = vsub_u16(vadd_u16(sum1, loadPx(e1)), loadPx(l1));
+                    storePx(o2, vshrn_n_u32(vmull_n_u16(sum2, inv16), 16));
+                    sum2 = vsub_u16(vadd_u16(sum2, loadPx(e2)), loadPx(l2));
+                    storePx(o3, vshrn_n_u32(vmull_n_u16(sum3, inv16), 16));
+                    sum3 = vsub_u16(vadd_u16(sum3, loadPx(e3)), loadPx(l3));
+                    l0 += 4; l1 += 4; l2 += 4; l3 += 4;
+                    e0 += 4; e1 += 4; e2 += 4; e3 += 4;
+                    o0 += 4; o1 += 4; o2 += 4; o3 += 4;
+                }
+                doRight(s0, l0, o0, sum0);
+                doRight(s1, l1, o1, sum1);
+                doRight(s2, l2, o2, sum2);
+                doRight(s3, l3, o3, sum3);
+            }
+            for (; y < ph; ++y) {
+                const uint8_t* sRow = tmpA.data() + static_cast<size_t>(y) * rowStride;
+                uint8_t* dRow = tmpB.data() + static_cast<size_t>(y) * rowStride;
+                uint16x4_t sum = doLeft(sRow, dRow, initRow(sRow));
+                const uint8_t* pOut = sRow;
+                const uint8_t* pIn = sRow + enterOff;
+                uint8_t* dp = dRow + midOff;
+                for (int x = blurR; x < midEnd; ++x) {
+                    storePx(dp, vshrn_n_u32(vmull_n_u16(sum, inv16), 16));
+                    sum = vsub_u16(vadd_u16(sum, loadPx(pIn)), loadPx(pOut));
+                    pOut += 4; pIn += 4; dp += 4;
+                }
+                doRight(sRow, pOut, dp, sum);
+            }
+#else
+            for (int y = 0; y < ph; ++y) {
+                const uint8_t* sRow = tmpA.data() + static_cast<size_t>(y) * rowStride;
+                uint8_t* dRow = tmpB.data() + static_cast<size_t>(y) * rowStride;
+                const uint8_t* first = sRow;
+                const uint8_t* last = sRow + static_cast<size_t>(pw - 1) * 4U;
+                uint32_t sb = first[0] * leftRepeat;
+                uint32_t sg = first[1] * leftRepeat;
+                uint32_t sr = first[2] * leftRepeat;
+                for (int k = 1; k <= blurR; ++k) {
+                    const uint8_t* p = sRow + static_cast<size_t>(k) * 4U;
+                    sb += p[0]; sg += p[1]; sr += p[2];
+                }
+                for (int x = 0; x < blurR; ++x) {
+                    uint8_t* dp = dRow + static_cast<size_t>(x) * 4U;
+                    dp[0] = static_cast<uint8_t>((sb * inv) >> 16U);
+                    dp[1] = static_cast<uint8_t>((sg * inv) >> 16U);
+                    dp[2] = static_cast<uint8_t>((sr * inv) >> 16U);
+                    dp[3] = 255;
+                    const uint8_t* pIn = sRow + static_cast<size_t>(x + blurR + 1) * 4U;
+                    sb = sb + pIn[0] - first[0];
+                    sg = sg + pIn[1] - first[1];
+                    sr = sr + pIn[2] - first[2];
+                }
+                const uint8_t* pOut = sRow;
+                const uint8_t* pIn = sRow + static_cast<size_t>(2 * blurR + 1) * 4U;
+                uint8_t* dp = dRow + static_cast<size_t>(blurR) * 4U;
+                for (int x = blurR; x < midEnd; ++x) {
+                    dp[0] = static_cast<uint8_t>((sb * inv) >> 16U);
+                    dp[1] = static_cast<uint8_t>((sg * inv) >> 16U);
+                    dp[2] = static_cast<uint8_t>((sr * inv) >> 16U);
+                    dp[3] = 255;
+                    sb = sb + pIn[0] - pOut[0];
+                    sg = sg + pIn[1] - pOut[1];
+                    sr = sr + pIn[2] - pOut[2];
+                    pOut += 4;
+                    pIn += 4;
+                    dp += 4;
+                }
+                for (int x = midEnd; x < pw; ++x) {
+                    dp[0] = static_cast<uint8_t>((sb * inv) >> 16U);
+                    dp[1] = static_cast<uint8_t>((sg * inv) >> 16U);
+                    dp[2] = static_cast<uint8_t>((sr * inv) >> 16U);
+                    dp[3] = 255;
+                    sb = sb + last[0] - pOut[0];
+                    sg = sg + last[1] - pOut[1];
+                    sr = sr + last[2] - pOut[2];
+                    pOut += 4;
+                    dp += 4;
+                }
+            }
+#endif
+        }
+        // Vertical (row-major SIMD): tmpB -> tmpA
+        const uint16_t topRepeat = static_cast<uint16_t>(blurR + 1);
+        for (size_t i = 0; i < rowStride; ++i) {
+            colSums[i] = static_cast<uint16_t>(tmpB[i] * topRepeat);
+        }
+        for (int k = 1; k <= blurR; ++k) {
+            const uint8_t* row = tmpB.data() + static_cast<size_t>(std::min(k, ph - 1)) * rowStride;
+            for (size_t i = 0; i < rowStride; ++i) {
+                colSums[i] = static_cast<uint16_t>(colSums[i] + row[i]);
             }
         }
-        // Vertical: tmpB -> tmpA
-        const int win = blurR * 2 + 1;
-        for (int x = 0; x < pw; ++x) {
-            uint32_t sb = 0, sg = 0, sr = 0;
-            for (int k = -blurR; k <= blurR; ++k) {
-                const int sy = std::clamp(k, 0, ph - 1);
-                const uint8_t* p = tmpB.data() + (static_cast<size_t>(sy) * static_cast<size_t>(pw) +
-                    static_cast<size_t>(x)) * 4U;
-                sb += p[0]; sg += p[1]; sr += p[2];
+#if defined(SCREENSHOT_SIMD_NEON)
+        const uint16_t vInv16 = static_cast<uint16_t>(inv);
+#elif defined(SCREENSHOT_SIMD_SSE2)
+        const __m128i vZero = _mm_setzero_si128();
+        const __m128i vInv = _mm_set1_epi16(static_cast<short>(inv));
+#endif
+        for (int y = 0; y < ph; ++y) {
+            uint8_t* dRow = tmpA.data() + static_cast<size_t>(y) * rowStride;
+            const uint8_t* rOut = tmpB.data() + static_cast<size_t>(std::clamp(y - blurR, 0, ph - 1)) * rowStride;
+            const uint8_t* rIn = tmpB.data() + static_cast<size_t>(std::clamp(y + blurR + 1, 0, ph - 1)) * rowStride;
+            size_t i = 0;
+#if defined(SCREENSHOT_SIMD_NEON)
+            for (; i + 16U <= rowStride; i += 16U) {
+                const uint16x8_t sLo = vld1q_u16(colSums + i);
+                const uint16x8_t sHi = vld1q_u16(colSums + i + 8);
+                const uint16x4_t q0 = vshrn_n_u32(vmull_n_u16(vget_low_u16(sLo), vInv16), 16);
+                const uint16x4_t q1 = vshrn_n_u32(vmull_n_u16(vget_high_u16(sLo), vInv16), 16);
+                const uint16x4_t q2 = vshrn_n_u32(vmull_n_u16(vget_low_u16(sHi), vInv16), 16);
+                const uint16x4_t q3 = vshrn_n_u32(vmull_n_u16(vget_high_u16(sHi), vInv16), 16);
+                vst1q_u8(dRow + i, vcombine_u8(
+                    vmovn_u16(vcombine_u16(q0, q1)),
+                    vmovn_u16(vcombine_u16(q2, q3))));
+                const uint8x16_t eV = vld1q_u8(rIn + i);
+                const uint8x16_t lV = vld1q_u8(rOut + i);
+                vst1q_u16(colSums + i, vsubq_u16(vaddq_u16(sLo, vmovl_u8(vget_low_u8(eV))),
+                    vmovl_u8(vget_low_u8(lV))));
+                vst1q_u16(colSums + i + 8, vsubq_u16(vaddq_u16(sHi, vmovl_u8(vget_high_u8(eV))),
+                    vmovl_u8(vget_high_u8(lV))));
             }
-            for (int y = 0; y < ph; ++y) {
-                uint8_t* dp = tmpA.data() + (static_cast<size_t>(y) * static_cast<size_t>(pw) +
-                    static_cast<size_t>(x)) * 4U;
-                dp[0] = static_cast<uint8_t>(sb / static_cast<uint32_t>(win));
-                dp[1] = static_cast<uint8_t>(sg / static_cast<uint32_t>(win));
-                dp[2] = static_cast<uint8_t>(sr / static_cast<uint32_t>(win));
-                dp[3] = 255;
-                const int yOut = std::clamp(y - blurR, 0, ph - 1);
-                const int yIn = std::clamp(y + blurR + 1, 0, ph - 1);
-                const uint8_t* pOut = tmpB.data() + (static_cast<size_t>(yOut) * static_cast<size_t>(pw) +
-                    static_cast<size_t>(x)) * 4U;
-                const uint8_t* pIn = tmpB.data() + (static_cast<size_t>(yIn) * static_cast<size_t>(pw) +
-                    static_cast<size_t>(x)) * 4U;
-                sb = sb + pIn[0] - pOut[0];
-                sg = sg + pIn[1] - pOut[1];
-                sr = sr + pIn[2] - pOut[2];
+#elif defined(SCREENSHOT_SIMD_SSE2)
+            for (; i + 16U <= rowStride; i += 16U) {
+                const __m128i sLo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(colSums + i));
+                const __m128i sHi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(colSums + i + 8));
+                // Exact floor(s / win) = (s * inv) >> 16 = mulhi_epu16(s, inv).
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dRow + i),
+                    _mm_packus_epi16(_mm_mulhi_epu16(sLo, vInv), _mm_mulhi_epu16(sHi, vInv)));
+                const __m128i eV = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rIn + i));
+                const __m128i lV = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rOut + i));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(colSums + i),
+                    _mm_sub_epi16(_mm_add_epi16(sLo, _mm_unpacklo_epi8(eV, vZero)),
+                        _mm_unpacklo_epi8(lV, vZero)));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(colSums + i + 8),
+                    _mm_sub_epi16(_mm_add_epi16(sHi, _mm_unpackhi_epi8(eV, vZero)),
+                        _mm_unpackhi_epi8(lV, vZero)));
+            }
+#endif
+            for (; i < rowStride; ++i) {
+                const uint32_t s = colSums[i];
+                dRow[i] = static_cast<uint8_t>((s * inv) >> 16U);
+                colSums[i] = static_cast<uint16_t>(s + rIn[i] - rOut[i]);
             }
         }
     }
 
-    // Apply macOS 26 dark Liquid Glass vibrancy + tone map + diagonal specular rim.
-    for (int y = c.top; y < c.bottom; ++y) {
-        const float py = static_cast<float>(y) + 0.5F;
-        const uint8_t* bRow = tmpA.data() + static_cast<size_t>(y - padY0) * static_cast<size_t>(pw) * 4U;
-        uint8_t* dRow = dst + static_cast<size_t>(y) * static_cast<size_t>(w) * 4U;
-        for (int x = c.left; x < c.right; ++x) {
-            const float px = static_cast<float>(x) + 0.5F;
-            const float sdf = RoundedRectSdf(px, py, pillRect, radius);
+    // Apply macOS 26 dark Liquid Glass vibrancy + tone map. Evaluate RoundedRectSdf
+    // only in the 4 corner squares; straight interior pixels run SIMD opaque tone-map.
+    const float halfW = 0.5F * static_cast<float>(pillRect.Width());
+    const float halfH = 0.5F * static_cast<float>(pillRect.Height());
+    const float r = std::clamp(radius, 0.0F, std::min(halfW, halfH));
+    const int corner = static_cast<int>(std::ceil(r)) + 1;
+    const int innerY0 = pillRect.top + corner;
+    const int innerY1 = pillRect.bottom - corner;
+    const int innerX0 = std::max(c.left, pillRect.left + corner);
+    const int innerX1 = std::min(c.right, pillRect.right - corner);
+
+    auto toneMapOpaque = [](const uint8_t* bp, uint8_t* dp) noexcept {
+        const float bf = static_cast<float>(bp[0]);
+        const float gf = static_cast<float>(bp[1]);
+        const float rf = static_cast<float>(bp[2]);
+        const float luma = 0.2126F * rf + 0.7152F * gf + 0.0722F * bf;
+        const float vr = std::clamp(luma + (rf - luma) * 1.333F, 0.0F, 255.0F);
+        const float vg = std::clamp(luma + (gf - luma) * 1.333F, 0.0F, 255.0F);
+        const float vb = std::clamp(luma + (bf - luma) * 1.333F, 0.0F, 255.0F);
+        dp[0] = static_cast<uint8_t>(27.785F + 0.5452F * vb);
+        dp[1] = static_cast<uint8_t>(27.785F + 0.5452F * vg);
+        dp[2] = static_cast<uint8_t>(27.785F + 0.5452F * vr);
+        dp[3] = 255;
+    };
+
+    auto toneMapOpaqueSpan = [&](const uint8_t* bp, uint8_t* dp, int count) noexcept {
+        int x = 0;
+#if defined(SCREENSHOT_SIMD_NEON)
+        const float32x4_t vZeroF = vdupq_n_f32(0.0F);
+        const float32x4_t v255F = vdupq_n_f32(255.0F);
+        const float32x4_t vSat = vdupq_n_f32(1.333F);
+        const float32x4_t vScale = vdupq_n_f32(0.5452F);
+        const float32x4_t vBias = vdupq_n_f32(27.785F);
+        const float32x4_t vLr = vdupq_n_f32(0.2126F);
+        const float32x4_t vLg = vdupq_n_f32(0.7152F);
+        const float32x4_t vLb = vdupq_n_f32(0.0722F);
+        const uint8x8_t vA255 = vdup_n_u8(255);
+        auto map4 = [&](uint32x4_t b32, uint32x4_t g32, uint32x4_t r32,
+                        uint16x4_t& ob, uint16x4_t& og, uint16x4_t& or_) noexcept {
+            const float32x4_t bf = vcvtq_f32_u32(b32);
+            const float32x4_t gf = vcvtq_f32_u32(g32);
+            const float32x4_t rf = vcvtq_f32_u32(r32);
+            const float32x4_t luma = vfmaq_f32(vfmaq_f32(vmulq_f32(vLr, rf), vLg, gf), vLb, bf);
+            const float32x4_t vb = vminq_f32(vmaxq_f32(vfmaq_f32(luma, vsubq_f32(bf, luma), vSat), vZeroF), v255F);
+            const float32x4_t vg = vminq_f32(vmaxq_f32(vfmaq_f32(luma, vsubq_f32(gf, luma), vSat), vZeroF), v255F);
+            const float32x4_t vr = vminq_f32(vmaxq_f32(vfmaq_f32(luma, vsubq_f32(rf, luma), vSat), vZeroF), v255F);
+            ob = vmovn_u32(vcvtq_u32_f32(vfmaq_f32(vBias, vScale, vb)));
+            og = vmovn_u32(vcvtq_u32_f32(vfmaq_f32(vBias, vScale, vg)));
+            or_ = vmovn_u32(vcvtq_u32_f32(vfmaq_f32(vBias, vScale, vr)));
+        };
+        for (; x + 8 <= count; x += 8) {
+            const uint8x8x4_t px = vld4_u8(bp + static_cast<size_t>(x) * 4U);
+            const uint16x8_t b16 = vmovl_u8(px.val[0]);
+            const uint16x8_t g16 = vmovl_u8(px.val[1]);
+            const uint16x8_t r16 = vmovl_u8(px.val[2]);
+            uint16x4_t ob0, og0, or0, ob1, og1, or1;
+            map4(vmovl_u16(vget_low_u16(b16)), vmovl_u16(vget_low_u16(g16)), vmovl_u16(vget_low_u16(r16)),
+                ob0, og0, or0);
+            map4(vmovl_u16(vget_high_u16(b16)), vmovl_u16(vget_high_u16(g16)), vmovl_u16(vget_high_u16(r16)),
+                ob1, og1, or1);
+            uint8x8x4_t out;
+            out.val[0] = vmovn_u16(vcombine_u16(ob0, ob1));
+            out.val[1] = vmovn_u16(vcombine_u16(og0, og1));
+            out.val[2] = vmovn_u16(vcombine_u16(or0, or1));
+            out.val[3] = vA255;
+            vst4_u8(dp + static_cast<size_t>(x) * 4U, out);
+        }
+#elif defined(SCREENSHOT_SIMD_SSE2)
+        const __m128 vZeroF = _mm_setzero_ps();
+        const __m128 v255F = _mm_set1_ps(255.0F);
+        const __m128 vSat = _mm_set1_ps(1.333F);
+        const __m128 vScale = _mm_set1_ps(0.5452F);
+        const __m128 vBias = _mm_set1_ps(27.785F);
+        const __m128 vLr = _mm_set1_ps(0.2126F);
+        const __m128 vLg = _mm_set1_ps(0.7152F);
+        const __m128 vLb = _mm_set1_ps(0.0722F);
+        const __m128i vMask8 = _mm_set1_epi32(0xFF);
+        const __m128i vA255 = _mm_set1_epi32(static_cast<int>(0xFF000000U));
+        for (; x + 4 <= count; x += 4) {
+            const __m128i px = _mm_loadu_si128(
+                reinterpret_cast<const __m128i*>(bp + static_cast<size_t>(x) * 4U));
+            const __m128 bf = _mm_cvtepi32_ps(_mm_and_si128(px, vMask8));
+            const __m128 gf = _mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(px, 8), vMask8));
+            const __m128 rf = _mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(px, 16), vMask8));
+            const __m128 luma = _mm_add_ps(_mm_add_ps(_mm_mul_ps(vLr, rf), _mm_mul_ps(vLg, gf)),
+                _mm_mul_ps(vLb, bf));
+            const __m128 vb = _mm_min_ps(_mm_max_ps(
+                _mm_add_ps(luma, _mm_mul_ps(_mm_sub_ps(bf, luma), vSat)), vZeroF), v255F);
+            const __m128 vg = _mm_min_ps(_mm_max_ps(
+                _mm_add_ps(luma, _mm_mul_ps(_mm_sub_ps(gf, luma), vSat)), vZeroF), v255F);
+            const __m128 vr = _mm_min_ps(_mm_max_ps(
+                _mm_add_ps(luma, _mm_mul_ps(_mm_sub_ps(rf, luma), vSat)), vZeroF), v255F);
+            const __m128i ob = _mm_cvttps_epi32(_mm_add_ps(vBias, _mm_mul_ps(vScale, vb)));
+            const __m128i og = _mm_cvttps_epi32(_mm_add_ps(vBias, _mm_mul_ps(vScale, vg)));
+            const __m128i or_ = _mm_cvttps_epi32(_mm_add_ps(vBias, _mm_mul_ps(vScale, vr)));
+            const __m128i packed = _mm_or_si128(_mm_or_si128(ob, _mm_slli_epi32(og, 8)),
+                _mm_or_si128(_mm_slli_epi32(or_, 16), vA255));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + static_cast<size_t>(x) * 4U), packed);
+        }
+#endif
+        for (; x < count; ++x) {
+            toneMapOpaque(bp + static_cast<size_t>(x) * 4U, dp + static_cast<size_t>(x) * 4U);
+        }
+    };
+
+    const float cx = static_cast<float>(pillRect.left) + halfW;
+    const float cy = static_cast<float>(pillRect.top) + halfH;
+    const float innerHalfW = halfW - r;
+    const float innerHalfH = halfH - r;
+    const float rIn = std::max(0.0F, r - 0.5F);
+    const float rInSq = rIn * rIn;
+    const float rOut = r + 0.5F;
+    const float rOutSq = rOut * rOut;
+
+    auto toneMapCornerRange = [&](int x0, int x1, float py, const uint8_t* bRow, uint8_t* dRow) noexcept {
+        if (x0 >= x1) {
+            return;
+        }
+        const float qy = std::fabs(py - cy) - innerHalfH;
+        const float qyPos = std::max(qy, 0.0F);
+        const float qySq = qyPos * qyPos;
+        for (int x = x0; x < x1; ++x) {
+            const float qx = std::fabs(static_cast<float>(x) + 0.5F - cx) - innerHalfW;
+            const uint8_t* bp = bRow + static_cast<size_t>(x - padX0) * 4U;
+            if (qx <= 0.0F && qy <= 0.0F && std::max(qx, qy) - r <= -0.5F) {
+                toneMapOpaque(bp, dRow + static_cast<size_t>(x) * 4U);
+                continue;
+            }
+            float sdf = 0.0F;
+            if (qx > 0.0F && qy > 0.0F) {
+                const float d2 = qx * qx + qySq;
+                if (d2 >= rOutSq) {
+                    continue;
+                }
+                if (d2 <= rInSq) {
+                    toneMapOpaque(bp, dRow + static_cast<size_t>(x) * 4U);
+                    continue;
+                }
+                sdf = std::sqrt(d2) - r;
+            } else {
+                sdf = std::max(qx, qy) - r;
+            }
             const float cov = std::clamp(0.5F - sdf, 0.0F, 1.0F);
             if (cov <= 0.001F) {
                 continue;
             }
-            const uint8_t* bp = bRow + static_cast<size_t>(x - padX0) * 4U;
-            const float bf = static_cast<float>(bp[0]) / 255.0F;
-            const float gf = static_cast<float>(bp[1]) / 255.0F;
-            const float rf = static_cast<float>(bp[2]) / 255.0F;
-            const float luma = 0.2126F * rf + 0.7152F * gf + 0.0722F * bf;
-            // Vibrancy (4/3) + macOS dark glass tone map (0.05..0.68) + subtle 6% white veil.
-            const float vr = std::clamp(luma + (rf - luma) * 1.333F, 0.0F, 1.0F);
-            const float vg = std::clamp(luma + (gf - luma) * 1.333F, 0.0F, 1.0F);
-            const float vb = std::clamp(luma + (bf - luma) * 1.333F, 0.0F, 1.0F);
-            const float mr = std::clamp((0.05F + 0.58F * vr) * 0.94F + 0.06F, 0.0F, 1.0F);
-            const float mg = std::clamp((0.05F + 0.58F * vg) * 0.94F + 0.06F, 0.0F, 1.0F);
-            const float mb = std::clamp((0.05F + 0.58F * vb) * 0.94F + 0.06F, 0.0F, 1.0F);
-            BlendBgraPixel(dRow + static_cast<size_t>(x) * 4U,
-                static_cast<uint8_t>(std::lround(mr * 255.0F)),
-                static_cast<uint8_t>(std::lround(mg * 255.0F)),
-                static_cast<uint8_t>(std::lround(mb * 255.0F)), cov);
+            if (cov >= 0.999F) {
+                toneMapOpaque(bp, dRow + static_cast<size_t>(x) * 4U);
+                continue;
+            }
+            uint8_t mapped[4];
+            toneMapOpaque(bp, mapped);
+            BlendBgraPixel(dRow + static_cast<size_t>(x) * 4U, mapped[2], mapped[1], mapped[0], cov);
         }
+    };
+
+    for (int y = c.top; y < c.bottom; ++y) {
+        const uint8_t* bRow = tmpA.data() + static_cast<size_t>(y - padY0) * rowStride;
+        uint8_t* dRow = dst + static_cast<size_t>(y) * static_cast<size_t>(w) * 4U;
+        if (y >= innerY0 && y < innerY1) {
+            toneMapOpaqueSpan(bRow + static_cast<size_t>(c.left - padX0) * 4U,
+                dRow + static_cast<size_t>(c.left) * 4U, c.right - c.left);
+            continue;
+        }
+        const float py = static_cast<float>(y) + 0.5F;
+        toneMapCornerRange(c.left, innerX0, py, bRow, dRow);
+        if (innerX1 > innerX0) {
+            toneMapOpaqueSpan(bRow + static_cast<size_t>(innerX0 - padX0) * 4U,
+                dRow + static_cast<size_t>(innerX0) * 4U, innerX1 - innerX0);
+        }
+        toneMapCornerRange(innerX1, c.right, py, bRow, dRow);
     }
     StrokeRoundedRectBgra(dst, w, h, pillRect, radius, std::max(1.0F, scale),
         {255, 255, 255, 115}, false);

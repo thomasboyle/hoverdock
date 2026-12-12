@@ -34,6 +34,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <future>
 #include <mutex>
 #include <memory>
 #include <optional>
@@ -114,12 +115,14 @@ private:
 
     // Spotlight-style Search panel rows.
     struct SearchRow {
-        // Link opens `path` (a URL); Ai asks the AI about the query.
-        enum class Kind : uint8_t { App, File, Folder, Web, EnableMft, Info, Link, Ai };
+        // Link opens `path` (a URL); Ai asks the AI about the query; Setting
+        // opens a Windows Settings URI or Control Panel command (`path` + `arguments`).
+        enum class Kind : uint8_t { App, Setting, File, Folder, Web, EnableMft, Info, Link, Ai };
         Kind kind = Kind::Info;
         std::wstring title;
         std::wstring subtitle;
         std::wstring path;
+        std::wstring arguments;
         size_t appIndex = 0;
         // Icon cache key + what to extract it from (empty: drawn glyph).
         std::wstring iconKey;
@@ -785,10 +788,11 @@ private:
     void PositionSearch();
     void PaintSearch();
     void SearchTextChanged();
+    void RequerySearchLive();
     void ApplySearchReply(std::unique_ptr<FileSearchReply> reply);
     void ApplySearchApps(std::unique_ptr<SearchAppsReply> reply);
     void ApplySearchIcons(std::unique_ptr<SearchIconReply> reply);
-    void RefreshSearchApps();
+    void RefreshSearchApps(bool lowPriority = false);
     void RequestSearchIcons();
     void ActivateSearchRow(int index, bool reveal);
     void MoveSearchSelection(int delta);
@@ -910,11 +914,16 @@ private:
         bool refreshDisplayModes = true,
         bool* d3dFullscreenOut = nullptr,
         bool* anyTempModeOut = nullptr) noexcept;
-    void EnsureTaskbarList();
+    void EnsureTaskbarListOnWorker();
+    void EnqueueTaskbarFullscreenMarks(std::vector<std::pair<HWND, bool>> marks,
+        bool releaseTaskbarList = false);
     [[nodiscard]] bool CollapseNativeTaskbarAppBar(bool force = false);
     void EnqueueTaskbarAppBarSuppress(std::vector<std::pair<HWND, RECT>> collapseTargets,
         std::vector<std::pair<HWND, RECT>> removeSecondaryTargets, bool checkAutoHide,
         bool coalesceIfBusy);
+    void BeginPinIconDiskCacheLoad();
+    void PersistPinIconDiskCacheAsync(UINT atlasExtent,
+        std::vector<std::pair<std::wstring, std::vector<uint8_t>>> updates);
     void StartTaskbarMonitor() noexcept;
     void StopTaskbarMonitor() noexcept;
     void StartCursorWatch() noexcept;
@@ -1317,6 +1326,8 @@ private:
     bool m_pinIconInFlightTrashFull = false;
     std::mutex m_pinIconMutex;
     std::optional<PinIconResult> m_pinIconPending;
+    UINT m_bootIconCacheExtent = 0;
+    std::future<std::unordered_map<std::wstring, std::vector<uint8_t>>> m_bootIconCacheFuture;
     bool m_rendererInitFailed = false;
     bool m_showPendingRenderer = false;
     bool m_deferredBootStarted = false;
@@ -1337,10 +1348,12 @@ private:
     bool m_searchSelectAll = false;
     bool m_searchCaretVisible = true;
     std::vector<SearchRow> m_searchRows;
+    std::wstring m_searchLastAppliedQuery;
     int m_searchSelected = 0;
     int m_searchScroll = 0;
     uint64_t m_searchRequestId = 0;
     std::vector<LaunchTarget> m_searchApps;
+    std::vector<std::wstring> m_searchAppNames;
     bool m_searchAppsInFlight = false;
     std::unordered_map<std::wstring, std::vector<uint8_t>> m_searchIcons;
     std::unordered_set<std::wstring> m_searchIconsMissing;
