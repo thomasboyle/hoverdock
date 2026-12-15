@@ -26,6 +26,7 @@
 #include "StaWorker.h"
 #include "WakePolicy.h"
 #include "ActiveDockPolicy.h"
+#include "DeviceLostPolicy.h"
 #include "HoverPreviewPolicy.h"
 
 #include <Windows.h>
@@ -218,6 +219,8 @@ private:
     static constexpr UINT kScreenshotHotkeyMessage = WM_APP + 51;
     // Background display-name cache warming completed for a hovered icon.
     static constexpr UINT kHoverLabelWarmMessage = WM_APP + 52;
+    // D3D12 device-lost/reset notification posted once per GPU reset episode.
+    static constexpr UINT kRendererLostMessage = WM_APP + 53;
     static constexpr UINT_PTR kWeatherTimerId = 10;
     static constexpr UINT_PTR kRefreshTimerId = 1;
     static constexpr UINT_PTR kDeferredRefreshTimerId = 2;
@@ -258,6 +261,8 @@ private:
     // Periodic Boost maintenance & optional Auto-Boost game watcher (2 s; armed
     // ONLY when Boost Mode is active or Auto-Boost is enabled).
     static constexpr UINT_PTR kBoostMaintenanceTimerId = 28;
+    // Backoff timer retrying D3D12 renderer recreation after GPU device loss.
+    static constexpr UINT_PTR kRendererRecoverTimerId = 29;
     static constexpr UINT kQsFansAnimIntervalMs = 16;
     static constexpr UINT kDeferredBootDelayMs = 1500;
     static constexpr UINT kQsChevronFadeIntervalMs = 16;
@@ -505,6 +510,9 @@ private:
     void ApplyIconLoad(const IconLoadRequest& request,
         const std::vector<std::vector<uint8_t>>& pixels, bool deferTrashIcons = false);
     void FinishRendererInitialization();
+    void HandleRendererDeviceLost();
+    void ScheduleRendererRecovery(UINT delayMs) noexcept;
+    void BeginRendererRecovery();
     void EnsureDeferredBootServicesStarted();
     void ApplyTaskbarPinsSync(std::vector<PinnedApp> imported);
     void AssignIconTextureIndices();
@@ -1330,6 +1338,8 @@ private:
     UINT m_bootIconCacheExtent = 0;
     std::future<std::unordered_map<std::wstring, std::vector<uint8_t>>> m_bootIconCacheFuture;
     bool m_rendererInitFailed = false;
+    bool m_rendererEverInitialized = false;
+    device_lost_policy::DeviceRecoveryState m_deviceRecovery{};
     bool m_showPendingRenderer = false;
     bool m_deferredBootStarted = false;
     bool m_trashIconsLoading = false;

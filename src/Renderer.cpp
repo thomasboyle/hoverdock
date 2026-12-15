@@ -1,5 +1,6 @@
 #include "Renderer.h"
 #include "ActiveDockPolicy.h"
+#include "DeviceLostPolicy.h"
 #include "DockTheme.hlsli"
 #include "Profile.h"
 
@@ -177,15 +178,17 @@ private:
     HRESULT m_result = E_FAIL;
 };
 
+class DeviceLostException final : public std::runtime_error {
+public:
+    DeviceLostException(HRESULT operationResult, HRESULT reason, const char* operation)
+        : std::runtime_error(std::string(operation) + " failed due to GPU device loss (HRESULT " +
+              std::to_string(static_cast<unsigned long>(operationResult)) + ", reason " +
+              std::to_string(static_cast<unsigned long>(reason)) + ")") {}
+};
+
 [[noreturn]] void ThrowFailure(HRESULT result, const char* operation) {
     throw std::runtime_error(std::string(operation) + " failed (HRESULT " +
         std::to_string(static_cast<unsigned long>(result)) + ")");
-}
-
-void Check(HRESULT result, const char* operation) {
-    if (FAILED(result)) {
-        ThrowFailure(result, operation);
-    }
 }
 
 D3D12_HEAP_PROPERTIES HeapProperties(D3D12_HEAP_TYPE type) {
@@ -1108,7 +1111,64 @@ void Renderer::BeginDeviceCreation(HWND notifyWindow, UINT notifyMessage) {
     }
 }
 
-void Renderer::SetDeviceCreationNotify(HWND notifyWindow, UINT notifyMessage) noexcept {
+void Renderer::Check(HRESULT result, const char* operation) {
+    if (SUCCEEDED(result)) {
+        return;
+    }
+    const HRESULT removedReason =
+        m_device != nullptr ? m_device->GetDeviceRemovedReason() : S_OK;
+    if (device_lost_policy::IsDeviceLost(
+            static_cast<uint32_t>(result),
+            static_cast<uint32_t>(removedReason))) {
+        const HRESULT effectiveReason = static_cast<HRESULT>(
+            device_lost_policy::EffectiveDeviceLostReason(
+                static_cast<uint32_t>(result),
+                static_cast<uint32_t>(removedReason)));
+        MarkDeviceLost(effectiveReason);
+        throw DeviceLostException(result, effectiveReason, operation);
+    }
+    ThrowFailure(result, operation);
+}
+
+void Renderer::MarkDeviceLost(HRESULT reason) noexcept {
+    m_deviceLost.store(true, std::memory_order_release);
+    HWND window = nullptr;
+    UINT message = 0;
+    {
+        const std::lock_guard lock(m_deviceNotifyMutex);
+        if (m_deviceLostReason == S_OK && FAILED(reason)) {
+            m_deviceLostReason = reason;
+        }
+        if (m_deviceInitialized && !m_deviceLostNotified &&
+            m_deviceNotifyWindow != nullptr && m_deviceLostMessage != 0) {
+            m_deviceLostNotified = true;
+            window = m_deviceNotifyWindow;
+            message = m_deviceLostMessage;
+        }
+    }
+    if (window != nullptr && message != 0 && IsWindow(window) != FALSE) {
+        PostMessageW(window, message, 0, 0);
+    }
+}
+
+bool Renderer::TryReadCompletedFence(UINT64& outCompleted) noexcept {
+    outCompleted = 0;
+    if (m_deviceLost.load(std::memory_order_acquire) || m_fence == nullptr) {
+        return false;
+    }
+    const UINT64 completed = m_fence->GetCompletedValue();
+    if (device_lost_policy::IsFenceDeviceRemoved(completed)) {
+        const HRESULT reason =
+            m_device != nullptr ? m_device->GetDeviceRemovedReason() : DXGI_ERROR_DEVICE_REMOVED;
+        MarkDeviceLost(FAILED(reason) ? reason : DXGI_ERROR_DEVICE_REMOVED);
+        return false;
+    }
+    outCompleted = completed;
+    return true;
+}
+
+void Renderer::SetDeviceCreationNotify(HWND notifyWindow, UINT notifyMessage,
+    UINT lostMessage) noexcept {
     if (notifyWindow == nullptr || notifyMessage == 0) {
         return;
     }
@@ -1117,6 +1177,9 @@ void Renderer::SetDeviceCreationNotify(HWND notifyWindow, UINT notifyMessage) no
         const std::lock_guard lock(m_deviceNotifyMutex);
         m_deviceNotifyWindow = notifyWindow;
         m_deviceNotifyMessage = notifyMessage;
+        if (lostMessage != 0) {
+            m_deviceLostMessage = lostMessage;
+        }
         alreadyDone = m_deviceCreationDone;
     }
     if (alreadyDone && IsWindow(notifyWindow) != FALSE) {
@@ -1129,32 +1192,152 @@ bool Renderer::IsDeviceCreationReady() const noexcept {
         m_deviceCreation.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
 }
 
+bool Renderer::IsDeviceCreationInFlight() const noexcept {
+    return m_deviceCreation.valid();
+}
+
+bool Renderer::IsDeviceLost() const noexcept {
+    return m_deviceLost.load(std::memory_order_acquire);
+}
+
+HRESULT Renderer::DeviceLostReason() const noexcept {
+    const std::lock_guard lock(m_deviceNotifyMutex);
+    return m_deviceLostReason;
+}
+
 UINT Renderer::IconAtlasExtentForDisplay(UINT displayExtent) noexcept {
     return IconAtlasExtent(std::max(1U, displayExtent));
 }
 
-Renderer::~Renderer() {
+void Renderer::ResetDevice() noexcept {
     if (m_deviceCreation.valid()) {
-        m_deviceCreation.wait();
+        try {
+            m_deviceCreation.get();
+        } catch (...) {
+        }
     }
-    try {
-        Flush();
-    } catch (...) {
+    {
+        const std::lock_guard lock(m_deviceNotifyMutex);
+        m_deviceInitialized = false;
+        m_deviceCreationDone = false;
+    }
+
+    if (!m_deviceLost.load(std::memory_order_acquire)) {
+        try {
+            Flush();
+        } catch (...) {
+        }
+    }
+
+    m_panelBakePending = false;
+    m_panelBakeTag = -1;
+    m_panelBakeWidth = 0;
+    m_panelBakeHeight = 0;
+    m_panelFenceValue = 0;
+    m_panelListFence[0] = 0;
+    m_panelListFence[1] = 0;
+    for (auto& entry : m_panelPool) {
+        entry.gpuPending = false;
+        entry.gpuFence = 0;
+        entry.gpuTag = -1;
     }
     ReleasePanelGlassResources();
     ReleasePanelGlassPool();
-    ReleasePanelCaptureDib();
+    ReleasePanelCapturePool();
     ReleasePanelPipelineResources();
     ReleaseBackdropResources();
+
+    m_pendingUploads.clear();
+    m_iconAtlas.Reset();
+    m_iconCount = 0;
+    m_iconAtlasCapacity = 0;
+    m_iconBatchActive = false;
+    m_iconAtlasRebuildPending = false;
+    m_iconTextureByTarget.clear();
+    m_validIconTargets.clear();
+    m_stagedBatchIcons.clear();
+    m_stagedBatchIcons.rehash(0);
+    ++m_iconCacheSerial;
+
+    for (FrameResource& frame : m_frames) {
+        if (frame.uploadBuffer != nullptr && frame.mappedConstants != nullptr) {
+            frame.uploadBuffer->Unmap(0, nullptr);
+        }
+        frame.mappedConstants = nullptr;
+        frame.mappedIcons = nullptr;
+        frame.uploadBuffer.Reset();
+        frame.allocator.Reset();
+        frame.fenceValue = 0;
+    }
+    for (ComPtr<ID3D12Resource>& backBuffer : m_backBuffers) {
+        backBuffer.Reset();
+    }
+
+    m_commandList.Reset();
+    m_glassPipeline.Reset();
+    m_iconPipeline.Reset();
+    m_blurPipeline.Reset();
+    m_blurVPipeline.Reset();
+    m_blurH2Pipeline.Reset();
+    m_rootSignature.Reset();
+    m_srvHeap.Reset();
+    m_rtvHeap.Reset();
+    m_rtvDescriptorSize = 0;
+    m_srvDescriptorSize = 0;
+
+    if (m_compositionVisual != nullptr) {
+        static_cast<void>(m_compositionVisual->SetContent(nullptr));
+    }
+    if (m_compositionTarget != nullptr) {
+        static_cast<void>(m_compositionTarget->SetRoot(nullptr));
+    }
+    if (m_compositionDevice != nullptr) {
+        static_cast<void>(m_compositionDevice->Commit());
+    }
+    m_compositionVisual.Reset();
+    m_compositionTarget.Reset();
+    m_compositionDevice.Reset();
+    m_contentOffsetY = 0.0F;
+    m_contentOffsetValid = false;
+
+    m_swapChain.Reset();
     if (m_frameLatencyWaitableObject != nullptr) {
         CloseHandle(m_frameLatencyWaitableObject);
+        m_frameLatencyWaitableObject = nullptr;
     }
+    m_fence.Reset();
+    m_fenceValue = 0;
     if (m_fenceEvent != nullptr) {
         CloseHandle(m_fenceEvent);
+        m_fenceEvent = nullptr;
     }
+    m_queue.Reset();
+    m_device.Reset();
+    m_factory.Reset();
+
+    {
+        const std::lock_guard lock(m_deviceNotifyMutex);
+        m_deviceLostReason = S_OK;
+        m_deviceLostNotified = false;
+    }
+    m_deviceLost.store(false, std::memory_order_release);
+}
+
+Renderer::~Renderer() {
+    {
+        const std::lock_guard lock(m_deviceNotifyMutex);
+        m_deviceNotifyWindow = nullptr;
+        m_deviceNotifyMessage = 0;
+        m_deviceLostMessage = 0;
+    }
+    ResetDevice();
 }
 
 void Renderer::Initialize(HWND window, UINT width, UINT height) {
+    {
+        const std::lock_guard lock(m_deviceNotifyMutex);
+        m_deviceInitialized = false;
+    }
     m_window = window;
     m_width = std::max(width, 1U);
     m_height = std::max(height, 1U);
@@ -1169,6 +1352,10 @@ void Renderer::Initialize(HWND window, UINT width, UINT height) {
     CreateCompositionSwapChain(window, m_width, m_height);
     CreateRenderTargets();
     CreateBackdropResources();
+    {
+        const std::lock_guard lock(m_deviceNotifyMutex);
+        m_deviceInitialized = true;
+    }
 }
 
 void Renderer::Resize(UINT width, UINT height) {
@@ -1177,21 +1364,29 @@ void Renderer::Resize(UINT width, UINT height) {
     if (m_width == width && m_height == height) {
         return;
     }
-
-    Flush();
-    for (ComPtr<ID3D12Resource>& backBuffer : m_backBuffers) {
-        backBuffer.Reset();
+    if (m_deviceLost.load(std::memory_order_acquire) || m_device == nullptr ||
+        m_swapChain == nullptr) {
+        return;
     }
-    ReleaseBackdropResources();
 
-    const UINT flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-    Check(m_swapChain->ResizeBuffers(kBufferCount, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, flags),
-        "IDXGISwapChain::ResizeBuffers");
-    m_width = width;
-    m_height = height;
-    m_dpiScale = static_cast<float>(std::max(GetDpiForWindow(m_window), 96U)) / 96.0F;
-    CreateRenderTargets();
-    CreateBackdropResources();
+    try {
+        FlushInternal();
+        for (ComPtr<ID3D12Resource>& backBuffer : m_backBuffers) {
+            backBuffer.Reset();
+        }
+        ReleaseBackdropResources();
+
+        const UINT flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        Check(m_swapChain->ResizeBuffers(kBufferCount, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, flags),
+            "IDXGISwapChain::ResizeBuffers");
+        m_width = width;
+        m_height = height;
+        m_dpiScale = static_cast<float>(std::max(GetDpiForWindow(m_window), 96U)) / 96.0F;
+        CreateRenderTargets();
+        CreateBackdropResources();
+    } catch (const DeviceLostException&) {
+        return;
+    }
 }
 
 void Renderer::LoadIcons(const std::vector<std::wstring>& cacheKeys,
@@ -1312,6 +1507,10 @@ void Renderer::UpdateIconAtlasSrvs() noexcept {
 }
 
 void Renderer::RebuildIconAtlasFromStaged() {
+    if (m_deviceLost.load(std::memory_order_acquire) || m_device == nullptr ||
+        m_queue == nullptr) {
+        return;
+    }
     UINT iconCount = 1U;
     if (!m_iconTextureByTarget.empty()) {
         UINT maxSlot = 0;
@@ -1326,78 +1525,86 @@ void Renderer::RebuildIconAtlasFromStaged() {
     m_iconCount = iconCount;
     m_iconAtlasCapacity = std::min(kMaximumIcons, std::max(8U, ((m_iconCount + 7U) / 8U) * 8U));
 
-    ComApartment apartment;
-    WaitForAllFrames();
-    Flush();
-    m_iconAtlas.Reset();
-    m_pendingUploads.clear();
-    const UINT displayExtent = m_iconPixelExtent;
-
-    ComPtr<ID3D12CommandAllocator> allocator;
-    ComPtr<ID3D12GraphicsCommandList> commandList;
-    Check(m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)),
-        "Create icon upload allocator");
-    Check(m_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
-              IID_PPV_ARGS(&commandList)),
-        "Create icon upload command list");
-
-    const D3D12_RESOURCE_DESC atlas =
-        TextureDescription(displayExtent, displayExtent, TextureArraySize(m_iconAtlasCapacity));
-    const D3D12_HEAP_PROPERTIES defaultHeap = HeapProperties(D3D12_HEAP_TYPE_DEFAULT);
-    Check(m_device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &atlas,
-              D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&m_iconAtlas)),
-        "Create icon texture array");
-
-    UpdateIconAtlasSrvs();
-
-    if (m_iconTextureByTarget.empty()) {
-        CreateFallbackIcon(0, commandList.Get());
-    } else {
-        std::vector<bool> populated(m_iconCount, false);
-        std::vector<std::pair<UINT, std::wstring>> slots;
-        slots.reserve(m_iconTextureByTarget.size());
-        for (const auto& entry : m_iconTextureByTarget) {
-            slots.emplace_back(entry.second, entry.first);
+    try {
+        ComApartment apartment;
+        WaitForAllFrames();
+        if (m_deviceLost.load(std::memory_order_acquire)) {
+            return;
         }
-        std::ranges::sort(slots, {}, &std::pair<UINT, std::wstring>::first);
-        for (const auto& [slot, target] : slots) {
-            if (slot >= m_iconCount || populated[slot]) {
-                continue;
+        FlushInternal();
+        m_iconAtlas.Reset();
+        m_pendingUploads.clear();
+        const UINT displayExtent = m_iconPixelExtent;
+
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> commandList;
+        Check(m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)),
+            "Create icon upload allocator");
+        Check(m_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+                  IID_PPV_ARGS(&commandList)),
+            "Create icon upload command list");
+
+        const D3D12_RESOURCE_DESC atlas =
+            TextureDescription(displayExtent, displayExtent, TextureArraySize(m_iconAtlasCapacity));
+        const D3D12_HEAP_PROPERTIES defaultHeap = HeapProperties(D3D12_HEAP_TYPE_DEFAULT);
+        Check(m_device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &atlas,
+                  D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&m_iconAtlas)),
+            "Create icon texture array");
+
+        UpdateIconAtlasSrvs();
+
+        if (m_iconTextureByTarget.empty()) {
+            CreateFallbackIcon(0, commandList.Get());
+        } else {
+            std::vector<bool> populated(m_iconCount, false);
+            std::vector<std::pair<UINT, std::wstring>> slots;
+            slots.reserve(m_iconTextureByTarget.size());
+            for (const auto& entry : m_iconTextureByTarget) {
+                slots.emplace_back(entry.second, entry.first);
             }
-            populated[slot] = true;
-            const auto staged = m_stagedBatchIcons.find(target);
-            if (staged != m_stagedBatchIcons.end() && !staged->second.empty()) {
-                UploadIconTexture(slot, staged->second.data(), displayExtent, displayExtent, commandList.Get());
-            } else {
-                CreateFallbackIcon(slot, commandList.Get());
+            std::ranges::sort(slots, {}, &std::pair<UINT, std::wstring>::first);
+            for (const auto& [slot, target] : slots) {
+                if (slot >= m_iconCount || populated[slot]) {
+                    continue;
+                }
+                populated[slot] = true;
+                const auto staged = m_stagedBatchIcons.find(target);
+                if (staged != m_stagedBatchIcons.end() && !staged->second.empty()) {
+                    UploadIconTexture(slot, staged->second.data(), displayExtent, displayExtent, commandList.Get());
+                } else {
+                    CreateFallbackIcon(slot, commandList.Get());
+                }
+            }
+            for (UINT slot = 0; slot < m_iconCount; ++slot) {
+                if (!populated[slot]) {
+                    CreateFallbackIcon(slot, commandList.Get());
+                }
             }
         }
-        for (UINT slot = 0; slot < m_iconCount; ++slot) {
-            if (!populated[slot]) {
-                CreateFallbackIcon(slot, commandList.Get());
-            }
-        }
+
+        D3D12_RESOURCE_BARRIER atlasBarrier{};
+        atlasBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        atlasBarrier.Transition.pResource = m_iconAtlas.Get();
+        atlasBarrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        atlasBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        atlasBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        commandList->ResourceBarrier(1, &atlasBarrier);
+
+        Check(commandList->Close(), "Close icon upload command list");
+        ID3D12CommandList* lists[] = {commandList.Get()};
+        m_queue->ExecuteCommandLists(1, lists);
+        FlushInternal();
+        m_pendingUploads.clear();
+    } catch (const DeviceLostException&) {
+        m_pendingUploads.clear();
     }
-
-    D3D12_RESOURCE_BARRIER atlasBarrier{};
-    atlasBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    atlasBarrier.Transition.pResource = m_iconAtlas.Get();
-    atlasBarrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    atlasBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-    atlasBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    commandList->ResourceBarrier(1, &atlasBarrier);
-
-    Check(commandList->Close(), "Close icon upload command list");
-    ID3D12CommandList* lists[] = {commandList.Get()};
-    m_queue->ExecuteCommandLists(1, lists);
-    Flush();
-    m_pendingUploads.clear();
 }
 
 void Renderer::ApplyIncrementalIconUploads(
     const std::vector<std::pair<UINT, const std::vector<uint8_t>*>>& uploads,
     UINT newIconCount) {
-    if (m_device == nullptr || newIconCount == 0 || newIconCount > kMaximumIcons) {
+    if (m_deviceLost.load(std::memory_order_acquire) || m_device == nullptr ||
+        m_queue == nullptr || newIconCount == 0 || newIconCount > kMaximumIcons) {
         return;
     }
     if (m_iconAtlas == nullptr) {
@@ -1405,118 +1612,128 @@ void Renderer::ApplyIncrementalIconUploads(
         return;
     }
 
-    ComApartment apartment;
-    WaitForAllFrames();
-    m_pendingUploads.clear();
-
-    ComPtr<ID3D12CommandAllocator> allocator;
-    ComPtr<ID3D12GraphicsCommandList> commandList;
-    Check(m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)),
-        "Create incremental icon allocator");
-    Check(m_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
-              IID_PPV_ARGS(&commandList)),
-        "Create incremental icon command list");
-
-    const UINT displayExtent = m_iconPixelExtent;
-    const UINT oldIconCount = m_iconCount;
-    ComPtr<ID3D12Resource> oldAtlas;
-
-    if (newIconCount <= m_iconAtlasCapacity) {
-        D3D12_RESOURCE_BARRIER toCopy{};
-        toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        toCopy.Transition.pResource = m_iconAtlas.Get();
-        toCopy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        toCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        toCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-        commandList->ResourceBarrier(1, &toCopy);
-        m_iconCount = newIconCount;
-        if (m_iconCount != oldIconCount) {
-            UpdateIconAtlasSrvs();
+    try {
+        ComApartment apartment;
+        WaitForAllFrames();
+        if (m_deviceLost.load(std::memory_order_acquire)) {
+            return;
         }
-    } else {
-        const UINT newCapacity =
-            std::min(kMaximumIcons, std::max(8U, ((newIconCount + 7U) / 8U) * 8U));
-        const D3D12_RESOURCE_DESC atlasDesc =
-            TextureDescription(displayExtent, displayExtent, TextureArraySize(newCapacity));
-        const D3D12_HEAP_PROPERTIES defaultHeap = HeapProperties(D3D12_HEAP_TYPE_DEFAULT);
-        ComPtr<ID3D12Resource> newAtlas;
-        Check(m_device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &atlasDesc,
-                  D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&newAtlas)),
-            "Grow icon texture array");
+        m_pendingUploads.clear();
 
-        D3D12_RESOURCE_BARRIER oldToSrc{};
-        oldToSrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        oldToSrc.Transition.pResource = m_iconAtlas.Get();
-        oldToSrc.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        oldToSrc.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        oldToSrc.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-        commandList->ResourceBarrier(1, &oldToSrc);
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> commandList;
+        Check(m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)),
+            "Create incremental icon allocator");
+        Check(m_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+                  IID_PPV_ARGS(&commandList)),
+            "Create incremental icon command list");
 
-        std::vector<bool> replaced(newIconCount, false);
-        for (const auto& [slot, pixels] : uploads) {
-            static_cast<void>(pixels);
-            if (slot < newIconCount) {
-                replaced[slot] = true;
+        const UINT displayExtent = m_iconPixelExtent;
+        const UINT oldIconCount = m_iconCount;
+        ComPtr<ID3D12Resource> oldAtlas;
+
+        if (newIconCount <= m_iconAtlasCapacity) {
+            D3D12_RESOURCE_BARRIER toCopy{};
+            toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            toCopy.Transition.pResource = m_iconAtlas.Get();
+            toCopy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            toCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            toCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            commandList->ResourceBarrier(1, &toCopy);
+            m_iconCount = newIconCount;
+            if (m_iconCount != oldIconCount) {
+                UpdateIconAtlasSrvs();
+            }
+        } else {
+            const UINT newCapacity =
+                std::min(kMaximumIcons, std::max(8U, ((newIconCount + 7U) / 8U) * 8U));
+            const D3D12_RESOURCE_DESC atlasDesc =
+                TextureDescription(displayExtent, displayExtent, TextureArraySize(newCapacity));
+            const D3D12_HEAP_PROPERTIES defaultHeap = HeapProperties(D3D12_HEAP_TYPE_DEFAULT);
+            ComPtr<ID3D12Resource> newAtlas;
+            Check(m_device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &atlasDesc,
+                      D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&newAtlas)),
+                "Grow icon texture array");
+
+            D3D12_RESOURCE_BARRIER oldToSrc{};
+            oldToSrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            oldToSrc.Transition.pResource = m_iconAtlas.Get();
+            oldToSrc.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            oldToSrc.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            oldToSrc.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            commandList->ResourceBarrier(1, &oldToSrc);
+
+            std::vector<bool> replaced(newIconCount, false);
+            for (const auto& [slot, pixels] : uploads) {
+                static_cast<void>(pixels);
+                if (slot < newIconCount) {
+                    replaced[slot] = true;
+                }
+            }
+            for (UINT slice = 0; slice < oldIconCount && slice < newIconCount; ++slice) {
+                if (replaced[slice]) {
+                    continue;
+                }
+                D3D12_TEXTURE_COPY_LOCATION src{};
+                src.pResource = m_iconAtlas.Get();
+                src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                src.SubresourceIndex = slice;
+                D3D12_TEXTURE_COPY_LOCATION dst{};
+                dst.pResource = newAtlas.Get();
+                dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                dst.SubresourceIndex = slice;
+                commandList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            }
+
+            oldAtlas = std::exchange(m_iconAtlas, std::move(newAtlas));
+            m_iconAtlasCapacity = newCapacity;
+            m_iconCount = newIconCount;
+            UpdateIconAtlasSrvs();
+
+            for (UINT slice = oldIconCount; slice < newIconCount; ++slice) {
+                if (!replaced[slice]) {
+                    CreateFallbackIcon(slice, commandList.Get());
+                }
             }
         }
-        for (UINT slice = 0; slice < oldIconCount && slice < newIconCount; ++slice) {
-            if (replaced[slice]) {
+
+        for (const auto& [slot, pixels] : uploads) {
+            if (slot >= m_iconCount) {
                 continue;
             }
-            D3D12_TEXTURE_COPY_LOCATION src{};
-            src.pResource = m_iconAtlas.Get();
-            src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            src.SubresourceIndex = slice;
-            D3D12_TEXTURE_COPY_LOCATION dst{};
-            dst.pResource = newAtlas.Get();
-            dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            dst.SubresourceIndex = slice;
-            commandList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-        }
-
-        oldAtlas = std::exchange(m_iconAtlas, std::move(newAtlas));
-        m_iconAtlasCapacity = newCapacity;
-        m_iconCount = newIconCount;
-        UpdateIconAtlasSrvs();
-
-        for (UINT slice = oldIconCount; slice < newIconCount; ++slice) {
-            if (!replaced[slice]) {
-                CreateFallbackIcon(slice, commandList.Get());
+            if (pixels != nullptr && !pixels->empty()) {
+                UploadIconTexture(slot, pixels->data(), displayExtent, displayExtent, commandList.Get());
+            } else {
+                CreateFallbackIcon(slot, commandList.Get());
             }
         }
+
+        D3D12_RESOURCE_BARRIER toSrv{};
+        toSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toSrv.Transition.pResource = m_iconAtlas.Get();
+        toSrv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        toSrv.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        toSrv.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        commandList->ResourceBarrier(1, &toSrv);
+
+        Check(commandList->Close(), "Close incremental icon command list");
+        ID3D12CommandList* lists[] = {commandList.Get()};
+        m_queue->ExecuteCommandLists(1, lists);
+        FlushInternal();
+        m_pendingUploads.clear();
+        oldAtlas.Reset();
+    } catch (const DeviceLostException&) {
+        m_pendingUploads.clear();
     }
-
-    for (const auto& [slot, pixels] : uploads) {
-        if (slot >= m_iconCount) {
-            continue;
-        }
-        if (pixels != nullptr && !pixels->empty()) {
-            UploadIconTexture(slot, pixels->data(), displayExtent, displayExtent, commandList.Get());
-        } else {
-            CreateFallbackIcon(slot, commandList.Get());
-        }
-    }
-
-    D3D12_RESOURCE_BARRIER toSrv{};
-    toSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    toSrv.Transition.pResource = m_iconAtlas.Get();
-    toSrv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    toSrv.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-    toSrv.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    commandList->ResourceBarrier(1, &toSrv);
-
-    Check(commandList->Close(), "Close incremental icon command list");
-    ID3D12CommandList* lists[] = {commandList.Get()};
-    m_queue->ExecuteCommandLists(1, lists);
-    Flush();
-    m_pendingUploads.clear();
-    oldAtlas.Reset();
 }
 
 void Renderer::AppendMissingIcons(const std::vector<std::wstring>& targets,
     const std::vector<std::vector<uint8_t>>& pixelBuffers) {
     if (targets.size() != pixelBuffers.size()) {
         throw std::runtime_error("Append icon upload buffers do not match targets.");
+    }
+    if (m_deviceLost.load(std::memory_order_acquire) || m_device == nullptr) {
+        return;
     }
 
     std::vector<std::pair<UINT, const std::vector<uint8_t>*>> uploads;
@@ -1565,8 +1782,8 @@ void Renderer::AppendMissingIcons(const std::vector<std::wstring>& targets,
 
 void Renderer::UpdateCachedIcons(const std::vector<std::wstring>& targets,
     const std::vector<std::vector<uint8_t>>& pixelBuffers) {
-    if (targets.size() != pixelBuffers.size() || m_device == nullptr ||
-        (m_iconAtlas == nullptr && !m_iconBatchActive)) {
+    if (targets.size() != pixelBuffers.size() || m_deviceLost.load(std::memory_order_acquire) ||
+        m_device == nullptr || (m_iconAtlas == nullptr && !m_iconBatchActive)) {
         return;
     }
 
@@ -1664,8 +1881,8 @@ bool Renderer::HasCachedIconPixels(const std::wstring& target) const noexcept {
 std::vector<std::vector<uint8_t>> Renderer::ReadIconPixelsBatch(
     std::span<const std::wstring> targets) {
     std::vector<std::vector<uint8_t>> results(targets.size());
-    if (targets.empty() || m_device == nullptr || m_queue == nullptr || m_iconAtlas == nullptr ||
-        m_iconPixelExtent == 0) {
+    if (targets.empty() || m_deviceLost.load(std::memory_order_acquire) || m_device == nullptr ||
+        m_queue == nullptr || m_iconAtlas == nullptr || m_iconPixelExtent == 0) {
         return results;
     }
 
@@ -1706,6 +1923,9 @@ std::vector<std::vector<uint8_t>> Renderer::ReadIconPixelsBatch(
 
     try {
         WaitForAllFrames();
+        if (m_deviceLost.load(std::memory_order_acquire)) {
+            return results;
+        }
         const D3D12_HEAP_PROPERTIES readbackHeap = HeapProperties(D3D12_HEAP_TYPE_READBACK);
         const D3D12_RESOURCE_DESC readbackDesc = BufferDescription(totalBytes);
         ComPtr<ID3D12Resource> readback;
@@ -1746,7 +1966,7 @@ std::vector<std::vector<uint8_t>> Renderer::ReadIconPixelsBatch(
         Check(cmd->Close(), "Close icon readback command list");
         ID3D12CommandList* lists[] = {cmd.Get()};
         m_queue->ExecuteCommandLists(1, lists);
-        Flush();
+        FlushInternal();
 
         const uint8_t* mapped = nullptr;
         Check(readback->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint8_t**>(&mapped))),
@@ -2737,6 +2957,22 @@ void Renderer::ResetAfterWake() noexcept {
     ResetStripWatch();
     g_resetMagnifierPlacement.store(true, std::memory_order_release);
     m_contentOffsetValid = false;
+    if (m_deviceLost.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (m_device != nullptr) {
+        const HRESULT reason = m_device->GetDeviceRemovedReason();
+        if (FAILED(reason)) {
+            MarkDeviceLost(reason);
+            return;
+        }
+    }
+    if (m_compositionDevice != nullptr) {
+        BOOL dcompValid = TRUE;
+        if (SUCCEEDED(m_compositionDevice->CheckDeviceState(&dcompValid)) && dcompValid == FALSE) {
+            MarkDeviceLost(DXGI_ERROR_DEVICE_RESET);
+        }
+    }
 }
 
 void Renderer::PollDesktopChanges(HMONITOR hostMonitor) noexcept {
@@ -2794,6 +3030,9 @@ bool Renderer::DesktopRegionChanged(const RECT& region, int popupIndex) noexcept
 
 bool Renderer::CaptureBackdrop(const RECT& screenRectangle, bool* changed) {
     ProfileScope scope("Renderer::CaptureBackdrop");
+    if (m_deviceLost.load(std::memory_order_acquire)) {
+        return false;
+    }
     const LONG width = screenRectangle.right - screenRectangle.left;
     const LONG height = screenRectangle.bottom - screenRectangle.top;
     if (m_backdropDc == nullptr || m_backdropDibPixels == nullptr || m_backdropTexture == nullptr ||
@@ -2911,39 +3150,52 @@ bool Renderer::CaptureBackdrop(const RECT& screenRectangle, bool* changed) {
 
 bool Renderer::Render(const DockRenderState& state) {
     ProfileScope scope("Renderer::Render");
-    if (state.width == 0 || state.height == 0) {
+    if (state.width == 0 || state.height == 0 ||
+        m_deviceLost.load(std::memory_order_acquire) ||
+        m_device == nullptr || m_swapChain == nullptr || m_queue == nullptr ||
+        m_fence == nullptr || m_commandList == nullptr ||
+        m_rtvHeap == nullptr || m_srvHeap == nullptr || m_rootSignature == nullptr ||
+        m_glassPipeline == nullptr || m_iconPipeline == nullptr) {
         return false;
     }
 
-    if (m_frameLatencyWaitableObject != nullptr) {
-        const DWORD timeout = 0;
-        DWORD waitResult = WAIT_OBJECT_0;
-        {
-            ProfileScope waitScope("Renderer::WaitLatency");
-            waitResult = WaitForSingleObject(m_frameLatencyWaitableObject, timeout);
+    try {
+        if (m_frameLatencyWaitableObject != nullptr) {
+            const DWORD timeout = 0;
+            DWORD waitResult = WAIT_OBJECT_0;
+            {
+                ProfileScope waitScope("Renderer::WaitLatency");
+                waitResult = WaitForSingleObject(m_frameLatencyWaitableObject, timeout);
+            }
+            if (waitResult == WAIT_TIMEOUT && state.skipIfGpuBusy) {
+                ProfileScope::Mark("Renderer::SkipWaitable");
+                return false;
+            }
         }
-        if (waitResult == WAIT_TIMEOUT && state.skipIfGpuBusy) {
-            ProfileScope::Mark("Renderer::SkipWaitable");
-            return false;
-        }
-    }
 
-    const UINT frameIndex = m_swapChain->GetCurrentBackBufferIndex();
-    FrameResource& frame = m_frames[frameIndex];
-    if (frame.fenceValue != 0 && m_fence->GetCompletedValue() < frame.fenceValue) {
-        if (state.skipIfGpuBusy) {
-            ProfileScope::Mark("Renderer::SkipFence");
+        const UINT frameIndex = m_swapChain->GetCurrentBackBufferIndex();
+        if (frameIndex >= kBufferCount || m_backBuffers[frameIndex] == nullptr) {
             return false;
         }
-        static constexpr DWORD kFrameFenceWaitMs = 50;
-        if (!WaitForFrame(frame, kFrameFenceWaitMs)) {
-            ProfileScope::Mark("Renderer::DropContention");
+        FrameResource& frame = m_frames[frameIndex];
+        UINT64 completed = 0;
+        if (!TryReadCompletedFence(completed)) {
             return false;
         }
-    }
+        if (frame.fenceValue != 0 && completed < frame.fenceValue) {
+            if (state.skipIfGpuBusy) {
+                ProfileScope::Mark("Renderer::SkipFence");
+                return false;
+            }
+            static constexpr DWORD kFrameFenceWaitMs = 50;
+            if (!WaitForFrame(frame, kFrameFenceWaitMs)) {
+                ProfileScope::Mark("Renderer::DropContention");
+                return false;
+            }
+        }
 
-    Check(frame.allocator->Reset(), "Reset frame allocator");
-    Check(m_commandList->Reset(frame.allocator.Get(), nullptr), "Reset command list");
+        Check(frame.allocator->Reset(), "Reset frame allocator");
+        Check(m_commandList->Reset(frame.allocator.Get(), nullptr), "Reset command list");
 
     frame.mappedConstants->scene0[0] = static_cast<float>(state.width);
     frame.mappedConstants->scene0[1] = static_cast<float>(state.height);
@@ -3121,40 +3373,68 @@ bool Renderer::Render(const DockRenderState& state) {
         m_commandList->DrawInstanced(6, iconCount, 0, 0);
     }
 
-    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-    m_commandList->ResourceBarrier(1, &barrier);
-    Check(m_commandList->Close(), "Close command list");
-    ID3D12CommandList* lists[] = {m_commandList.Get()};
-    m_queue->ExecuteCommandLists(1, lists);
-    HRESULT presentResult = S_OK;
-    {
-        ProfileScope presentScope("Renderer::Present");
-        presentResult = m_swapChain->Present(state.allowBlockingGpuWait ? 1 : 0, 0);
-    }
-    SignalFrame(frame);
-    if (uploadedBackdrop) {
-        m_backdropCopyFenceValue = frame.fenceValue;
-    }
-    if (presentResult == DXGI_ERROR_WAS_STILL_DRAWING ||
-        presentResult == DXGI_ERROR_MODE_CHANGE_IN_PROGRESS) {
+        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        m_commandList->ResourceBarrier(1, &barrier);
+        Check(m_commandList->Close(), "Close command list");
+        ID3D12CommandList* lists[] = {m_commandList.Get()};
+        m_queue->ExecuteCommandLists(1, lists);
+        HRESULT presentResult = S_OK;
+        {
+            ProfileScope presentScope("Renderer::Present");
+            presentResult = m_swapChain->Present(state.allowBlockingGpuWait ? 1 : 0, 0);
+        }
+        if (presentResult == DXGI_ERROR_WAS_STILL_DRAWING ||
+            presentResult == DXGI_ERROR_MODE_CHANGE_IN_PROGRESS) {
+            SignalFrame(frame);
+            if (uploadedBackdrop) {
+                m_backdropCopyFenceValue = frame.fenceValue;
+            }
+            return false;
+        }
+        Check(presentResult, "Present composition frame");
+        SignalFrame(frame);
+        if (uploadedBackdrop) {
+            m_backdropCopyFenceValue = frame.fenceValue;
+        }
+        m_lastDockSelfPresentMs = GetTickCount64();
+        return true;
+    } catch (const DeviceLostException&) {
         return false;
     }
-    Check(presentResult, "Present composition frame");
-    m_lastDockSelfPresentMs = GetTickCount64();
-    return true;
 }
 
-void Renderer::Flush() {
+void Renderer::FlushInternal() {
     ProfileScope scope("Renderer::Flush");
+    if (m_deviceLost.load(std::memory_order_acquire)) {
+        throw DeviceLostException(DXGI_ERROR_DEVICE_REMOVED, DeviceLostReason(), "Flush GPU");
+    }
     if (m_queue == nullptr || m_fence == nullptr || m_fenceEvent == nullptr) {
         return;
     }
 
+    UINT64 completed = 0;
+    if (!TryReadCompletedFence(completed)) {
+        throw DeviceLostException(DXGI_ERROR_DEVICE_REMOVED, DeviceLostReason(), "Read GPU flush fence");
+    }
+
     const UINT64 value = ++m_fenceValue;
     Check(m_queue->Signal(m_fence.Get(), value), "Signal GPU flush fence");
-    if (m_fence->GetCompletedValue() < value) {
+    if (!TryReadCompletedFence(completed)) {
+        throw DeviceLostException(DXGI_ERROR_DEVICE_REMOVED, DeviceLostReason(), "Read GPU flush fence");
+    }
+    if (completed < value) {
         Check(m_fence->SetEventOnCompletion(value, m_fenceEvent), "Set GPU flush fence event");
         WaitForSingleObject(m_fenceEvent, INFINITE);
+        if (!TryReadCompletedFence(completed)) {
+            throw DeviceLostException(DXGI_ERROR_DEVICE_REMOVED, DeviceLostReason(), "Wait GPU flush fence");
+        }
+    }
+}
+
+void Renderer::Flush() {
+    try {
+        FlushInternal();
+    } catch (const DeviceLostException&) {
     }
 }
 
@@ -3169,13 +3449,17 @@ void Renderer::CreateDevice() {
 
     const HRESULT created = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&m_device));
     if (FAILED(created) || m_device == nullptr) {
-        ThrowFailure(created, "D3D12CreateDevice for feature levels 12_2, 12_1, or 12_0");
+        Check(FAILED(created) ? created : E_FAIL,
+            "D3D12CreateDevice for feature levels 12_2, 12_1, or 12_0");
     }
 
     D3D12_FEATURE_DATA_SHADER_MODEL shaderModel{D3D_SHADER_MODEL_6_6};
     const HRESULT shaderQuery = m_device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL,
         &shaderModel, sizeof(shaderModel));
-    if (FAILED(shaderQuery) || shaderModel.HighestShaderModel < D3D_SHADER_MODEL_6_0) {
+    if (FAILED(shaderQuery)) {
+        Check(shaderQuery, "Check Shader Model support");
+    }
+    if (shaderModel.HighestShaderModel < D3D_SHADER_MODEL_6_0) {
         throw std::runtime_error("This GPU driver does not expose Shader Model 6.0.");
     }
     m_shaderModel = shaderModel.HighestShaderModel >= D3D_SHADER_MODEL_6_6
@@ -3189,6 +3473,10 @@ void Renderer::CreateDevice() {
     queue.NodeMask = 0;
     Check(m_device->CreateCommandQueue(&queue, IID_PPV_ARGS(&m_queue)), "Create direct queue");
     Check(m_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_fence)), "Create fence");
+    if (m_fenceEvent != nullptr) {
+        CloseHandle(m_fenceEvent);
+        m_fenceEvent = nullptr;
+    }
     m_fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (m_fenceEvent == nullptr) {
         throw std::runtime_error("CreateEventW for D3D12 fence failed.");
@@ -3217,6 +3505,10 @@ void Renderer::CreateCompositionSwapChain(HWND window, UINT width, UINT height) 
     ComPtr<IDXGISwapChain2> swapChain2;
     Check(m_swapChain.As(&swapChain2), "Query IDXGISwapChain2");
     Check(swapChain2->SetMaximumFrameLatency(1), "Set maximum frame latency");
+    if (m_frameLatencyWaitableObject != nullptr) {
+        CloseHandle(m_frameLatencyWaitableObject);
+        m_frameLatencyWaitableObject = nullptr;
+    }
     m_frameLatencyWaitableObject = swapChain2->GetFrameLatencyWaitableObject();
     if (m_frameLatencyWaitableObject == nullptr) {
         throw std::runtime_error("Composition swap chain did not provide a frame latency waitable object.");
@@ -3233,14 +3525,25 @@ void Renderer::CreateCompositionSwapChain(HWND window, UINT width, UINT height) 
 }
 
 void Renderer::SetContentOffsetY(float offsetY) noexcept {
-    if (m_compositionVisual == nullptr || m_compositionDevice == nullptr) {
+    if (m_deviceLost.load(std::memory_order_acquire) ||
+        m_compositionVisual == nullptr || m_compositionDevice == nullptr) {
         return;
     }
     if (m_contentOffsetValid && m_contentOffsetY == offsetY) {
         return;
     }
-    if (FAILED(m_compositionVisual->SetOffsetY(offsetY)) ||
-        FAILED(m_compositionDevice->Commit())) {
+    const HRESULT offsetResult = m_compositionVisual->SetOffsetY(offsetY);
+    if (FAILED(offsetResult)) {
+        if (device_lost_policy::IsDeviceLostHresult(static_cast<uint32_t>(offsetResult))) {
+            MarkDeviceLost(offsetResult);
+        }
+        return;
+    }
+    const HRESULT commitResult = m_compositionDevice->Commit();
+    if (FAILED(commitResult)) {
+        if (device_lost_policy::IsDeviceLostHresult(static_cast<uint32_t>(commitResult))) {
+            MarkDeviceLost(commitResult);
+        }
         return;
     }
     m_contentOffsetY = offsetY;
@@ -3646,15 +3949,22 @@ void Renderer::CreateBackdropResources() {
 }
 
 void Renderer::EnsureDockBlurTemp2() {
-    if (m_blurTemp2 != nullptr || m_device == nullptr || m_rtvHeap == nullptr || m_srvHeap == nullptr) {
+    if (m_blurTemp2 != nullptr || m_deviceLost.load(std::memory_order_acquire) ||
+        m_device == nullptr || m_rtvHeap == nullptr || m_srvHeap == nullptr) {
         return;
     }
     D3D12_RESOURCE_DESC blurDesc = TextureDescription(m_width, m_height);
     blurDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     const D3D12_HEAP_PROPERTIES blurHeapProps = HeapProperties(D3D12_HEAP_TYPE_DEFAULT);
-    if (FAILED(m_device->CreateCommittedResource(&blurHeapProps, D3D12_HEAP_FLAG_NONE, &blurDesc,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&m_blurTemp2)))) {
+    const HRESULT created = m_device->CreateCommittedResource(&blurHeapProps, D3D12_HEAP_FLAG_NONE,
+        &blurDesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&m_blurTemp2));
+    if (FAILED(created)) {
         m_blurTemp2.Reset();
+        const HRESULT reason = m_device->GetDeviceRemovedReason();
+        if (device_lost_policy::IsDeviceLost(static_cast<uint32_t>(created),
+                static_cast<uint32_t>(reason))) {
+            MarkDeviceLost(FAILED(reason) ? reason : created);
+        }
         return;
     }
     D3D12_CPU_DESCRIPTOR_HANDLE blurRtv2 = m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -3667,7 +3977,7 @@ void Renderer::EnsureDockBlurTemp2() {
 }
 
 bool Renderer::EnsurePanelPipelineResources() {
-    if (m_device == nullptr) {
+    if (m_deviceLost.load(std::memory_order_acquire) || m_device == nullptr) {
         return false;
     }
     if (m_panelAllocator != nullptr && m_panelCommandList != nullptr &&
@@ -3858,11 +4168,16 @@ void Renderer::CommitBackdropSamplesFromDib() noexcept {
 }
 
 bool Renderer::UploadBackdropPixels() {
-    if (m_backdropDibPixels == nullptr || m_backdropUploadPixels == nullptr) {
+    if (m_deviceLost.load(std::memory_order_acquire) ||
+        m_backdropDibPixels == nullptr || m_backdropUploadPixels == nullptr) {
         return false;
     }
     static constexpr DWORD kCopyWaitMs = 50;
-    if (!m_backdropUploadDirty && !WaitForBackdropCopy(kCopyWaitMs)) {
+    try {
+        if (!m_backdropUploadDirty && !WaitForBackdropCopy(kCopyWaitMs)) {
+            return false;
+        }
+    } catch (const DeviceLostException&) {
         return false;
     }
     const size_t rowBytes = static_cast<size_t>(m_width) * 4U;
@@ -3878,27 +4193,50 @@ bool Renderer::UploadBackdropPixels() {
 }
 
 bool Renderer::WaitForBackdropCopy(DWORD timeoutMs) {
-    if (m_backdropCopyFenceValue == 0 || m_fence->GetCompletedValue() >= m_backdropCopyFenceValue) {
+    if (m_backdropCopyFenceValue == 0) {
+        return true;
+    }
+    UINT64 completed = 0;
+    if (!TryReadCompletedFence(completed)) {
+        return false;
+    }
+    if (completed >= m_backdropCopyFenceValue) {
         return true;
     }
     Check(m_fence->SetEventOnCompletion(m_backdropCopyFenceValue, m_fenceEvent),
         "Set backdrop copy fence event");
-    return WaitForSingleObject(m_fenceEvent, timeoutMs) == WAIT_OBJECT_0;
+    if (WaitForSingleObject(m_fenceEvent, timeoutMs) != WAIT_OBJECT_0) {
+        return false;
+    }
+    return TryReadCompletedFence(completed);
 }
 
 bool Renderer::WaitForFrame(FrameResource& frame, DWORD timeoutMs) {
     ProfileScope scope("Renderer::WaitForFrame");
-    if (frame.fenceValue == 0 || m_fence->GetCompletedValue() >= frame.fenceValue) {
+    if (frame.fenceValue == 0) {
+        return true;
+    }
+    UINT64 completed = 0;
+    if (!TryReadCompletedFence(completed)) {
+        return false;
+    }
+    if (completed >= frame.fenceValue) {
         return true;
     }
 
     Check(m_fence->SetEventOnCompletion(frame.fenceValue, m_fenceEvent), "Set frame fence event");
-    return WaitForSingleObject(m_fenceEvent, timeoutMs) == WAIT_OBJECT_0;
+    if (WaitForSingleObject(m_fenceEvent, timeoutMs) != WAIT_OBJECT_0) {
+        return false;
+    }
+    return TryReadCompletedFence(completed);
 }
 
 void Renderer::WaitForAllFrames() {
     ProfileScope scope("Renderer::WaitForAllFrames");
     for (FrameResource& frame : m_frames) {
+        if (m_deviceLost.load(std::memory_order_acquire)) {
+            return;
+        }
         static_cast<void>(WaitForFrame(frame));
     }
 }
@@ -4464,7 +4802,8 @@ bool Renderer::CreatePanelGlassResourcesExact(UINT width, UINT height)
 
 bool Renderer::EnsurePanelGlassResources(UINT width, UINT height)
 {
-    if (m_device == nullptr || width == 0 || height == 0) {
+    if (m_deviceLost.load(std::memory_order_acquire) || m_device == nullptr ||
+        width == 0 || height == 0) {
         return false;
     }
     if (m_panelWidth == width && m_panelHeight == height && m_panelColor && m_panelBackdrop &&
@@ -4539,6 +4878,9 @@ bool Renderer::EnsurePanelGlassResources(UINT width, UINT height)
         CancelLiveGlassPanelBake();
     }
     WaitForAllFrames();
+    if (m_deviceLost.load(std::memory_order_acquire)) {
+        return false;
+    }
     if (!StashActivePanelGlass()) {
         return false;
     }
@@ -4918,9 +5260,16 @@ bool Renderer::BakeGlassPanel(const RECT& screenRect, UINT width, UINT height, U
         m_queue->ExecuteCommandLists(1, lists);
         m_panelFenceValue = ++m_fenceValue;
         Check(m_queue->Signal(m_fence.Get(), m_panelFenceValue), "Signal panel fence");
-        if (m_fence->GetCompletedValue() < m_panelFenceValue) {
+        UINT64 completed = 0;
+        if (!TryReadCompletedFence(completed)) {
+            return false;
+        }
+        if (completed < m_panelFenceValue) {
             Check(m_fence->SetEventOnCompletion(m_panelFenceValue, m_fenceEvent), "Panel fence event");
             WaitForSingleObject(m_fenceEvent, INFINITE);
+            if (!TryReadCompletedFence(completed)) {
+                return false;
+            }
         }
         m_panelBakePending = false;
         m_panelBakeWidth = width;
@@ -4950,8 +5299,11 @@ void Renderer::CancelLiveGlassPanelBake() noexcept
         entry.hashValid = false;
     }
     auto waitFence = [this](UINT64 fence) {
-        if (fence == 0 || m_fence == nullptr || m_fenceEvent == nullptr ||
-            m_fence->GetCompletedValue() >= fence) {
+        if (fence == 0 || m_fence == nullptr || m_fenceEvent == nullptr) {
+            return;
+        }
+        UINT64 completed = 0;
+        if (!TryReadCompletedFence(completed) || completed >= fence) {
             return;
         }
         try {
@@ -4996,6 +5348,15 @@ bool Renderer::TakeLiveGlassPanelResult(std::vector<uint8_t>& outBgra, int* tag)
     if (m_fence == nullptr) {
         return false;
     }
+    UINT64 completed = 0;
+    if (!TryReadCompletedFence(completed)) {
+        m_panelBakePending = false;
+        m_panelBakeTag = -1;
+        for (auto& entry : m_panelPool) {
+            entry.gpuPending = false;
+        }
+        return false;
+    }
 
     auto copyReadback = [&](ID3D12Resource* readback, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint,
                              UINT width, UINT height) -> bool {
@@ -5015,7 +5376,7 @@ bool Renderer::TakeLiveGlassPanelResult(std::vector<uint8_t>& outBgra, int* tag)
     };
 
     try {
-        if (m_panelBakePending && m_panelReadback != nullptr && m_fence->GetCompletedValue() >= m_panelFenceValue) {
+        if (m_panelBakePending && m_panelReadback != nullptr && completed >= m_panelFenceValue) {
             if (!copyReadback(m_panelReadback.Get(), m_panelBackdropFootprint, m_panelBakeWidth,
                     m_panelBakeHeight)) {
                 return false;
@@ -5029,7 +5390,7 @@ bool Renderer::TakeLiveGlassPanelResult(std::vector<uint8_t>& outBgra, int* tag)
         }
         for (auto& entry : m_panelPool) {
             if (!entry.gpuPending || entry.readback == nullptr ||
-                m_fence->GetCompletedValue() < entry.gpuFence) {
+                completed < entry.gpuFence) {
                 continue;
             }
             if (!copyReadback(entry.readback.Get(), entry.footprint, entry.width, entry.height)) {
@@ -5156,7 +5517,10 @@ bool Renderer::BeginLiveGlassPanelBake(const RECT& screenRect, UINT width, UINT 
         }
 
         int listSlot = -1;
-        const UINT64 completed = m_fence->GetCompletedValue();
+        UINT64 completed = 0;
+        if (!TryReadCompletedFence(completed)) {
+            return false;
+        }
         for (int slot = 0; slot < 2; ++slot) {
             const bool haveList = slot == 0
                 ? (m_panelCommandList != nullptr && m_panelAllocator != nullptr &&

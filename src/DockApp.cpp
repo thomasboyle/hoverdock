@@ -2693,7 +2693,7 @@ int DockApp::Run() {
     // Attach ready notification for the already-running D3D12 worker thread
     // and warm DXGI desktop duplication in parallel so the first reveal uses
     // cached desktop dirt tracking without activating WC_MAGNIFIER.
-    m_renderer.SetDeviceCreationNotify(m_window, kRendererReadyMessage);
+    m_renderer.SetDeviceCreationNotify(m_window, kRendererReadyMessage, kRendererLostMessage);
     m_renderer.WarmDesktopChangeWatch(m_hostMonitor);
     // Treat the first 10 s after cold boot like post-wake: zero-spin BeginShow
     // catalog catchup and automatic hook-eviction safety watch.
@@ -3730,6 +3730,9 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
         UpdatePrimaryMonitor();
         if (m_rendererInitialized) {
             m_renderer.ResetAfterWake();
+        } else if (m_deviceRecovery.IsPending() &&
+            !wake_policy::ShouldSuspendBackgroundWork(m_sessionLocked, m_displayOff)) {
+            BeginRendererRecovery();
         }
         const bool deferForExclusiveFs =
             IsExclusiveFullscreenShellDeferActive(m_temporaryFullscreenMonitors.empty());
@@ -4036,6 +4039,10 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
 
     case kRendererReadyMessage:
         FinishRendererInitialization();
+        return 0;
+
+    case kRendererLostMessage:
+        HandleRendererDeviceLost();
         return 0;
 
     case kStartupTaskbarMessage:
@@ -4498,6 +4505,8 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
             }
         } else if (wParam == kBoostMaintenanceTimerId) {
             TickBoostMaintenance();
+        } else if (wParam == kRendererRecoverTimerId) {
+            BeginRendererRecovery();
         } else if (wParam == kBluetoothTimerId) {
             // Paired list is only on the Bluetooth QS page; skip CollectPaired
             // polling elsewhere. While pointer is hot, defer refresh; otherwise
@@ -4545,6 +4554,7 @@ LRESULT DockApp::HandleRendererMessage(HWND window, UINT message, WPARAM wParam,
         FlushConfigSave();
         KillTimer(window, kWeatherTimerId);
         KillTimer(window, kBoostMaintenanceTimerId);
+        KillTimer(window, kRendererRecoverTimerId);
         KillTimer(window, kBluetoothTimerId);
         m_weather.Stop();
         m_badges.Stop();
@@ -5422,6 +5432,9 @@ void DockApp::SyncWorkAreaWindows(bool notifyAll) {
 }
 
 void DockApp::SuspendBackgroundWork() noexcept {
+    if (m_window != nullptr) {
+        KillTimer(m_window, kRendererRecoverTimerId);
+    }
     StopRefreshTimer();
     StopBackdropTimer();
     StopTaskbarMonitor();
@@ -5439,6 +5452,9 @@ void DockApp::OnSystemWake(bool sessionJustUnlocked) {
     m_displayModesDirty = true;
     if (m_rendererInitialized) {
         m_renderer.ResetAfterWake();
+    } else if (m_deviceRecovery.IsPending() &&
+        !wake_policy::ShouldSuspendBackgroundWork(m_sessionLocked, m_displayOff)) {
+        BeginRendererRecovery();
     }
     m_elevatedForegroundValid = false;
     m_postWakeUntil = QpcSeconds() + wake_policy::kPostWakeFastWatchSeconds;
@@ -6355,47 +6371,85 @@ void DockApp::FinishRendererInitialization() {
         }
     }
 
+    const bool recovering = m_rendererEverInitialized || m_deviceRecovery.IsPending();
+    auto handleInitFailure = [this](const char* detail) {
+        const bool deviceLost = m_renderer.IsDeviceLost();
+        const HRESULT lostReason = m_renderer.DeviceLostReason();
+        m_rendererInitialized = false;
+        m_renderer.ResetDevice();
+        if (device_lost_policy::ShouldRecoverFromInitFailure(m_rendererEverInitialized, deviceLost)) {
+            const UINT retryMs =
+                m_deviceRecovery.OnRecoveryFailed(static_cast<uint32_t>(lostReason));
+            const unsigned long loggedHr = static_cast<unsigned long>(
+                lostReason != S_OK ? lostReason : static_cast<HRESULT>(m_deviceRecovery.lastReason));
+            wchar_t note[256]{};
+            swprintf_s(note,
+                L"Renderer recovery attempt failed (HRESULT 0x%08lX); retrying in %u ms.",
+                loggedHr, retryMs);
+            Log(note);
+            ScheduleRendererRecovery(retryMs);
+            return;
+        }
+        m_rendererInitFailed = true;
+        m_fatalError = detail;
+        PostQuitMessage(1);
+    };
+
     try {
         m_renderer.Initialize(m_window, m_dockWidth, m_dockHeight);
         m_rendererInitialized = true;
         m_renderer.SetHoverLabelWindow(m_hoverLabelWindow);
         m_renderer.SetHoverPreviewWindow(m_hoverPreviewWindow);
         ApplyIconLoad(iconLoad, initialIcons, true);
+        if (m_renderer.IsDeviceLost()) {
+            handleInitFailure("GPU device lost during icon upload.");
+            return;
+        }
         if (seededTrashEmpty && seededTrashFull) {
             m_loadedTrashExtent = m_renderer.IconAtlasPixelExtent();
         }
         AssignIconTextureIndices();
     } catch (const std::exception& exception) {
-        m_rendererInitFailed = true;
-        m_fatalError = exception.what();
-        PostQuitMessage(1);
+        handleInitFailure(exception.what());
         return;
     } catch (...) {
-        m_rendererInitFailed = true;
-        m_fatalError = "Renderer initialization failed.";
-        PostQuitMessage(1);
+        handleInitFailure("Renderer initialization failed.");
         return;
     }
 
-    Log(L"Dock initialized.");
+    m_rendererEverInitialized = true;
+    m_deviceRecovery.OnRecovered();
+    KillTimer(m_window, kRendererRecoverTimerId);
+    Log(recovering ? L"Renderer recovered after GPU device loss." : L"Dock initialized.");
 
-    // If Search was opened via Ctrl+Space before D3D12 finished, upgrade its
-    // plate from CPU fallback to live GPU glass seamlessly.
+    // Upgrade any open panels from CPU fallback / stale glass to live GPU glass.
     if (IsSearchOpen()) {
         m_searchGlass.clear();
         PaintSearch();
     }
+    if (IsDockSettingsOpen()) {
+        InvalidateSettingsGlass();
+        QueueSettingsPaint();
+    }
+    if (IsOverflowOpen()) {
+        InvalidateOverflowGlass();
+        QueueOverflowPaint();
+    }
+    if (IsContextMenuOpen()) {
+        InvalidateContextGlass();
+        PaintContextMenu();
+    }
 
-    // Honour an edge-show (or Search open) requested while D3D12 was coming up
+    // Honour an edge-show (or active dock/popup) requested while D3D12 was coming up
     // before launching non-blocking background workers.
     const bool pendingShow = m_showPendingRenderer;
     m_showPendingRenderer = false;
     POINT cursor{};
     const bool haveCursor = GetCursorPos(&cursor) != FALSE;
     if (pendingShow) {
-        if (IsSearchOpen()) {
+        if (IsSearchOpen() || IsOverflowOpen() || IsDockSettingsOpen() || IsContextMenuOpen()) {
             BeginShow();
-        } else if (haveCursor && IsCursorInBottomHotZone(cursor) &&
+        } else if (haveCursor && (IsCursorInBottomHotZone(cursor) || IsCursorOverDock(cursor)) &&
             !IsForegroundBorderlessFullscreenAt(cursor)) {
             static_cast<void>(AdoptMonitorForCursor(cursor));
             BeginShow();
@@ -6407,6 +6461,111 @@ void DockApp::FinishRendererInitialization() {
     EnsureMissingPinIconsAsync();
     RefreshRunningWindows(true);
     m_renderer.WarmDesktopChangeWatch(m_hostMonitor);
+}
+
+void DockApp::HandleRendererDeviceLost() {
+    if (!m_rendererInitialized || m_rendererInitFailed || m_window == nullptr) {
+        return;
+    }
+    const HRESULT reason = m_renderer.DeviceLostReason();
+    const uint32_t effectiveReason = reason != S_OK
+        ? static_cast<uint32_t>(reason)
+        : device_lost_policy::kDxgiErrorDeviceRemoved;
+    wchar_t note[256]{};
+    swprintf_s(note,
+        L"GPU device lost (HRESULT 0x%08lX / %lu); tearing down and recovering renderer.",
+        static_cast<unsigned long>(effectiveReason),
+        static_cast<unsigned long>(effectiveReason));
+    Log(note);
+
+    if (m_visibility == VisibilityState::Showing || m_visibility == VisibilityState::Visible) {
+        m_showPendingRenderer = true;
+    }
+    m_renderQueued = false;
+    m_renderAllowBlockingGpuWait = true;
+    m_dropPresentPending = false;
+    StopBackdropTimer();
+    StopGlint();
+    StopChromeInk();
+    if (GetCapture() == m_inputWindow) {
+        ReleaseCapture();
+    }
+    ClearPressState();
+    HideHoverLabel();
+    if (m_visibility != VisibilityState::Hidden) {
+        m_visibility = VisibilityState::Hidden;
+        m_currentY = m_hiddenY;
+        ShowWindow(m_inputWindow, SW_HIDE);
+        ShowWindow(m_window, SW_HIDE);
+        m_overlayPosValid = false;
+        PositionOverlayWindows();
+        StartRefreshTimer();
+        SyncCursorWatchInterval();
+    }
+
+    m_livePopupGlassPending = -1;
+    InvalidateSettingsGlass();
+    InvalidateOverflowGlass();
+    InvalidateContextGlass();
+    m_searchGlass.clear();
+
+    m_rendererInitialized = false;
+    m_renderer.ResetDevice();
+
+    m_trayVisualKey.clear();
+    m_badgeVisualKey.clear();
+    m_loadedTrashExtent = 0;
+    m_loadedIconExtent = 0;
+    m_chromeInkBackdropSerial = ~0ULL;
+    m_cachedIconKeysSerial = ~0ULL;
+    m_layoutApplyPending = false;
+    m_trayIconsApplyPending = false;
+    m_badgeIconsApplyPending = false;
+    ++m_pinIconGeneration;
+    m_pinIconInFlightExtent = 0;
+    m_pinIconInFlightKeys.clear();
+    m_pinIconInFlightTrashEmpty = false;
+    m_pinIconInFlightTrashFull = false;
+    m_trashIconsLoading = false;
+    {
+        const std::lock_guard lock(m_pinIconMutex);
+        m_pinIconPending.reset();
+    }
+
+    if (IsSearchOpen()) {
+        PaintSearch();
+    }
+
+    const UINT retryMs = m_deviceRecovery.OnDeviceLost(effectiveReason);
+    ScheduleRendererRecovery(retryMs);
+}
+
+void DockApp::ScheduleRendererRecovery(UINT delayMs) noexcept {
+    if (m_window == nullptr || m_rendererInitialized || m_rendererInitFailed) {
+        return;
+    }
+    KillTimer(m_window, kRendererRecoverTimerId);
+    if (wake_policy::ShouldSuspendBackgroundWork(m_sessionLocked, m_displayOff)) {
+        return;
+    }
+    SetTimer(m_window, kRendererRecoverTimerId, std::max(delayMs, 1U), nullptr);
+}
+
+void DockApp::BeginRendererRecovery() {
+    if (m_window != nullptr) {
+        KillTimer(m_window, kRendererRecoverTimerId);
+    }
+    if (m_rendererInitialized || m_rendererInitFailed || m_window == nullptr) {
+        return;
+    }
+    if (wake_policy::ShouldSuspendBackgroundWork(m_sessionLocked, m_displayOff)) {
+        return;
+    }
+    if (m_renderer.IsDeviceCreationInFlight()) {
+        return;
+    }
+    BeginPinIconDiskCacheLoad();
+    m_renderer.BeginDeviceCreation(m_window, kRendererReadyMessage);
 }
 
 void DockApp::EnsureDeferredBootServicesStarted() {
@@ -13159,7 +13318,7 @@ void DockApp::HandlePointer(POINT cursor) {
         if (inHotZone && !IsForegroundBorderlessFullscreenAt(cursor)) {
             static_cast<void>(AdoptMonitorForCursor(cursor));
             BeginShow();
-        } else {
+        } else if (!m_deviceRecovery.IsPending() || !IsCursorOverDock(cursor)) {
             m_showPendingRenderer = false;
         }
         return;
@@ -15549,8 +15708,17 @@ void DockApp::ApplyBackgroundRefresh(UINT generation) {
         try {
             m_renderer.AppendMissingIcons(snapshot.missingIconTargets, snapshot.missingIconPixels);
         } catch (const std::exception&) {
-            Log(L"Incremental icon upload failed; reloading icons.");
-            LoadIconTextures();
+            if (!m_renderer.IsDeviceLost()) {
+                Log(L"Incremental icon upload failed; reloading icons.");
+                try {
+                    LoadIconTextures();
+                } catch (const std::exception&) {
+                    Log(L"Full icon reload after incremental upload failure failed.");
+                }
+            }
+        }
+        if (m_renderer.IsDeviceLost()) {
+            return;
         }
         AssignIconTextureIndices();
         QueueRenderFrame();
@@ -15788,8 +15956,17 @@ void DockApp::ApplyPinIcons(UINT generation) {
     try {
         m_renderer.UpdateCachedIcons(targets, pixels);
     } catch (const std::exception&) {
-        Log(L"Incremental pin icon upload failed; reloading icons.");
-        LoadIconTextures();
+        if (!m_renderer.IsDeviceLost()) {
+            Log(L"Incremental pin icon upload failed; reloading icons.");
+            try {
+                LoadIconTextures();
+            } catch (const std::exception&) {
+                Log(L"Full icon reload after pin icon upload failure failed.");
+            }
+        }
+        return;
+    }
+    if (m_renderer.IsDeviceLost()) {
         return;
     }
     if (updatedTrash && m_renderer.HasIconForTarget(RecycleBin::kEmptyTarget) &&
@@ -17709,6 +17886,9 @@ void DockApp::ReloadIconsIfExtentChanged() {
     const IconLoadRequest request = PrepareIconLoad();
     const std::vector<std::vector<uint8_t>> previousPixels =
         m_renderer.ReadIconPixelsBatch(request.cacheKeys);
+    if (m_renderer.IsDeviceLost()) {
+        return;
+    }
     std::vector<std::vector<uint8_t>> seed(request.cacheKeys.size());
     for (size_t i = 0; i < request.cacheKeys.size(); ++i) {
         if (!request.candidates[i].empty() && IsSpecialDockTarget(request.candidates[i][0])) {
@@ -17719,6 +17899,9 @@ void DockApp::ReloadIconsIfExtentChanged() {
         }
     }
     ApplyIconLoad(request, seed);
+    if (m_renderer.IsDeviceLost()) {
+        return;
+    }
     AssignIconTextureIndices();
     QueueRenderFrame(false);
     EnsureMissingPinIconsAsync(true);

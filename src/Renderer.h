@@ -6,6 +6,7 @@
 #include <dxgi1_6.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <future>
@@ -88,9 +89,17 @@ public:
     // worker thread; posts notifyMessage to notifyWindow when ready.
     void BeginDeviceCreation(HWND notifyWindow = nullptr, UINT notifyMessage = 0);
     // Attaches (or updates) the ready notification target after BeginDeviceCreation
-    // started early; posts immediately if creation already finished.
-    void SetDeviceCreationNotify(HWND notifyWindow, UINT notifyMessage) noexcept;
+    // started early; posts immediately if creation already finished. Optional
+    // lostMessage is posted once when a D3D12 device-lost error is detected.
+    void SetDeviceCreationNotify(HWND notifyWindow, UINT notifyMessage,
+        UINT lostMessage = 0) noexcept;
     [[nodiscard]] bool IsDeviceCreationReady() const noexcept;
+    [[nodiscard]] bool IsDeviceCreationInFlight() const noexcept;
+    [[nodiscard]] bool IsDeviceLost() const noexcept;
+    [[nodiscard]] HRESULT DeviceLostReason() const noexcept;
+    // Releases all D3D12, DXGI, DirectComposition, and GPU-backed panel/backdrop
+    // resources so the device can be recreated after a GPU reset/TDR.
+    void ResetDevice() noexcept;
     [[nodiscard]] static UINT IconAtlasExtentForDisplay(UINT displayExtent) noexcept;
     void Initialize(HWND window, UINT width, UINT height);
     void Resize(UINT width, UINT height);
@@ -242,6 +251,10 @@ private:
         UINT64 fenceValue = 0;
     };
 
+    void Check(HRESULT result, const char* operation);
+    void MarkDeviceLost(HRESULT reason) noexcept;
+    [[nodiscard]] bool TryReadCompletedFence(UINT64& outCompleted) noexcept;
+    void FlushInternal();
     void CreateDevice();
     void CreateCompositionSwapChain(HWND window, UINT width, UINT height);
     void CreateFrameResources();
@@ -473,9 +486,14 @@ private:
     UINT m_panelBakeHeight = 0;
 
     HANDLE m_frameLatencyWaitableObject = nullptr;
-    std::mutex m_deviceNotifyMutex;
+    std::atomic<bool> m_deviceLost{false};
+    mutable std::mutex m_deviceNotifyMutex;
     HWND m_deviceNotifyWindow = nullptr;
     UINT m_deviceNotifyMessage = 0;
+    UINT m_deviceLostMessage = 0;
+    HRESULT m_deviceLostReason = S_OK;
+    bool m_deviceLostNotified = false;
+    bool m_deviceInitialized = false;
     bool m_deviceCreationDone = false;
     std::future<void> m_deviceCreation;
 };
